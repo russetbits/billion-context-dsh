@@ -13,7 +13,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createCore, type CompressionCore } from 'acp-kernel'
+import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { condenseDegradable, condenseFloorRefusal, makeTools, type ToolEnvironment } from '../src/tools.ts'

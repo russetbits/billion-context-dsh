@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
-import { createCore, defaultCountTokens, type CompressionCore, type NudgeDecision } from 'acp-kernel'
+import { createCore, defaultCountTokens, type CompressionCore, type NudgeDecision } from '../src/kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpStateStore } from '../src/state.ts'

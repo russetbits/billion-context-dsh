@@ -18,7 +18,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createCore, type CompressionCore } from 'acp-kernel'
+import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { AcpStateStore } from '../src/state.ts'

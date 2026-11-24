@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
-import { createCore, defaultConfig, type CompressionCore } from 'acp-kernel'
+import { createCore, defaultConfig, type CompressionCore } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { kernelConfigFor } from '../src/config.ts'

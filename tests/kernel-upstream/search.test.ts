@@ -19,11 +19,11 @@
 
 import test from "node:test";
 import assert from "node:assert";
-import { searchBlocks, searchBlocksAsync, blockDocs, messageDocs } from "acp-kernel";
-import { registerSearchAlgorithm, listSearchAlgorithms } from "acp-kernel";
-import { createInitialState } from "acp-kernel";
-import type { CompressionState, CompressionBlock } from "acp-kernel";
-import type { SearchDoc } from "acp-kernel";
+import { searchBlocks, searchBlocksAsync, blockDocs, messageDocs } from "../../src/kernel/index.ts";
+import { registerSearchAlgorithm, listSearchAlgorithms } from "../../src/kernel/index.ts";
+import { createInitialState } from "../../src/kernel/index.ts";
+import type { CompressionState, CompressionBlock } from "../../src/kernel/index.ts";
+import type { SearchDoc } from "../../src/kernel/index.ts";
 
 function makeBlock(overrides: Partial<CompressionBlock>): CompressionBlock {
     return {

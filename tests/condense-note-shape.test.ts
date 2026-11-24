@@ -10,7 +10,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createCore, defaultCountTokens, type CompressionCore } from 'acp-kernel'
+import { createCore, defaultCountTokens, type CompressionCore } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { condenseNoteGaps, makeTools, MAX_NOTE_WEIGHT_RATIO, noteWeightRatio, type ToolEnvironment } from '../src/tools.ts'

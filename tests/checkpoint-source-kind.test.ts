@@ -46,7 +46,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
-import { createCore, type CompressionCore } from 'acp-kernel'
+import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Session, type SessionHeader } from '@deepseek-ai/dsh-session'

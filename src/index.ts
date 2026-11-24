@@ -35,7 +35,7 @@ import {
   type CompactionTrigger,
   type ManualCompactAgentContext,
 } from '@deepseek-ai/dsh-compaction'
-import { createCore, setDocCacheCap, type CompressionCore } from 'acp-kernel'
+import { createCore, setDocCacheCap, type CompressionCore } from './kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
@@ -249,7 +249,7 @@ export interface AcpConfig {
    * escape hatch). Merge order per section: kernel defaults → the engine pct
    * knobs above → these keys land LAST, so a same-name key here wins.
    */
-  readonly coreOverrides?: Partial<import('acp-kernel').Config>
+  readonly coreOverrides?: Partial<import('./kernel/index.ts').Config>
   /**
    * Custom token-count function for the kernel's internal estimation.
    * Defaults to the kernel's `defaultCountTokens` (CJK: 1 char = 1 token,

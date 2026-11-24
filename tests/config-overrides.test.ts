@@ -10,7 +10,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { defaultConfig } from 'acp-kernel'
+import { defaultConfig } from '../src/kernel/index.ts'
 
 import { kernelConfigFor } from '../src/config.ts'
 

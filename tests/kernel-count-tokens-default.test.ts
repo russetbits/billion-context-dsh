@@ -24,7 +24,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createCore, createInitialState, defaultCountTokens } from 'acp-kernel'
+import { createCore, createInitialState, defaultCountTokens } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import { allLogMessages } from '../src/messages.ts'
 import { kernelConfigFor } from '../src/config.ts'

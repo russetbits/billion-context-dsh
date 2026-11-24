@@ -19,7 +19,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createCore, type CompressionCore } from 'acp-kernel'
+import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { buildCompressibleSeqRanges, runCompactionTransaction, shadowedSeqsOf, type KernelRangeView } from '../src/region.ts'

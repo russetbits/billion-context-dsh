@@ -11,7 +11,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createCore, type CompressionCore, type NudgeDecision } from 'acp-kernel'
+import { createCore, type CompressionCore, type NudgeDecision } from '../src/kernel/index.ts'
 import { buildTextSession, wholeSurfaceRangeView } from './helpers.ts'
 import { buildNudgeText } from '../src/nudge.ts'
 import { DEFAULT_PROMPTS, renderSystemPrompt, resolvePrompts } from '../src/prompts.ts'
