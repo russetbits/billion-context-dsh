@@ -495,33 +495,3 @@ function renderCompressedDrilldown(
   return lines.join("\n");
 }
 
-export function buildRecap(state: CompressionState, blockId?: string): string {
-  const activeBlocks = state.blocks
-    .filter((b) => b.active)
-    .sort((a, b) => numericPart(a.blockId) - numericPart(b.blockId));
-
-  if (blockId !== undefined) {
-    const block = state.blocks.find((b) => b.blockId === blockId);
-    if (!block) {
-      const activeList = activeBlocks.map((b) => b.blockId).join(", ");
-      return `Block ${blockId} not found. Active blocks: ${activeList}`;
-    }
-    if (!block.active) {
-      return `Block ${blockId} is inactive (deactivated by nested compression).`;
-    }
-    const range = `${block.effectiveMessageIds.length} messages`;
-    return `[Compressed conversation section]\n${block.summary}\n\n[${blockId} | ${range} | topic: "${block.topic ?? "(none)"}"]`;
-  }
-
-  if (activeBlocks.length === 0) return "No active compression blocks.";
-
-  const lines = [`Active compression blocks (${activeBlocks.length}):`];
-  for (const block of activeBlocks) {
-    const range = `${block.effectiveMessageIds.length} messages`;
-    const preview = clampPrefix(block.summary, 200);
-    lines.push(`\n${block.blockId} | ${range} | "${block.topic ?? "(none)"}"`);
-    lines.push(`  ${preview}${block.summary.length > 200 ? "..." : ""}`);
-  }
-  lines.push(`\nCall with blockId to get the full summary.`);
-  return lines.join("\n");
-}

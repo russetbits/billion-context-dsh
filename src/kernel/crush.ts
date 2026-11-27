@@ -1676,29 +1676,6 @@ const builtInPlugins: readonly CrushPluginDef[] = [
 const crushRegistry = new Map<string, CrushPluginDef>();
 for (const p of builtInPlugins) crushRegistry.set(p.id, p);
 
-export function registerCrushPlugin(def: CrushPluginDef): void {
-  crushRegistry.set(def.id, def);
-}
-
-export function unregisterCrushPlugin(id: string): void {
-  crushRegistry.delete(id);
-}
-
-export function listCrushPlugins(): Array<
-  Pick<CrushPluginDef, "id" | "kinds">
-> {
-  return Array.from(crushRegistry.values()).map((p) => ({
-    id: p.id,
-    kinds: p.kinds,
-  }));
-}
-
-/** Test support: restore the built-in set exactly, in built-in order. */
-export function resetCrushPlugins(): void {
-  crushRegistry.clear();
-  for (const p of builtInPlugins) crushRegistry.set(p.id, p);
-}
-
 function registeredPlugins(): readonly CrushPluginDef[] {
   return Array.from(crushRegistry.values());
 }

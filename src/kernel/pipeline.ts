@@ -30,14 +30,6 @@ export interface PipelineNode {
   enabled?: (io: NodeIO, ctx: PipelineContext) => boolean;
 }
 
-export function makeIO(
-  messages: CoreMessage[],
-  state: CompressionState,
-  effects: NodeEffects = {},
-): NodeIO {
-  return { messages, state, effects };
-}
-
 export function runPipeline(
   nodes: readonly PipelineNode[],
   initial: NodeIO,

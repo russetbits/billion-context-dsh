@@ -163,7 +163,7 @@ export function buildStoredPlaceholder(input: StoredPlaceholderInput): string {
 }
 
 // Built from hex escapes: literal history-tag sequences in source get mangled
-// by content sanitizers upstream of git push (same reason render-refs.ts uses LT/GT).
+// by content sanitizers upstream of git push.
 const LEADING_TAG_RE = new RegExp("^\\x3cacp [^>]*>[^\\x3c]*\\x3c\\/acp>\\n?");
 
 export function stripLeadingTag(text: string): string {
@@ -257,10 +257,6 @@ export function parseStoredPlaceholder(
  *  (billion-context#1456). */
 export function isStoredPlaceholderText(text: string): boolean {
   return parseStoredPlaceholder(text) !== null;
-}
-
-export function retrievedMessageId(ref: string): string {
-  return RETRIEVED_ID_PREFIX + ref;
 }
 
 export function isRetrievedMessage(message: CoreMessage): boolean {
@@ -577,74 +573,3 @@ export const ccrStoreNode: PipelineNode = {
     };
   },
 };
-
-/** Adapter glue for v2 groundwork: persist originals of newly covered
- *  messages after applyCompression succeeds, so retrieve-by-ref works for
- *  folded content. First-write-wins keeps earlier CCR arrivals authoritative.
- *  Reasoning messages are skipped (thinking content is not retrievable). */
-export function storeCoveredOriginals(
-  store: MessageContentStore,
-  messages: CoreMessage[],
-  state: CompressionState,
-  blockIds: readonly string[],
-  countTokens: (text: string) => number,
-  maxHeadChars: number = DEFAULT_CCR_CONFIG.maxHeadChars,
-): MessageContentStore {
-  const covered = new Set<string>();
-  for (const block of state.blocks) {
-    if (!block.active || !blockIds.includes(block.blockId)) continue;
-    for (const id of block.effectiveMessageIds) covered.add(id);
-  }
-  let current = store;
-  const callArgsById = new Map<string, string>();
-  for (const message of messages) {
-    if (message.contentType === "tool-call" && message.toolCallId) {
-      callArgsById.set(message.toolCallId, stripLeadingTag(message.text ?? ""));
-    }
-  }
-  for (const message of messages) {
-    if (!covered.has(message.id)) continue;
-    if (message.contentType === "reasoning") continue;
-    const text = stripLeadingTag(message.text ?? "");
-    if (text.length === 0) continue;
-    const ref = refForRaw(state.messageRefs, message.id);
-    if (!ref || ref === BLOCKED_REF) continue;
-    // Placeholder text is never an original: a placeholder whose ref is
-    // missing from the store means the true original was already lost (fork
-    // without the store envelope, corrupted companion file, host migration
-    // without the store). Storing the placeholder bytes would turn every
-    // later retrieve-by-ref into a fake hit echoing the placeholder itself —
-    // the symmetric skip mirrors the arrival-time path in storeLargeResults.
-    // (#1456) strict gate: only a WHOLE-BODY canonical placeholder carrying
-    // THIS message's own ref skips; ordinary content embedding a marker
-    // example, or placeholder-shaped text citing a foreign ref, stores as a
-    // genuine original.
-    if (parseStoredPlaceholder(text)?.ref === ref) continue;
-    current = storeOriginal(current, {
-      ref,
-      rawId: message.id,
-      text,
-      kind: classifyKind(message.toolName),
-      toolName: message.toolName,
-      tokens: countTokens(text),
-      head: normalizeHead(text, maxHeadChars),
-      command:
-        message.contentType === "tool-result" && message.toolCallId
-          ? extractCommand(callArgsById.get(message.toolCallId), maxHeadChars)
-          : undefined,
-    });
-  }
-  return current;
-}
-
-/** Bump the cumulative retrieval counter (host calls after a successful
- *  applyRetrieve; feeds the status report's retrieve-rate metric). */
-export function noteRetrieval(state: CompressionState): CompressionState {
-  return {
-    ...state,
-    stats: {
-      ...state.stats,
-      retrievalCount: (state.stats.retrievalCount ?? 0) + 1,
-    },
-  };
-}

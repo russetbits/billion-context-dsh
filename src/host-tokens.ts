@@ -136,7 +136,7 @@ export function shadowedHostTokens(session: Session, seqs: readonly number[]): n
  * if the picture were free. It is a DISPLAY price only; it must never reach a
  * `shadowedTokenCount` claim (rule 12).
  *
- * UPSTREAM: drop this mirror the moment dsh-token-meter exports
+ * STOPGAP (host): drop this mirror the moment dsh-token-meter exports
  * `estimateStructuralBlock` (same tracker entry as `estimateContent`, see
  * docs/dsh-porting-verification.md).
  */

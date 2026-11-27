@@ -1,0 +1,117 @@
+/**
+ * Host-compatibility contract.
+ *
+ * The plugin claims the LAST TWO host release lines (peer band `>=0.2.1-0 <0.3.0-0`
+ * for the `@deepseek-ai/dsh-*` seam packages, devDep baseline = the previous line,
+ * verified on the installed host). What that claim actually rests on is three host
+ * facts the engine cannot see at compile time, plus a band that still contains the
+ * baseline it was verified against. This file pins them.
+ *
+ * Run against the installed host with:
+ *   DSH_HOST_MODULES=<host>/node_modules npm test
+ * Without the probe the host-tree tests skip HONESTLY (see NC-1 in
+ * tests/native-compact-language.test.ts — a silent pass here would be the failure mode).
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { readFileSync } from 'node:fs'
+import { Context } from '@deepseek-ai/cordis'
+import semver from 'semver'
+
+const require = createRequire(import.meta.url)
+const HOST_MODULES = process.env.DSH_HOST_MODULES
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+  peerDependencies: Record<string, string>
+  devDependencies: Record<string, string>
+}
+
+/** Reads one host package's shipped source, or undefined when the probe has no host tree. */
+const hostSource = (name: string): string | undefined => {
+  if (!HOST_MODULES) return undefined
+  try {
+    return readFileSync(require.resolve(`${HOST_MODULES}/@deepseek-ai/${name}/lib/index.js`), 'utf8')
+  } catch {
+    return undefined
+  }
+}
+const hostVersion = (name: string): string | undefined => {
+  if (!HOST_MODULES) return undefined
+  try {
+    return JSON.parse(readFileSync(require.resolve(`${HOST_MODULES}/@deepseek-ai/${name}/package.json`), 'utf8')).version as string
+  } catch {
+    return undefined
+  }
+}
+
+test('HC-1: a cordis waterfall listener can only mutate the payload IN PLACE', async () => {
+  // The whole `nativeCompactLanguage` interception is an in-place element swap, because
+  // cordis re-invokes the following listener from the SAME argument slots: 4.0.6 builds
+  // `next = () => (cbs.shift() ?? inner)(...args)` on one shared `args` array
+  // (`@deepseek-ai/cordis/lib/index.js:317`), and 4.2.0 does
+  // `Reflect.apply(callback, thisArg, [...args, next])` from the same `args`
+  // (`:933`). Neither hands a listener a slot it can overwrite. Verified here against the
+  // devDependency line; the installed host on the newer cordis is covered by NC-9.
+  const ctx = new Context()
+  const payload = { messages: ['host'], swappedBy: '' as string }
+  // Same registration channel the engine uses (`ctx.on('llm/stream', …)`, src/index.ts:1139).
+  ;(ctx as never as { on(name: string, listener: (...args: never[]) => unknown): void }).on('llm/stream', (p: unknown, next: () => unknown) => {
+    const target = p as typeof payload
+    // Re-assigning the parameter is invisible downstream…
+    const reassigned = { ...target, messages: ['reassigned'] }
+    void reassigned
+    // …while mutating the object the slots point at is not.
+    target.swappedBy = 'this listener'
+    return next()
+  })
+  let seen: typeof payload | undefined
+  await ctx.events.waterfall('llm/stream', payload, (p: typeof payload) => {
+    seen = p
+    return undefined
+  })
+  assert.equal(seen?.swappedBy, 'this listener', 'the inner sees the in-place mutation')
+  assert.deepEqual(seen?.messages, ['host'], 'a listener that re-assigns its payload parameter changes nothing')
+})
+
+test('HC-2: the host still routes the stream through the llm/stream waterfall', async (t) => {
+  const llm = hostSource('dsh-llm')
+  if (llm === undefined) return t.skip(HOST_MODULES ? `no dsh-llm under ${HOST_MODULES}` : 'DSH_HOST_MODULES is not set — the installed host is not probed')
+  // `dsh-llm` 0.2.2 line :2402, 0.2.3 line :2442 — the same statement, a different line.
+  assert.ok(
+    /waterfall\(\s*this\s*,\s*["']llm\/stream["']\s*,\s*options/.test(llm),
+    'the stream call no longer goes through ctx.waterfall(this, "llm/stream", options, …) — a listener can no longer reach the request, so nativeCompactLanguage and the PTC re-render both stop working',
+  )
+})
+
+test('HC-3: the host backend still appends a marker-bearing instruction', async (t) => {
+  const basic = hostSource('dsh-compaction-basic')
+  if (basic === undefined) return t.skip(HOST_MODULES ? `no dsh-compaction-basic under ${HOST_MODULES}` : 'DSH_HOST_MODULES is not set — the installed host is not probed')
+  assert.ok(basic.includes('You are now acting as a compaction engine'),
+    'the instruction we rewrite has lost its marker sentence — the rewrite silently restores English summaries with every unit test green')
+  assert.ok(/deepFreeze\(/.test(basic), 'the backend no longer freezes the appended instruction carrier — re-check that replacing the array element is still the right interception')
+  const llm = hostSource('dsh-llm')
+  assert.ok(llm === undefined || !llm.includes('You are now acting as a compaction engine'),
+    'the instruction moved out of compaction-basic — the rewrite targets the wrong module')
+})
+
+test('HC-4: the peer band still contains the devDep baseline and the installed host', () => {
+  const checked: string[] = []
+  for (const [name, range] of Object.entries(pkg.peerDependencies)) {
+    const baseline = pkg.devDependencies[name]
+    if (baseline === undefined) continue // a peer we never install (compaction-basic is the host's own) is not baselined here
+    // The devDep is a RANGE (`~3.20.0-alpha.1`) or an exact version; the claim is about the
+    // version that range resolves to, so compare its floor, not the range text.
+    const resolved = semver.minVersion(baseline)
+    assert.ok(resolved !== null, `${name}: devDep "${baseline}" is not a parseable range`)
+    checked.push(name)
+    assert.ok(semver.satisfies(resolved.version, range, { includePrerelease: true }),
+      `${name}: devDep baseline ${resolved} (the previous host line) falls outside the peer range ${range} — the two-host-version claim is false on that package`)
+    const installed = hostVersion(name)
+    if (installed !== undefined) {
+      assert.ok(semver.satisfies(installed, range, { includePrerelease: true }),
+        `${name}: the installed host ships ${installed}, outside the peer range ${range}`)
+    }
+  }
+  assert.ok(checked.length >= 5, 'the self-check must cover the seam packages, not silently nothing')
+})

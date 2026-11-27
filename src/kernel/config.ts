@@ -23,7 +23,15 @@ export function defaultConfig(
     promotionThreshold: 5,
     truncate: { threshold: 0.95, terminalEscapeAfter: 3 },
     compress: {
-      minCompressRange: 5000,
+      // Counted in TOKENS, like every other threshold on the nudge path. The
+      // line used to compare raw `msg.text.length` (characters) while the rest
+      // of the path counted tokens, so at equal token size the gate was ~4x
+      // stricter on CJK than on latin and threw whole batches away — the tail
+      // became unreclaimable (acp-kernel#511, fixed here since the kernel is
+      // our own source). 1250 tokens is the token-caliber equivalent of the
+      // old 5000-char floor for latin text (chars/4), so latin behavior is
+      // unchanged.
+      minCompressRange: 1250,
       maxSummaryLength: 20000,
       minSummaryLength: 50,
     },
@@ -45,13 +53,6 @@ export function defaultConfig(
       enabled: false,
       minReduction: 0.1,
     },
-    imageCompression: {
-      enabled: false,
-      minTokens: 512,
-      maxDimension: 1280,
-      quality: 80,
-      format: "webp",
-    },
     ccr: {
       enabled: false,
       toolName: "acp_retrieve",
@@ -71,9 +72,6 @@ export function defaultConfig(
       ? { ...base.absorb, ...overrides.absorb }
       : base.absorb,
     crush: overrides.crush ? { ...base.crush, ...overrides.crush } : base.crush,
-    imageCompression: overrides.imageCompression
-      ? { ...base.imageCompression, ...overrides.imageCompression }
-      : base.imageCompression,
     ccr: overrides.ccr ? { ...base.ccr, ...overrides.ccr } : base.ccr,
   };
 }
@@ -195,35 +193,6 @@ export function validateConfig(config: Config): string[] {
           );
         }
       }
-    }
-  }
-  if (config.imageCompression) {
-    const ic = config.imageCompression;
-    if (
-      ic.minTokens !== undefined &&
-      (!Number.isFinite(ic.minTokens) || ic.minTokens < 0)
-    ) {
-      errors.push("imageCompression.minTokens must be finite and >= 0");
-    }
-    if (
-      ic.maxDimension !== undefined &&
-      (!Number.isInteger(ic.maxDimension) || ic.maxDimension < 16)
-    ) {
-      errors.push("imageCompression.maxDimension must be an integer >= 16");
-    }
-    if (
-      ic.quality !== undefined &&
-      (!Number.isFinite(ic.quality) || ic.quality < 1 || ic.quality > 100)
-    ) {
-      errors.push("imageCompression.quality must be in [1, 100]");
-    }
-    if (
-      ic.format !== undefined &&
-      ic.format !== "webp" &&
-      ic.format !== "jpeg" &&
-      ic.format !== "png"
-    ) {
-      errors.push('imageCompression.format must be "webp", "jpeg", or "png"');
     }
   }
   if (config.ccr) {

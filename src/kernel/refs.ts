@@ -105,14 +105,6 @@ function allocateFreeRef(
   );
 }
 
-export function rebuildRefIndex(map: MessageRefMap): MessageRefMap {
-  const byRef: Record<string, string> = {};
-  for (const [rawId, ref] of Object.entries(map.byRaw)) {
-    if (ref !== BLOCKED_REF) byRef[ref] = rawId;
-  }
-  return { byRaw: { ...map.byRaw }, byRef };
-}
-
 export function highestUsedIndex(map: MessageRefMap): number {
   let highest = 0;
   for (const ref of Object.values(map.byRaw)) {

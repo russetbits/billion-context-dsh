@@ -10,9 +10,11 @@
  * 94,287 non-reused tokens by ~2.8x.
  *
  * The honest price is therefore: everything AFTER the END edge and nothing before it —
- * the fixed request head (system prompt, tool registry) sits BEFORE every rewrite point
- * so a warm cache reuses it, while an injected row that landed AFTER the rewrite point
- * IS part of this price.
+ * the fixed request head (system prompt, tool registry) sits BEFORE every rewrite point,
+ * so it is outside this price, while an injected row that landed AFTER the rewrite point
+ * IS part of this price. Do NOT explain that boundary by cache reuse: a 2026-11-24 session
+ * on another provider reported 88,775,441 uncached input tokens against 0 cache read and
+ * 0 cache write, so how much the host reuses is not something this file knows.
  */
 
 import { test } from 'node:test'
@@ -44,14 +46,16 @@ function appendInstruction(session: Session, version: string): void {
 function threeSegmentSession(id: string): Session {
   const session = Session.create(id)
   appendTurn(session, 1)
-  appendUser(session, longText('q0', 0))
-  appendAssistant(session, longText('a0', 1), 1, 1)
+  // Each segment must clear MIN_CONDENSE_SPAN_TOKENS (2572 since 2026-11-27,
+  // 900/0.35) to survive the range-table row filter the assertions read.
+  appendUser(session, longText('q0', 0) + longText('q0x', 10))
+  appendAssistant(session, longText('a0', 1) + longText('a0x', 11), 1, 1)
   appendInstruction(session, 'v1')
-  appendUser(session, longText('q1', 2))
-  appendAssistant(session, longText('a1', 3), 1, 3)
+  appendUser(session, longText('q1', 2) + longText('q1x', 12))
+  appendAssistant(session, longText('a1', 3) + longText('a1x', 13), 1, 3)
   appendInstruction(session, 'v2')
-  appendUser(session, longText('q2', 4))
-  appendAssistant(session, longText('a2', 5), 1, 5)
+  appendUser(session, longText('q2', 4) + longText('q2x', 14))
+  appendAssistant(session, longText('a2', 5) + longText('a2x', 15), 1, 5)
   return session
 }
 
@@ -99,7 +103,7 @@ test('the rewrite point IS a lever: an earlier fold is priced dearer', () => {
 })
 
 // The fixed request head (system prompt, tool registry, injected rows) sits BEFORE any
-// rewrite point, so a warm cache reuses it — charging it per fold double-counted it
+// rewrite point, so it is outside this price — charging it per fold double-counted it
 // and inflated the payback gate (round-10 review B1). Measured the same day: folds at
 // two folds at different rewrite points billed 51,122 uncached tokens in total afterwards
 // while the range table quoted ~92K for a row on that same surface.

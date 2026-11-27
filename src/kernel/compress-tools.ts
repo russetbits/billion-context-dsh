@@ -334,23 +334,6 @@ Rules for ALL triggers:
 - Do NOT wrap in code fences, quotes, or commentary.`,
   ],
 ];
-
-export function buildCompressTextSystemPrompt(
-  prompts: Prompts = defaultPrompts,
-  sections?: CompressPromptSections,
-): string {
-  return [
-    prompts.compressPhilosophy,
-    prompts.howToCompressRules,
-    ...applySectionOverrides(TEXT_PROMPT_SECTIONS, sections),
-  ].join("\n\n");
-}
-
-/** Hybrid protocol prompt (codex): compress stays a text marker (batch + STOP
- *  is a poor fit for a single function call), while decompress/search_context/
- *  acp_status are real function tools the model calls directly. The compress
- *  loop already merges text triggers and function tool_calls, so both paths
- *  coexist in one turn. */
 const HYBRID_PROMPT_SECTIONS: ReadonlyArray<
   readonly [keyof CompressPromptSections, string]
 > = [
@@ -388,17 +371,6 @@ The proxy also provides these as real function tools you can call directly (they
 Note: compress is ONLY available via the text marker above (it needs batch ranges + an immediate stop), NOT as a function tool.`,
   ],
 ];
-
-export function buildCompressHybridSystemPrompt(
-  prompts: Prompts = defaultPrompts,
-  sections?: CompressPromptSections,
-): string {
-  return [
-    prompts.compressPhilosophy,
-    prompts.howToCompressRules,
-    ...applySectionOverrides(HYBRID_PROMPT_SECTIONS, sections),
-  ].join("\n\n");
-}
 
 export const DECOMPRESS_TOOL_OPENAI = {
   type: "function" as const,
@@ -478,141 +450,6 @@ export const ACP_CACHE_TOOL_OPENAI = {
     },
   },
 };
-
-export const ACP_TOOLS_OPENAI = [
-  COMPRESS_TOOL_OPENAI,
-  DECOMPRESS_TOOL_OPENAI,
-  SEARCH_CONTEXT_TOOL_OPENAI,
-  ACP_STATUS_TOOL_OPENAI,
-  ACP_CACHE_TOOL_OPENAI,
-] as const;
-
-/** Anthropic-format tools (name + description + input_schema). The Anthropic
- *  request path (ZCode, Claude Code) injects all four so the model can
- *  actually call compress/decompress/search_context/acp_status — the system
- *  prompt describes all four, so declaring only COMPRESS_TOOL left the model
- *  able to see the docs but unable to call the rest. */
-export const DECOMPRESS_TOOL = {
-  name: DECOMPRESS_TOOL_NAME,
-  description: DECOMPRESS_TOOL_OPENAI.function.description,
-  input_schema: DECOMPRESS_TOOL_OPENAI.function.parameters,
-};
-
-export const SEARCH_CONTEXT_TOOL = {
-  name: SEARCH_CONTEXT_TOOL_NAME,
-  description: SEARCH_CONTEXT_TOOL_OPENAI.function.description,
-  input_schema: SEARCH_CONTEXT_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_STATUS_TOOL = {
-  name: ACP_STATUS_TOOL_NAME,
-  description: ACP_STATUS_TOOL_OPENAI.function.description,
-  input_schema: ACP_STATUS_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_CACHE_TOOL = {
-  name: ACP_CACHE_TOOL_NAME,
-  description: ACP_CACHE_TOOL_DESCRIPTION,
-  input_schema: ACP_CACHE_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_TOOLS_ANTHROPIC = [
-  COMPRESS_TOOL,
-  DECOMPRESS_TOOL,
-  SEARCH_CONTEXT_TOOL,
-  ACP_STATUS_TOOL,
-  ACP_CACHE_TOOL,
-] as const;
-
-// Responses API flat format (defined after the OpenAI chat constants).
-export const COMPRESS_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: COMPRESS_TOOL_NAME,
-  description: COMPRESS_TOOL.description,
-  parameters: COMPRESS_TOOL_OPENAI.function.parameters,
-};
-
-export const DECOMPRESS_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: DECOMPRESS_TOOL_OPENAI.function.name,
-  description: DECOMPRESS_TOOL_OPENAI.function.description,
-  parameters: DECOMPRESS_TOOL_OPENAI.function.parameters,
-};
-
-export const SEARCH_CONTEXT_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: SEARCH_CONTEXT_TOOL_OPENAI.function.name,
-  description: SEARCH_CONTEXT_TOOL_OPENAI.function.description,
-  parameters: SEARCH_CONTEXT_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_STATUS_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: ACP_STATUS_TOOL_OPENAI.function.name,
-  description: ACP_STATUS_TOOL_OPENAI.function.description,
-  parameters: ACP_STATUS_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_CACHE_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: ACP_CACHE_TOOL_NAME,
-  description: ACP_CACHE_TOOL_DESCRIPTION,
-  parameters: ACP_CACHE_TOOL_OPENAI.function.parameters,
-};
-
-/** All ACP tools in Responses API flat format, matching ACP_TOOL_NAMES. */
-export const ACP_TOOLS_RESPONSES = [
-  COMPRESS_TOOL_RESPONSES,
-  DECOMPRESS_TOOL_RESPONSES,
-  SEARCH_CONTEXT_TOOL_RESPONSES,
-  ACP_STATUS_TOOL_RESPONSES,
-  ACP_CACHE_TOOL_RESPONSES,
-] as const;
-
-/** Read-only ACP tools (no compress) in Responses flat format. Used for the
- *  hybrid protocol (codex): compress stays a text marker (batch + STOP), while
- *  decompress/search_context/acp_status are injected as real function tools so
- *  the model can call them directly instead of emitting text triggers.
- *  Empirically (direct comfly A/B) declaring these tools does NOT disable
- *  codex code_mode — the earlier "tools can't coexist" assumption was wrong. */
-export const ACP_READONLY_TOOLS_RESPONSES = [
-  DECOMPRESS_TOOL_RESPONSES,
-  SEARCH_CONTEXT_TOOL_RESPONSES,
-  ACP_STATUS_TOOL_RESPONSES,
-  ACP_CACHE_TOOL_RESPONSES,
-] as const;
-
-/** All ACP tool names (dynamic membership — Set, not a static record). Does
- *  NOT include absorb or acp_retrieve: both are opt-in (config.absorb.enabled
- *  / config.ccr.enabled) and hosts only register/inject them when on. */
-export const ACP_TOOL_NAMES: ReadonlySet<string> = new Set([
-  COMPRESS_TOOL_NAME,
-  DECOMPRESS_TOOL_NAME,
-  SEARCH_CONTEXT_TOOL_NAME,
-  ACP_STATUS_TOOL_NAME,
-  ACP_CACHE_TOOL_NAME,
-]);
-
-/** compress/decompress: mutate history → must drive the compress loop (their
- *  result is folded into the request before the model continues). */
-export const ACP_MUTATING_TOOLS: ReadonlySet<string> = new Set([
-  COMPRESS_TOOL_NAME,
-  DECOMPRESS_TOOL_NAME,
-]);
-
-/** acp_status/search_context/acp_cache: read-only → must NOT loop. Looping them
- *  made the model re-call until the 5× limit and discarded the whole turn. */
-export const ACP_READONLY_TOOLS: ReadonlySet<string> = new Set([
-  SEARCH_CONTEXT_TOOL_NAME,
-  ACP_STATUS_TOOL_NAME,
-  ACP_CACHE_TOOL_NAME,
-]);
-
-/** Opt-in absorb tool (instant tool-result absorption). Inject/register only
- *  when config.absorb.enabled — NOT part of ACP_TOOLS_* arrays. */
-export const ABSORB_TOOL_DESCRIPTION =
-  "Distill a tool result into a compact summary you write. REQUIRED immediately after a tool result ends with an [ACP absorb] instruction: pass its ref and the distilled essentials (outcome, key values, paths:lines, errors, decisions). The original output is then removed from context; your summary is the durable record.";
-
 const ABSORB_PARAMETERS = {
   type: "object" as const,
   properties: {
@@ -629,106 +466,6 @@ const ABSORB_PARAMETERS = {
   },
   required: ["ref", "summary"],
 };
-
-export const ABSORB_TOOL = {
-  name: ABSORB_TOOL_NAME,
-  description: ABSORB_TOOL_DESCRIPTION,
-  input_schema: ABSORB_PARAMETERS,
-};
-
-export const ABSORB_TOOL_OPENAI = {
-  type: "function" as const,
-  function: {
-    name: ABSORB_TOOL_NAME,
-    description: ABSORB_TOOL_DESCRIPTION,
-    parameters: ABSORB_PARAMETERS,
-  },
-};
-
-// Gemini native format: flat `{ name, description, parameters }` function
-// declarations (no `{type:"function"}` wrapper), injected as
-// `tools[].functionDeclarations`.
-export const COMPRESS_TOOL_GOOGLE = {
-  name: COMPRESS_TOOL_NAME,
-  description: COMPRESS_TOOL.description,
-  // `anyOf` is rejected by older API revisions, so `content` declares the
-  // object form; a JSON-encoded string of that array is still accepted by
-  // parseCompressInput, and the line form (a summary whose first line is
-  // 'm00150–m00220 optional topic') is documented in the description.
-  parameters: {
-    type: "object",
-    properties: {
-      topic: {
-        type: "string",
-        description: "Optional short title for the compressed range",
-      },
-      content: {
-        type: "array",
-        description:
-          "One or more ranges to compress into separate summary blocks. Object form: {startId,endId,summary,topic?}. A JSON-encoded string of that array is also accepted; in the line form the summary begins with its own first line 'm00150–m00220 optional topic', the rest being the summary markdown verbatim. REQUIRED — compress without content is invalid.",
-        items: {
-          type: "object",
-          properties: {
-            topic: { type: "string" },
-            startId: {
-              type: "string",
-              description: "mNNNNN ref at the start of the range",
-            },
-            endId: {
-              type: "string",
-              description: "mNNNNN ref at the end of the range",
-            },
-            summary: {
-              type: "string",
-              description: "Self-contained summary replacing the range",
-            },
-          },
-          required: ["startId", "endId", "summary"],
-        },
-      },
-    },
-    required: ["content"],
-  },
-};
-
-export const DECOMPRESS_TOOL_GOOGLE = {
-  name: DECOMPRESS_TOOL_NAME,
-  description: DECOMPRESS_TOOL_OPENAI.function.description,
-  parameters: DECOMPRESS_TOOL_OPENAI.function.parameters,
-};
-
-export const SEARCH_CONTEXT_TOOL_GOOGLE = {
-  name: SEARCH_CONTEXT_TOOL_NAME,
-  description: SEARCH_CONTEXT_TOOL_OPENAI.function.description,
-  parameters: SEARCH_CONTEXT_TOOL_OPENAI.function.parameters,
-};
-
-export const ACP_STATUS_TOOL_GOOGLE = {
-  name: ACP_STATUS_TOOL_NAME,
-  description: ACP_STATUS_TOOL_OPENAI.function.description,
-  parameters: ACP_STATUS_TOOL_OPENAI.function.parameters,
-};
-
-/** All ACP tools in Gemini flat format, matching ACP_TOOL_NAMES. */
-export const ACP_TOOLS_GOOGLE = [
-  COMPRESS_TOOL_GOOGLE,
-  DECOMPRESS_TOOL_GOOGLE,
-  SEARCH_CONTEXT_TOOL_GOOGLE,
-  ACP_STATUS_TOOL_GOOGLE,
-] as const;
-
-/** Opt-in absorb tool in Gemini flat format (config.absorb.enabled). */
-export const ABSORB_TOOL_GOOGLE = {
-  name: ABSORB_TOOL_NAME,
-  description: ABSORB_TOOL_DESCRIPTION,
-  parameters: ABSORB_PARAMETERS,
-};
-
-/** Opt-in image_full tool (restore original-resolution images for a previously
- *  downscaled message). Inject/register only when
- *  config.imageCompression.enabled — NOT part of ACP_TOOLS_* arrays. */
-export const IMAGE_FULL_TOOL_DESCRIPTION =
-  'Restore original-resolution images for a previously downscaled message. Call when you cannot read details (text, colors, alignment) in a reduced image: pass the message ref ("mNNNNN") from the [Downscaled screenshots] note. Full resolution applies for the rest of this session.';
 
 const IMAGE_FULL_PARAMETERS = {
   type: "object" as const,
@@ -747,9 +484,6 @@ const IMAGE_FULL_PARAMETERS = {
  *  opt-in pattern as absorb). */
 export const RETRIEVE_TOOL_NAME = "acp_retrieve";
 
-export const RETRIEVE_TOOL_DESCRIPTION =
-  "Retrieve the full original text of a stored tool result. REQUIRED when you need details from a placeholder that starts with 📦 [acp-stored #mNNNNN: pass its ref. Returns the exact original text; the placeholder stays in context. Unknown refs return not-found.";
-
 const RETRIEVE_PARAMETERS = {
   type: "object" as const,
   properties: {
@@ -761,46 +495,14 @@ const RETRIEVE_PARAMETERS = {
   required: ["ref"],
 };
 
-export const IMAGE_FULL_TOOL = {
-  name: IMAGE_FULL_TOOL_NAME,
-  description: IMAGE_FULL_TOOL_DESCRIPTION,
-  input_schema: IMAGE_FULL_PARAMETERS,
-};
-
-export const IMAGE_FULL_TOOL_OPENAI = {
-  type: "function" as const,
-  function: {
-    name: IMAGE_FULL_TOOL_NAME,
-    description: IMAGE_FULL_TOOL_DESCRIPTION,
-    parameters: IMAGE_FULL_PARAMETERS,
-  },
-};
-
-export const IMAGE_FULL_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: IMAGE_FULL_TOOL_OPENAI.function.name,
-  description: IMAGE_FULL_TOOL_OPENAI.function.description,
-  parameters: IMAGE_FULL_TOOL_OPENAI.function.parameters,
-};
-
-export const RETRIEVE_TOOL = {
-  name: RETRIEVE_TOOL_NAME,
-  description: RETRIEVE_TOOL_DESCRIPTION,
-  input_schema: RETRIEVE_PARAMETERS,
-};
-
-export const RETRIEVE_TOOL_OPENAI = {
-  type: "function" as const,
-  function: {
-    name: RETRIEVE_TOOL_NAME,
-    description: RETRIEVE_TOOL_DESCRIPTION,
-    parameters: RETRIEVE_PARAMETERS,
-  },
-};
-
-export const RETRIEVE_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: RETRIEVE_TOOL_NAME,
-  description: RETRIEVE_TOOL_DESCRIPTION,
-  parameters: RETRIEVE_PARAMETERS,
-};
+/** The ACP tool names this engine registers. The set deliberately does NOT include
+ *  absorb or acp_retrieve: both are opt-in (config.absorb.enabled / config.ccr.enabled)
+ *  and hosts only register/inject them when on. Kept because absorb.ts and ccr.ts both
+ *  gate on it (`ACP_TOOL_NAMES.has(toolName)`). */
+export const ACP_TOOL_NAMES: ReadonlySet<string> = new Set([
+  COMPRESS_TOOL_NAME,
+  DECOMPRESS_TOOL_NAME,
+  SEARCH_CONTEXT_TOOL_NAME,
+  ACP_STATUS_TOOL_NAME,
+  ACP_CACHE_TOOL_NAME,
+]);

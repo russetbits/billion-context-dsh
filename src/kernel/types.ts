@@ -175,21 +175,6 @@ export interface CrushConfig {
     strategies?: Record<string, CrushStrategyOverride>;
 }
 export type ImageFormat = "webp" | "jpeg" | "png";
-/** How upstream bills this image's payload: pixel-tile model (Anthropic / OpenAI high-detail) or raw byte counting (some relays). */
-export type ImageBillingMode = "pixels" | "bytes";
-/** Image pre-compression routing/downsample + image_full restore (#353). Hosts perform the three-level (global → provider → model) sub-field merge exactly like absorb. Default off: disabled ⇒ byte-identical pass-through. */
-export interface ImageCompressionConfig {
-    enabled: boolean;
-    /** Only route images whose token estimate >= this. Default 512. */
-    minTokens?: number;
-    /** Longest side (px) of the downsample recipe. Default 1280. */
-    maxDimension?: number;
-    /** Lossy encode quality (1-100) of the downsample recipe. Default 80. */
-    quality?: number;
-    /** Encode format of the downsample recipe. Default "webp". */
-    format?: ImageFormat;
-}
-/** One arrival-time image downsample, reported by the host after executing the kernel's recipe. Drives image_full validation and session stats. */
 export interface ImageShrinkRecord {
     ref: string;
     rawMessageId: string;
@@ -224,12 +209,6 @@ export interface CcrConfig {
 export interface CompressionState {
     blocks: CompressionBlock[];
     messageRefs: MessageRefMap;
-    /** First-render token count per message ref (mNNNNN). Written once when a
-     *  message is first rendered, then read forever — stable across density
-     *  recalibration so rendered <acp tokens> tags do not churn and bust the
-     *  provider prefix cache. Keyed by ref (not raw id): refs survive restarts
-     *  and omp live-N raw-id replacement. */
-    tokenSnapshot: Record<string, number>;
     nudge: NudgeState;
     stats: CompressionStats;
     /** Instant tool-result absorption records. Optional: pre-absorb persisted states lack it. */
@@ -320,7 +299,11 @@ export interface TruncateConfig {
     terminalEscapeAfter?: number;
 }
 export interface CompressValidationConfig {
-    /** Minimum total chars of original messages in a range to allow compression. 0 = disabled. Default 5000. */
+    /** Minimum total TOKENS of original messages in a range to allow
+     *  compression — the same caliber every nudge-path threshold uses. 0 = disabled.
+     *  Default 1250 (the token equivalent of the historical 5000-char floor for
+     *  latin text; it used to be compared against raw character counts, which
+     *  made CJK ~4x harder to compress at the same token size). */
     minCompressRange: number;
     /** Maximum summary length (chars). Summary exceeding this is rejected unless summaryMaxChars override is used. 0 = disabled. Default 20000. */
     maxSummaryLength: number;
@@ -369,40 +352,15 @@ export interface Config {
     rules?: RulesConfig;
     /** Deterministic tool-result compression, tier 1 of the absorb gate (see crush.ts). Requires absorb enabled. */
     crush?: CrushConfig;
-    /** Image pre-compression routing/downsample + image_full restore (see image-compress.ts). Absent/disabled = feature off. */
-    imageCompression?: ImageCompressionConfig;
     /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
     ccr?: CcrConfig;
     messageFilters?: import("./filter/types.ts").MessageFiltersConfig;
-}
-export type CompressMode = "range" | "message";
-export interface CompressRangeSpec {
-    startRef: string;
-    endRef: string;
-    summary: string;
-    topic?: string;
-    compressCallId?: string;
-    /** Per-call override for max summary length. Model can set this when content needs more detail. */
-    summaryMaxChars?: number;
-}
-export interface CompressCall {
-    mode: CompressMode;
-    ranges: CompressRangeSpec[];
 }
 export interface CompressibleRange {
     startRef: string;
     endRef: string;
     count: number;
     tokens: number;
-    /** Range size in characters (sum of message text lengths). The apply-side
-     *  minCompressRange gate counts raw `msg.text.length`, so recommend-side
-     *  gates must use this field — NOT `tokens` — or the two sides disagree
-     *  whenever a host injects a tokenizer where tokens != chars/4 (e.g. a
-     *  CJK-aware estimator: 1 token per char, making `tokens*4` a ~4x
-     *  overestimate). Always set on ranges produced by buildCompressibleRanges
-     *  / mergeRangesToThreshold; hand-built ranges without it fall back to the
-     *  historical tokens*4 estimate for backwards compat. */
-    chars?: number;
     toolPct: number;
     textPct: number;
     dangerous?: boolean;

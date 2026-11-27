@@ -285,43 +285,45 @@ function cjkDenseSession(turns: number, charsPerMessage: number): Session {
   return session
 }
 
-test('kernel range source: CJK sessions lose ranges to the kernel char-based merge floor (0.0.101 characterization)', () => {
-  // Kernel 0.0.101 rewrote `mergeRangesToThreshold`: it batches candidates by
-  // ARRAY-INDEX GAPS and DROPS any batch below `minCompressRange`. That floor is
-  // counted in CHARS, while every other threshold on the nudge path is counted in
-  // TOKENS — and CJK carries ~1 token per char, so a CJK-heavy batch clears the
-  // token floor while still sitting under the char floor and is thrown away.
-  //
-  // Consequence on this fixture (6 structurally identical work turns): with latin
-  // text the table offers 6 ranges; with CJK text of the same shape it offers 3,
-  // so the whole tail is unreclaimable — the model cannot compress those consumed
+test('kernel range source: the merge floor is TOKEN-caliber, so CJK offers the same ranges as latin', () => {
+  // Regression for the gate that used to compare `minCompressRange` against
+  // CHARACTERS while every other threshold on the nudge path counts tokens
+  // (acp-kernel#511, filed 2026-10-08). CJK carries ~1 token per char, so a
+  // CJK batch at the same token size sat ~4x further from the floor and whole
+  // tail ranges were thrown away — the model could not compress those consumed
   // tool outputs at all, which is the one thing the range table exists for.
   //
-  // The CONTROL is what proves the gate is the char floor rather than "small CJK
-  // content": growing the same fixture's per-message size from 1600 to 4000 chars
-  // brings the latin count back. Flip these numbers — and the margin comment in
-  // `tests/kernel-count-tokens-default.test.ts` — when the kernel stops sizing
-  // that floor in chars; the real fix belongs upstream, not here.
-  //
-  // UPSTREAM: https://github.com/ranxianglei/acp-kernel/issues/511 (filed
-  // 2026-10-08) — the floor is compared against CHARACTERS while every other
-  // threshold on this path is token-based. When that fix ships: bump the pin,
-  // then flip this test from characterization to regression (the CJK fixture must
-  // offer the same 6 ranges as the latin control) and delete this marker.
-  // Tracked in docs/upstream-tracker.md.
+  // Fixed inside `src/kernel/` now that the kernel is our own source: the gate
+  // counts tokens through the injected (CJK-aware) counter on BOTH sides
+  // (`mergeRangesToThreshold` and the apply-side pre-check), and the shipped
+  // default became 1250 tokens — the token-caliber equivalent of the old
+  // 5000-char floor for latin text, so latin behavior is unchanged. Flip these
+  // numbers back to 6/3/6 and the gate is char-counting again.
   const latinSession = denseSession(6)
   const latin = buildCompressibleSeqRanges(latinSession, kernelProbe(latinSession).view, { preserveRecent: 0 })
   assert.equal(latin.length, 6, 'the latin fixture offers one range per work turn')
 
   const cjkSession = cjkDenseSession(6, 1600)
   const cjk = buildCompressibleSeqRanges(cjkSession, kernelProbe(cjkSession).view, { preserveRecent: 0 })
-  assert.equal(cjk.length, 3, 'CJK: the char-based merge floor drops the tail ranges')
+  // Row COUNT can differ from the latin control — each CJK row is ~4x bigger in
+  // tokens, so a stretch that merged into one latin batch can stand alone here.
+  // What must NOT happen is CJK offering FEWER rows or stopping earlier: that was
+  // the char floor eating the tail.
   assert.ok(
-    cjk[cjk.length - 1]!.end < latin[latin.length - 1]!.end,
-    'the dropped tail is real: the CJK table stops well before the latin one',
+    cjk.length >= latin.length,
+    `CJK must offer at least as many ranges as latin (got ${cjk.length} vs ${latin.length})`,
+  )
+  assert.equal(
+    cjk[cjk.length - 1]!.end,
+    latin[latin.length - 1]!.end,
+    'no CJK tail is dropped: the table reaches as far as the latin one',
   )
 
   const biggerSession = cjkDenseSession(6, 4000)
   const bigger = buildCompressibleSeqRanges(biggerSession, kernelProbe(biggerSession).view, { preserveRecent: 0 })
-  assert.equal(bigger.length, 6, 'control: larger CJK messages clear the CHAR floor and the ranges return')
+  assert.ok(
+    bigger.length >= latin.length,
+    `larger CJK messages stay offered (got ${bigger.length} rows vs latin ${latin.length})`,
+  )
+  assert.equal(bigger[bigger.length - 1]!.end, latin[latin.length - 1]!.end, 'the bigger fixture also reaches the tail')
 })

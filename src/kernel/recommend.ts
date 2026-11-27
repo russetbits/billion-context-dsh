@@ -168,7 +168,6 @@ export function buildCompressibleRanges(
     ref: string;
     gapBefore: boolean;
     tokens: number;
-    chars: number;
     isTool: boolean;
     isUser: boolean;
     index: number;
@@ -248,7 +247,6 @@ export function buildCompressibleRanges(
       ref,
       gapBefore: skipSinceCompressible,
       tokens: countMessageTokens(msg, countTokens),
-      chars: (msg.text ?? "").length,
       isTool: isToolMessage(msg),
       isUser: msg.role === "user",
       index: msgIndex,
@@ -296,7 +294,6 @@ export function buildCompressibleRanges(
       endIndex: first.index,
       count: 1,
       tokens: first.tokens,
-      chars: first.chars,
       toolPct: first.isTool ? 100 : 0,
       textPct: first.isTool ? 0 : 100,
       userMsgs: first.isUser ? 1 : 0,
@@ -307,7 +304,6 @@ export function buildCompressibleRanges(
       range.endIndex = info.index;
       range.count++;
       range.tokens += info.tokens;
-      range.chars = (range.chars ?? 0) + info.chars;
       if (info.isUser) range.userMsgs = (range.userMsgs ?? 0) + 1;
       if (info.isTool) {
         range.toolPct = Math.round(
@@ -365,7 +361,6 @@ function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
   const last = batch[batch.length - 1]!;
   const count = batch.reduce((s, r) => s + r.count, 0);
   const tokens = batch.reduce((s, r) => s + r.tokens, 0);
-  const chars = batch.reduce((s, r) => s + rangeChars(r), 0);
   const toolPct = Math.round(
     batch.reduce((s, r) => s + r.toolPct * r.count, 0) / count,
   );
@@ -374,7 +369,6 @@ function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
     endRef: last.endRef,
     count,
     tokens,
-    chars,
     toolPct,
     textPct: 100 - toolPct,
     userMsgs: batch.reduce((s, r) => s + (r.userMsgs ?? 0), 0),
@@ -389,32 +383,34 @@ function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
   return merged;
 }
 
-/** Effective size of a range in characters — the unit the apply-side
- *  minCompressRange gate uses. Falls back to the historical tokens*4
- *  estimate only for hand-built ranges that predate the `chars` field. */
-function rangeChars(r: CompressibleRange): number {
-  return r.chars ?? r.tokens * 4;
+/** Effective size of a range in TOKENS — the unit the apply-side
+ *  minCompressRange gate counts. Both sides share this one caliber; the
+ *  historical character version made the floor ~4x stricter on CJK than on
+ *  latin at equal token size, so whole batches were thrown away
+ *  (acp-kernel#511, fixed here now that the kernel is our own source). */
+function rangeTokens(r: CompressibleRange): number {
+  return r.tokens;
 }
 
-/** Merge adjacent ranges into batches that clear `minChars` of REAL text —
- *  the same accounting `applyCompression` uses — so a recommended range is
- *  never below the threshold the kernel would atomically reject. Batching by
- *  token estimates (tokens*4) instead broke whenever the host injected a
- *  tokenizer where tokens != chars/4 (CJK-aware estimators are ~1:1, so
- *  tokens*4 overestimated size ~4x and nudge recommended ranges the apply
- *  side then refused). Invariant: EVERY returned batch alone clears
- *  `minChars`. A sub-threshold tail is folded into the preceding batch
- *  (overshoot allowed); if no batch precedes it, nothing is emitted — the
- *  whole remainder is below the gate, so no selection of it can pass and
- *  offering it only yields guaranteed-rejected calls (billion-context #847). */
+/** Merge adjacent ranges into batches that clear `minTokens` of REAL
+ *  compressible content — the same accounting `applyCompression` uses — so a
+ *  recommended range is never below the threshold the kernel would atomically
+ *  reject. The unit must match the apply side EXACTLY: pricing in a different
+ *  caliber broke whenever a host injected a tokenizer where tokens != chars/4
+ *  (billion-context #847 was that mismatch seen from the char side).
+ *  Invariant: EVERY returned batch alone clears `minTokens`. A sub-threshold
+ *  tail is folded into the preceding batch (overshoot allowed); if no batch
+ *  precedes it, nothing is emitted — the whole remainder is below the gate, so
+ *  no selection of it can pass and offering it only yields guaranteed-rejected
+ *  calls (billion-context #847). */
 export function mergeRangesToThreshold(
   ranges: CompressibleRange[],
-  minChars: number,
+  minTokens: number,
 ): CompressibleRange[] {
-  if (minChars <= 0 || ranges.length === 0) return ranges;
+  if (minTokens <= 0 || ranges.length === 0) return ranges;
   const result: CompressibleRange[] = [];
   let batch: CompressibleRange[] = [];
-  let batchChars = 0;
+  let batchTokens = 0;
   // Close the running batch at a boundary: emit it only when it alone clears
   // the gate. A sub-threshold segment bounded by a gap cannot be offered (it
   // fails the apply-side #847 gate) and must not be stretched across the gap
@@ -422,9 +418,9 @@ export function mergeRangesToThreshold(
   // content (#498).
   const closeBatch = () => {
     if (batch.length > 0) {
-      if (batchChars >= minChars) result.push(mergeBatch(batch));
+      if (batchTokens >= minTokens) result.push(mergeBatch(batch));
       batch = [];
-      batchChars = 0;
+      batchTokens = 0;
     }
   };
   for (const r of ranges) {
@@ -442,8 +438,8 @@ export function mergeRangesToThreshold(
       closeBatch();
     }
     batch.push(r);
-    batchChars += rangeChars(r);
-    if (batchChars >= minChars) closeBatch();
+    batchTokens += rangeTokens(r);
+    if (batchTokens >= minTokens) closeBatch();
   }
   if (batch.length > 0 && result.length > 0) {
     const prev = result[result.length - 1]!;
@@ -453,7 +449,7 @@ export function mergeRangesToThreshold(
       batch[0]!.startIndex <= prev.endIndex + 1;
     if (contiguous) {
       result[result.length - 1] = mergeBatch([prev, ...batch]);
-    } else if (batchChars >= minChars) {
+    } else if (batchTokens >= minTokens) {
       result.push(mergeBatch(batch));
     }
   }

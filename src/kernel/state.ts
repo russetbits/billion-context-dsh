@@ -4,7 +4,6 @@ export function createInitialState(): CompressionState {
   return {
     blocks: [],
     messageRefs: { byRaw: {}, byRef: {} },
-    tokenSnapshot: {},
     nudge: {
       lastPerMessageNudgeTokens: 0,
       lastNudgeShownTokens: 0,
@@ -62,14 +61,6 @@ export function coveredMessageIds(state: CompressionState): Set<string> {
     for (const id of block.effectiveMessageIds) covered.add(id);
   }
   return covered;
-}
-
-export function highestActiveTier(state: CompressionState): 0 | 1 | 2 | 3 {
-  let highest: 0 | 1 | 2 | 3 = 0;
-  for (const block of state.blocks) {
-    if (block.active && block.tier > highest) highest = block.tier;
-  }
-  return highest;
 }
 
 export function advanceSurvival(

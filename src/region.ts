@@ -7,7 +7,7 @@
  * as the shadow price, land the `user/message` surface replacement carrying the
  * summary under `compactCheckpointSource`, and release the lock with
  * `compaction/end`. The original events stay in the append-only log, so
- * decompress/search/status can rebuild everything from the log.
+ * recall/search/status can rebuild everything from the log.
  * @module billion-context-dsh/region
  */
 
@@ -29,6 +29,7 @@ import {
   mediaBlocksOfEvent,
   extractText,
   isAgentInstructionsRow,
+  isEngineAuthoredSummary,
   isCheckpointNode,
   isRealUserTurn,
   isSkillCatalogRow,
@@ -75,6 +76,19 @@ export interface AcpBlockLedgerEntry {
   readonly effectiveMessageIds?: readonly string[]
   /** B3: acceptance readings that were already green before compression (absent when the compress call carried none). */
   readonly verifiedReadings?: readonly string[]
+  /**
+   * True when this `compaction/summary` was written by ANOTHER `CompactionEngine`
+   * backend mounted on the same session (the host root `compaction-basic`, whose
+   * `disabled: true` row a user can drop, or a realm-local fallback). Such a block
+   * carries no ACP ledger payload, no engine summary frame, and it never entered
+   * the kernel's block store — so it must NOT receive a synthesised `bN` (see
+   * {@link blockRegistry}, which keeps them in their own `native` namespace).
+   * Proven by three facts together: no recorded `kernelBlockId`, no engine-written
+   * provenance on the summary text, and an LLM call recorded on the event
+   * (`llmStreamCall`/`usage` — the shape the basic backend writes; this engine
+   * never calls an LLM to summarize, design decision 4).
+   */
+  readonly native?: boolean
   /** Unix epoch ms of the compaction/summary event. */
   readonly createdAt: number
 }
@@ -212,16 +226,28 @@ function recoverStaleRange(session: Session, start: number, end: number): StaleR
     const failedEdge = eventAtOf(session, start) === undefined ? start : end
     return { kind: 'unresolvable', failedEdge }
   }
-  const liveInside = session.surface.nodes
-    .filter((seq) => seq >= start && seq <= end)
-    .sort((a, b) => a - b)
-  const plain = liveInside.filter((seq) => {
+  // Keep the SURFACE's positional order — never sort by seq value. The surface is
+  // locally non-monotonic after earlier replacements, so the numerically smallest
+  // surviving seq can sit AFTER the numerically largest one. Sorting by value made
+  // this function hand back an interval whose edges are reversed in position, and
+  // resolveSurfaceRange then threw `reversed range a..b` for two ascending seqs
+  // (live 2026-11-25: condense picked 5062..5697 and failed twice, deterministically).
+  // The value window is [min, max] of the two edges: on a locally non-monotonic
+  // surface a POSITIONALLY ascending requested span can read start > end in
+  // VALUES (live 2026-11-26, a live session — `recoverStaleRange(11, 9)`
+  // matched nothing because 11 > 9 and reported a fully-shadowed span for a
+  // span that had live content). Membership is a value question (which seqs
+  // fall between the two requested seqs numerically) and stays value-based;
+  // ORDER is positional and is preserved below (never sorted).
+  const lo = Math.min(start, end)
+  const hi = Math.max(start, end)
+  const plain = session.surface.nodes.filter((seq) => seq >= lo && seq <= hi).filter((seq) => {
     const event = eventAtOf(session, seq)!
     return !isCheckpointNode(event) && !isSystemNode(event)
   })
   if (plain.length === 0) {
     const coveringBlockIds = rebuildBlockLedger(sessionEventsOf(session))
-      .filter((entry) => entry.shadowedSeqs.some((seq) => seq >= start && seq <= end))
+      .filter((entry) => entry.shadowedSeqs.some((seq) => seq >= lo && seq <= hi))
       .map((entry) => entry.blockId)
     return { kind: 'already-compressed', coveringBlockIds }
   }
@@ -265,9 +291,16 @@ export function resolveSurfaceRange(
   end: number,
 ): ResolvedSurfaceRange {
   const nodes = session.surface.nodes
-  if (start > end) {
-    throw new Error(`billion-context-dsh: reversed range ${start}..${end}`)
-  }
+  // Positional order is the ONLY order a surface span is judged by: after a
+  // compaction replace the checkpoint node lands mid-array carrying a HIGHER
+  // seq than its neighbours, so a positionally ascending span can legitimately
+  // read `start > end` in VALUES (live 2026-11-25/26, a live session: a
+  // cut-around piece [368, 326] — positions 89→90, values inverted — threw
+  // "reversed range 368..326" here and poisoned every compress whose span was
+  // split around a guarded row; every downstream consumer — shadowedSeqsOf,
+  // isExactSurfaceSpan, the host's own surfaceOp replace — is positional too).
+  // A genuinely reversed call is caught by the POSITIONAL check below, which
+  // also covers the both-edges-missing path via the stale recovery.
   let requestedStartIdx = nodes.indexOf(start as SurfaceSeq)
   let requestedEndIdx = nodes.indexOf(end as SurfaceSeq)
   let recovered = false
@@ -301,11 +334,11 @@ export function resolveSurfaceRange(
   if (requestedStartIdx > requestedEndIdx) {
     throw new Error(`billion-context-dsh: reversed range ${start}..${end}`)
   }
-  // Belt-and-braces: the surface can be locally out of order after surface
-  // replacements, so index order alone does not guarantee value order.
-  if (start > end) {
-    throw new Error(`billion-context-dsh: reversed range ${start}..${end}`)
-  }
+  // Both edges sit on the surface in positional order — a value-inverted span
+  // here is a legal cut on a locally non-monotonic surface, not an error. The
+  // former value-order "belt-and-braces" throw was exactly the false rejection
+  // above; the shadowed slice and every durable write are positional, so no
+  // invariant is violated by returning it.
   // A boundary must be BOTH tool-pairing-balanced AND anchorable: the cut must
   // map onto kernel refs that name the shadowed span (bare-`${seq}` id, a
   // multi-call node's `${seq}#${callId}` sub-ids, or the empty-result fallback
@@ -335,7 +368,10 @@ export function resolveSurfaceRange(
   while (endIdx >= startIdx && !cleanAfter(endIdx)) {
     endIdx -= 1
   }
-  if (startIdx <= endIdx && nodes[startIdx]! <= nodes[endIdx]!) {
+  // Positional order only (see the header note on resolveSurfaceRange): the
+  // former `nodes[startIdx] <= nodes[endIdx]` value gate rejected legal
+  // positionally-ascending spans on a locally non-monotonic surface.
+  if (startIdx <= endIdx) {
     return recovered
       ? { start: nodes[startIdx]!, end: nodes[endIdx]!, recovered: true }
       : { start: nodes[startIdx]!, end: nodes[endIdx]! }
@@ -360,11 +396,11 @@ export function resolveSurfaceRange(
   while (endIdx < nodes.length - 1 && !cleanAfter(endIdx)) {
     endIdx += 1
   }
-  // Value order guard: the surface is locally non-monotonic after replacements
-  // (a checkpoint seq inserted ahead of older residual nodes), so index order
-  // alone is not enough — never return a span whose end seq is numerically
-  // BEFORE its start seq. The caller (nudge / compress) skips such a span.
-  if (cleanBefore(startIdx) && cleanAfter(endIdx) && nodes[startIdx]! <= nodes[endIdx]!) {
+  // Positional order only (see the header note on resolveSurfaceRange): the
+  // value-order guard here rejected legal positionally-ascending spans on a
+  // locally non-monotonic surface — the caller skips nothing; a positional
+  // span is shadowed positionally by every downstream consumer.
+  if (cleanBefore(startIdx) && cleanAfter(endIdx)) {
     return { start: nodes[startIdx]!, end: nodes[endIdx]! }
   }
   throw new Error(
@@ -397,7 +433,10 @@ export function isExactSurfaceSpan(
   end: number,
   declared: readonly number[],
 ): boolean {
-  if (start > end || declared.length === 0) return false
+  // Positional order only (see resolveSurfaceRange's header note); a span whose
+  // edges left the surface entirely is still refused by the positional
+  // comparison against the declared slice.
+  if (session.surface.nodes.indexOf(start as SurfaceSeq) > session.surface.nodes.indexOf(end as SurfaceSeq)) return false
   const nodes = session.surface.nodes
   const startIdx = nodes.indexOf(start as SurfaceSeq)
   const endIdx = nodes.indexOf(end as SurfaceSeq)
@@ -541,7 +580,12 @@ export function runCompactionTransaction(
   // compaction/start and compaction/summary and then leave a dangling start
   // (poisoning every later compress call) plus an orphan summary in the ledger.
   // Validating the edges up front keeps a bad range a clean, zero-write no-op.
-  if (input.start > input.end) {
+  // Positional order only (see resolveSurfaceRange's header note): the
+  // value check `start > end` rejected legal positionally-ascending spans on a
+  // locally non-monotonic surface and would have made every durable write there
+  // impossible. An edge missing from the SURFACE (but present in the log) is
+  // still caught by the isExactSurfaceSpan positional comparison below.
+  if (session.surface.nodes.indexOf(input.start as SurfaceSeq) > session.surface.nodes.indexOf(input.end as SurfaceSeq)) {
     throw new Error(`billion-context-dsh: reversed range ${input.start}..${input.end}`)
   }
   if (eventAtOf(session, input.start) === undefined || eventAtOf(session, input.end) === undefined) {
@@ -596,7 +640,7 @@ export function runCompactionTransaction(
     // Engine-written summaries (the overflow marker) stay unframed because
     // `withSummaryFramePrefix` recognizes them by content — one rule shared with
     // the projection net in src/messages.ts, so what the model sees and what the
-    // decompress header reads back are the same bytes.
+    // recall's block header reads back are the same bytes.
     const framedSummary = prefixSummaryBlocks(input.summary)
     seqs.push(session.append('compaction/summary', {
       compactionId,
@@ -715,10 +759,19 @@ export function rebuildBlockLedger(events: readonly SessionEvent[]): AcpBlockLed
     const verifiedReadings: string[] | undefined = embedded.verifiedReadings
       ? [...embedded.verifiedReadings]
       : (Array.isArray(data.verifiedReadings) ? [...data.verifiedReadings] : undefined)
+    const summaryText = extractText(data.summary)
+    // A foreign backend's block must not join the `bN` namespace (see the
+    // `native` doc above). Three proofs, all required: no ACP kernel id, no
+    // engine-authored provenance, and an LLM call stamped on the event — the
+    // basic backend summarizes through the model, this engine never does.
+    const native = kernelBlockId === undefined
+      && !isEngineAuthoredSummary(summaryText)
+      && ((data as { llmStreamCall?: unknown }).llmStreamCall !== undefined
+        || (data as { usage?: unknown }).usage !== undefined)
     const summarySeq = summarySeqs.get(data.compactionId) ?? null
     ledger.push({
       blockId: data.compactionId,
-      summary: extractText(data.summary),
+      summary: summaryText,
       ...(topic === undefined ? {} : { topic }),
       shadowedSeqs: [...data.shadowedSeqs],
       shadowedTokenCount,
@@ -731,6 +784,7 @@ export function rebuildBlockLedger(events: readonly SessionEvent[]): AcpBlockLed
       ...(directMessageIds === undefined ? {} : { directMessageIds }),
       ...(effectiveMessageIds === undefined ? {} : { effectiveMessageIds }),
       ...(verifiedReadings === undefined ? {} : { verifiedReadings }),
+      ...(native ? { native: true } : {}),
       createdAt: event.time,
     })
   }
@@ -746,6 +800,13 @@ export interface SeqCompressibleRange {
   readonly tokens: number
   /** Share of messages that are tool messages (tool-call or tool-result), 0-100 — kernel `toolPct` parity. */
   readonly toolPct: number
+  /**
+   * Tool-call names in this run, most-called first, capped at `TOOL_NAME_LIMIT` (A-3).
+   * A cheap fingerprint of what the stretch actually did — the ONLY content signal
+   * a model gets when `condense` elects the span for it (A-1), so the summary it
+   * writes is not blind.
+   */
+  readonly tools: ReadonlyArray<{ readonly name: string; readonly count: number }>
   /** Image blocks reachable inside the span (directly or through a tool result). */
   readonly images: number
   /** File blocks reachable inside the span. */
@@ -770,8 +831,8 @@ export interface SeqCompressibleRange {
    * Tokens the NEXT request must re-prefill ONCE after this replace lands.
    *
    * Everything AFTER the rewrite point and NOTHING else — the fixed request head
-   * (system prompt, tool registry) sits BEFORE every rewrite point, so a warm
-   * cache reuses it and adding the paired overhead double-counted it (rule 3 B1).
+   * (system prompt, tool registry) sits BEFORE every rewrite point, so it is
+   * outside this price and adding the paired overhead double-counted it (rule 3 B1).
    * Measured 2026-11-15 on the live host with a
    * real condense: prompt 125,665, reused 31,378 — the slot reuses the prompt
    * prefix only up to where the replace landed, and 31,378 is NOT a multiple of
@@ -802,6 +863,13 @@ export type MediaPriceOf = (seq: number) => number
  * (reused 31,378 after a fold) post-fold reuse is the rewrite point's offset and
  * is NOT block-aligned, so nothing subtracts this from a fold price any more.
  */
+/**
+ * How many distinct tool names a range row carries (A-3). A stretch that called
+ * twelve tools is described by its top five — the tail is noise, and every name
+ * rides EVERY later request.
+ */
+export const TOOL_NAME_LIMIT = 5
+
 export const KV_BLOCK_TOKENS = 16384
 
 /**
@@ -826,6 +894,29 @@ export const DEFAULT_FOLD_FLOOR_PCT = 0.15
  * protecting a working set (a `?? 0` slip turning every range into belowFloor is
  * the footgun this predicate exists to close).
  */
+/**
+ * Smallest stretch a condense may fold: the smallest span that can carry a handoff note
+ * this host's models actually write inside the note-weight cap — `900 / 0.35`, rounded up
+ * (2572; 2026-11-27: `TYPICAL_HANDOFF_NOTE_TOKENS` re-raised to 900 under the
+ * information-first doctrine — see src/condense-note.ts for the 2026-11-27 note).
+ * Moved here so the NUDGE can test the same number without importing the tool
+ * layer (tools.ts imports nudge.ts, so the reverse import would be a cycle). The two
+ * factors must stay equal to `TYPICAL_HANDOFF_NOTE_TOKENS` / `MAX_NOTE_WEIGHT_RATIO` in
+ * src/condense-note.ts — a test pins that equality so the pair cannot drift.
+ *
+ * F13 (cross-review 2026-11-25, accepted residual window): a span between
+ * 2572 and 11429 tokens can clear this election floor and then still be refused
+ * by the write-time gates — the weight gate (note > 35% of the span) bites up
+ * to `MAX_HANDOFF_NOTE_TOKENS / MAX_NOTE_WEIGHT_RATIO` = 4000/0.35 ≈ 11429t,
+ * above which the absolute note ceiling (4000t) keeps the ratio inside the cap
+ * instead. Accepting this window: the election floor must stay derivable from a
+ * NOTE-SIZE assumption (the weight gate's own arithmetic needs it), and a floor
+ * high enough to close the window entirely would also lock out spans a note CAN
+ * carry. The refusal names the compliant escape (an explicit `content` range),
+ * so the window costs one wasted condense turn, not a dead end.
+ */
+export const MIN_CONDENSE_SPAN_TOKENS = Math.ceil(900 / 0.35)
+
 export function belowWorkingSetFloor(totalTokens: number, liveAfterTokens: number, floor?: number): boolean {
   return floor !== undefined && floor > 0 && totalTokens > floor && liveAfterTokens < floor
 }
@@ -842,21 +933,88 @@ export function foldSpanPricing(
   startSeq: number,
   endSeq: number,
   pricing?: FoldPricing,
-): { readonly spanTokens: number; readonly liveAfterTokens: number; readonly belowFloor: boolean } {
+): {
+  readonly spanTokens: number
+  readonly liveAfterTokens: number
+  readonly belowFloor: boolean
+  /**
+   * What ONE fold re-prefills: everything AFTER the span's end, PLUS whatever the
+   * host puts back on the surface because the fold removed an injected row
+   * ({@link reinjectAllowanceOf}).
+   */
+  readonly foldCostTokens: number
+  readonly reinjectTokens: number
+} {
   const nodes = session.surface.nodes
   const suffix = surfaceSuffixTokens(session)
   const total = suffix[0] ?? 0
   const from = (nodes as readonly number[]).indexOf(startSeq)
   const to = (nodes as readonly number[]).indexOf(endSeq)
-  if (from < 0 || to < from) return { spanTokens: 0, liveAfterTokens: total, belowFloor: false }
+  if (from < 0 || to < from) {
+    return { spanTokens: 0, liveAfterTokens: total, belowFloor: false, foldCostTokens: 0, reinjectTokens: 0 }
+  }
   const spanTokens = Math.max(0, total - (suffix[to + 1] ?? 0) + (suffix[from]! - total))
-  const liveAfterTokens = Math.max(0, total - spanTokens)
+  const reinjectTokens = reinjectAllowanceOf(session, nodes.slice(from, to + 1))
+  // The re-injected copy stays live, so it is NOT part of the saving — charging
+  // the floor against `spanTokens` alone would let a fold that removes five
+  // instruction rows claim a 65K saving the surface keeps paying.
+  const liveAfterTokens = Math.max(0, total - spanTokens + reinjectTokens)
   const floor = pricing?.floorTokens
+  const foldCostTokens = (suffix[to + 1] ?? 0) + reinjectTokens
   return {
     spanTokens,
     liveAfterTokens,
     belowFloor: belowWorkingSetFloor(total, liveAfterTokens, floor),
+    foldCostTokens,
+    reinjectTokens,
   }
+}
+
+/**
+ * Tokens the host will put BACK on the surface after a fold that removes an
+ * injected row — the part of the re-prefill the pre-fold surface cannot show.
+ *
+ * Measured live (session d54e3af1, 2026-11-28): a condense batch quoted
+ * `re-prefill ~49,341t / folded ~71,244t`, while the first post-fold request
+ * billed prompt 135,952 with `cached` 19,221 ⇒ **116,731** tokens re-prefilled.
+ * The folded 71,244 was 65,577 instruction/skill-catalog rows (five rows, each
+ * ~16.2K tokens locally), and the host re-injected the baseline plus the catalog
+ * straight afterwards (seq 3079 + 3081). Those bytes are not a saving and they
+ * land AFTER the rewrite point, so every later request pays them: counting them
+ * as folded over-quoted the saving AND under-quoted the cost, which is why the
+ * two errors pointed in opposite directions.
+ *
+ * The host's own triggers, read from its source — NOT our guard's "newest row per
+ * scope" rule, which is why a fold can legally remove a row the host considers
+ * the current copy:
+ * - `@deepseek-ai/dsh-agent-instructions/lib/index.js:1322-1328` + `:1369-1390`:
+ *   no visible row with `baseline: true` matching the workspace identity ⇒ load
+ *   and inject the WHOLE baseline again. Trigger is "a `baseline:true` row exists",
+ *   so removing a NON-newest baseline row still re-injects.
+ * - `@deepseek-ai/dsh-tool-skill/lib/index.js:956-958`: `history.visibleDigest !==
+ *   digest` ⇒ re-render the catalog. Trigger is "a visible catalog row exists".
+ *
+ * One copy each is charged (`Math.max`, not a sum): the host re-injects one
+ * baseline per scope and one catalog per session, however many rows the fold
+ * removed. Priced through the SAME `nodePriceOf` as the suffix walk, so the two
+ * columns of a row cannot drift (rule 3).
+ */
+export function reinjectAllowanceOf(session: Session, seqs: readonly number[]): number {
+  let baseline = 0
+  let catalog = 0
+  for (const seq of seqs) {
+    const event = eventAtOf(session, seq)
+    if (event === undefined) continue
+    if (isSkillCatalogRow(event)) {
+      catalog = Math.max(catalog, nodePriceOf(event, seq))
+      continue
+    }
+    const source = (event.data as { source?: { baseline?: unknown } } | undefined)?.source
+    if (isAgentInstructionsRow(event) && source?.baseline === true) {
+      baseline = Math.max(baseline, nodePriceOf(event, seq))
+    }
+  }
+  return baseline + catalog
 }
 
 /** Fold pricing inputs, threaded as ONE object so the render chain carries one slot. */
@@ -876,6 +1034,15 @@ export interface FoldPricing {
    * A row under it is flagged, and `condense` refuses it unless forced.
    */
   readonly floorTokens?: number
+  /**
+   * Ceiling on ONE fold's re-prefill, in tokens (see `foldCostTokens`). A fold
+   * costs `suffix[endIndex + 1]` ONCE and then removes those bytes from every later
+   * request. Retained for PRICING/PROVENANCE reporting only — M-3 (2026-11-25)
+   * removed it as a GATE: the condense election is guarded by the working-set
+   * floor alone (Appendix D, arXiv 2611.05306), the only gate with experimental
+   * support. Unset means nothing is configured.
+   */
+  readonly maxFoldCostTokens?: number
 }
 
 /**
@@ -913,7 +1080,7 @@ function nodePriceOf(
  * row, or `hideSurfaceSeqs` turning one interior row into one PRUNE_NOTE tombstone
  * (rule 13 writes a VISIBLE user message, so the count survives). Length plus
  * lastSeq reads a clean hit there and serves stale suffix numbers, which is the
- * price the payback gate and the floor guard read. `surface.replaceGeneration`
+ * price report and the floor guard read. `surface.replaceGeneration`
  * advances on every replace, so it catches every in-place rewrite whatever the
  * host does to the array; the length/lastSeq checks stay because they are cheaper
  * than a stale generation read is worth arguing about. The callback stays in the
@@ -965,6 +1132,28 @@ function isToolEvent(event: SessionEvent): boolean {
   if (event.type !== 'assistant/message') return false
   const content = (event.data as { message?: { content?: unknown } }).message?.content
   return Array.isArray(content) && content.some((block) => (block as { type?: unknown })?.type === 'tool-call')
+}
+
+/**
+ * A-3（2026-11-23）：这一段里模型调过哪些工具。
+ *
+ * `condense` 由引擎选段（A-1），模型看不见候选的内容，只能盲写摘要；区间表
+ * 只有体积、tool/text 比例和 fold 价，回答不了「这段是读代码还是跑命令」。工具
+ * 名是区间内容最便宜的指纹（每个名字几个字节，比任何摘要都便宜），足以让模型
+ * 判断该不该折、以及摘要里要留住什么。
+ */
+function toolCallNamesOf(event: SessionEvent): string[] {
+  if (event.type !== 'assistant/message') return []
+  const content = (event.data as { message?: { content?: unknown } }).message?.content
+  if (!Array.isArray(content)) return []
+  const names: string[] = []
+  for (const block of content) {
+    const typed = block as { type?: unknown; name?: unknown }
+    if (typed?.type === 'tool-call' && typeof typed.name === 'string' && typed.name.length > 0) {
+      names.push(typed.name)
+    }
+  }
+  return names
 }
 
 // `isCheckpointNode` now lives in src/messages.ts (imported above) so the range
@@ -1354,9 +1543,10 @@ export function newestSkillCatalogSeqOf(session: Session): number | null {
  * instruction with no error to notice — the fallback then is to offer no
  * foldable instruction rows at all (return an empty set), not to keep folding.
  *
- * Only an explicit caller opts in (foldStaleInstructionRows, used by condense).
- * The nudge range table never does: a stale copy stays a WALL there, so a span the
- * model names can never reach across policy rows it might still need.
+ * Only an explicit caller opts in (foldStaleInstructionRows — the condense
+ * election, the nudge range table and the emergency overflow pool all do). A
+ * caller that keeps the default folds nothing: the stale row then stays a WALL
+ * that splits a span, never an offered candidate.
  */
 export function staleInstructionRowsOf(session: Session): Set<number> {
   const newest = newestInstructionSeqsOf(session)
@@ -1525,7 +1715,7 @@ function seqOfKernelRef(refs: KernelRangeView['refs'], ref: string): number | nu
  *   (resend keyed on the digest), so the visible copy must stay on the
  *   surface (issue #185).
  */
-function protectedSurfaceSeqs(session: Session, preserve: number): Set<number> {
+export function protectedSurfaceSeqs(session: Session, preserve: number): Set<number> {
   const nodes = session.surface.nodes
   const protectedSeqs = new Set<number>()
   // `nodes.slice(-preserve)` would protect EVERYTHING when preserve is 0
@@ -1566,6 +1756,8 @@ interface CompressibleSegment {
   files: number
   /** Tool results whose overflow the host spilled to disk (re-readable). */
   spills: number
+  /** Tool-call names inside this run, in first-seen order (A-3). */
+  toolNames: Map<string, number>
 }
 
 /**
@@ -1610,11 +1802,13 @@ function compressibleSegmentsOf(
       // a model that keeps compressing them loops forever (live-measured: 20 of
       // 43 compressions in a long session re-triggered an injection within 7
       // events; observed again live, where a compress that absorbed the oldest instruction
-      // row saw the host re-inject it tens of thousands of events later). Stale copies stay barriers
-      // here too; the system-side GC that removes them lands separately
-      // (instruction hygiene PR2). A SUPERSEDED copy cannot come back, so a caller
-      // reclaiming a long session may opt in (foldStaleInstructionRows) and fold
-      // it; the CURRENT copy stays a wall on every path. Engine-authored metadata
+      // row saw the host re-inject it tens of thousands of events later). Stale copies
+      // are opt-in foldable: `foldStaleInstructionSeqs` (derived from
+      // `staleInstructionRowsOf`) admits them — folding a SUPERSEDED copy while the
+      // newest stays visible cannot come back, and the condense election, the nudge
+      // range table and the emergency pool all opt in. The CURRENT copy stays a
+      // wall on every path (it sits in `protectedSeqs` AND outside the stale set).
+      // Engine-authored metadata
       // rows (nudge echo, compress-pair stub) fall through and stay foldable.
       || (classifySurfaceEvent(event) === 'instruction' && !foldableInstructionSeqs.has(seq))
     ) {
@@ -1643,6 +1837,7 @@ function compressibleSegmentsOf(
         images: attachments.images,
         files: attachments.files,
         spills,
+        toolNames: new Map(toolCallNamesOf(event).map((name) => [name, 1] as const)),
       }
     } else {
       current.start = Math.min(current.start, seq)
@@ -1653,6 +1848,9 @@ function compressibleSegmentsOf(
       current.spills += spills
       current.images += attachments.images
       current.files += attachments.files
+      for (const name of toolCallNamesOf(event)) {
+        current.toolNames.set(name, (current.toolNames.get(name) ?? 0) + 1)
+      }
     }
   }
   flush()
@@ -1681,9 +1879,9 @@ function compressibleSegmentsOf(
  * arithmetic: the checkpoint node of a replace lands mid-array carrying a much
  * higher ref, so ref order and array order diverge and the spans came back
  * reversed (`end < start`) or lost large tool results entirely. The table was
- * therefore self-computed from the surface, labeled `UPSTREAM:` and tracked as
- * issue #38 (rule 11). The pinned kernel segments by ARRAY adjacency instead
- * (upstream #207) and the drift is gone — measured on a session whose
+ * therefore self-computed from the surface, labeled `STOPGAP:` and tracked as
+ * issue #38 (rule 11). The kernel segments by ARRAY adjacency instead (src/kernel/ is our own source)
+ * (the fork's #207 — that array-adjacency segmentation is now our own code in src/kernel/) and the drift is gone — measured on a session whose
  * compressed span sits in the MIDDLE of the surface: every ref resolves to the
  * right seq, no span crosses the shadowed hole, and the compressed span is
  * excluded. Rules 3 and 11 are updated with it.
@@ -1752,6 +1950,10 @@ export function buildCompressibleSeqRanges(
           count: segment.count,
           tokens: segment.tokens,
           toolPct: segment.count > 0 ? Math.round((segment.toolCount / segment.count) * 100) : 0,
+          tools: [...segment.toolNames.entries()]
+            .map(([name, count]) => ({ name, count }))
+            .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+            .slice(0, TOOL_NAME_LIMIT),
           images: segment.images,
           files: segment.files,
           spills: segment.spills,
@@ -1840,7 +2042,15 @@ export interface AcpBlockRegistryEntry {
   /** The durable compaction id. */
   readonly blockId: string
   /** The acp-kernel block ref (`bN`); synthesised by log order for legacy blocks. */
-  readonly kernelBlockId: string
+  /**
+   * The model-visible ref (`bN`), or `null` for a block written by another
+   * backend — a foreign block has no kernel ref and must not borrow one.
+   */
+  readonly kernelBlockId: string | null
+  /** True for a block written by another backend (no `bN`, not distillable). */
+  readonly native: boolean
+  /** Tokens this block shadowed (`shadowedTokenCount`), reported for foreign blocks. */
+  readonly shadowedTokenCount: number
   readonly tier: 1 | 2 | 3
   /** The surface seq of this block's checkpoint summary node (null when gone). */
   readonly summarySeq: number | null
@@ -1851,18 +2061,28 @@ export interface AcpBlockRegistryEntry {
 
 /**
  * Rebuild the compactionId ↔ kernel-block-ref registry from the durable log.
- * Legacy blocks (pre-tier, no recorded `kernelBlockId`) are synthesised as
- * `b1`, `b2`, … in log order; recorded ids are kept as-is. A block is active
- * until a later block lists it as a parent.
+ * Blocks carrying a recorded `kernelBlockId` keep it; a block WITHOUT one that
+ * this engine authored (legacy, pre-tier) is synthesised `b1`, `b2`, … in log
+ * order. A block authored by ANOTHER backend (`native`, see {@link
+ * AcpBlockLedgerEntry}) gets `kernelBlockId: null` and consumes no number from
+ * the sequence: it never entered the kernel's block store, so a `bN` on it would
+ * be a ref the kernel cannot resolve, and — measured live on a session where the
+ * host root `compaction-basic` also compressed — it would COLLIDE with a real
+ * engine id (two rows reading `b3`, so `recall({ blockId: 'b3' })` and
+ * `compress({ startSeq: 'b3' })` could silently point at the wrong block).
+ * `null` keeps the two namespaces disjoint by construction; `status.ts` lists
+ * foreign compressions as `native (seq …)` instead of offering a ref.
+ * A block is active until a later block lists it as a parent.
  */
 export function blockRegistry(session: Session): AcpBlockRegistryEntry[] {
   const ledger = rebuildBlockLedger(sessionEventsOf(session))
-  const kernelIdOf = new Map<string, string>()
   const raw: AcpBlockRegistryEntry[] = []
   let next = 1
   for (const entry of ledger) {
-    let kernelBlockId: string
-    if (entry.kernelBlockId !== undefined && /^b\d+$/.test(entry.kernelBlockId)) {
+    let kernelBlockId: string | null
+    if (entry.native === true) {
+      kernelBlockId = null
+    } else if (entry.kernelBlockId !== undefined && /^b\d+$/.test(entry.kernelBlockId)) {
       kernelBlockId = entry.kernelBlockId
       const num = Number(kernelBlockId.slice(1))
       if (Number.isInteger(num)) next = Math.max(next, num + 1)
@@ -1870,10 +2090,11 @@ export function blockRegistry(session: Session): AcpBlockRegistryEntry[] {
       kernelBlockId = `b${next}`
       next += 1
     }
-    kernelIdOf.set(entry.blockId, kernelBlockId)
     raw.push({
       blockId: entry.blockId,
       kernelBlockId,
+      native: entry.native === true,
+      shadowedTokenCount: entry.shadowedTokenCount,
       tier: entry.tier,
       summarySeq: entry.summarySeq ?? null,
       active: true,
@@ -1913,7 +2134,7 @@ export function liveCheckpointCarriersInSpan(
 ): { seq: number; kernelBlockId: string }[] {
   const activeIds = new Map<string, string>()
   for (const entry of blockRegistry(session)) {
-    if (entry.active) activeIds.set(entry.blockId, entry.kernelBlockId)
+    if (entry.active && entry.kernelBlockId !== null) activeIds.set(entry.blockId, entry.kernelBlockId)
   }
   if (activeIds.size === 0) return []
   const hits: { seq: number; kernelBlockId: string }[] = []
@@ -1944,13 +2165,19 @@ export function blockRefForSummarySeq(session: Session, seq: number): string | n
   if (compactionId === null) return null
   const entry = blockRegistry(session).find((r) => r.blockId === compactionId)
   if (entry === undefined) return null
+  // A foreign block reads as a plain checkpoint node here: no ref, so the model
+  // cannot name it as a distill boundary and the kernel never sees it.
   return entry.kernelBlockId
 }
 
 /** The durable compaction ids distilled by the given kernel block refs (`bN`). */
 export function compactionIdsOfKernelBlocks(session: Session, kernelBlockIds: readonly string[]): string[] {
   if (kernelBlockIds.length === 0) return []
-  const byKernel = new Map(blockRegistry(session).map((r) => [r.kernelBlockId, r.blockId]))
+  const byKernel = new Map(
+    blockRegistry(session)
+      .filter((r) => r.kernelBlockId !== null)
+      .map((r) => [r.kernelBlockId as string, r.blockId]),
+  )
   return kernelBlockIds
     .map((id) => byKernel.get(id))
     .filter((id): id is string => id !== undefined)
@@ -1959,20 +2186,47 @@ export function compactionIdsOfKernelBlocks(session: Session, kernelBlockIds: re
 /**
  * Resolve a kernel block ref (`bN`) — as shown by the model tool `acp_status`
  * (kernel `buildStatusReport` renders `block.blockId`) — to the durable
- * compaction id the decompress/search tools accept. Returns null when `bN` is
+ * compaction id the recall tool accepts. Returns null when `bN` is
  * not an exact registry key (unknown ref). Only matches the canonical `bN`
  * form (`/^b\d+$/`); anything else is not a kernel ref and returns null so the
  * caller falls back to its compaction-id prefix match.
  */
+/**
+ * Resolve a `bN` ref to ONE block when the kernel handed the same id to two
+ * blocks.
+ *
+ * This happens for real: a 61-block session measured 7 duplicated ids (b35, b36,
+ * b38, b47, b53 ...), each pair carrying adjacent summary seqs. The kernel
+ * assigns `bN` and our ledger only records what it was given, so the collision is
+ * upstream. `find()` silently returned whichever came first, which means
+ * `compress({ content: [{ startSeq: "b53" }] })` could distill a block the model
+ * did not mean — a wrong-but-plausible outcome, the worst kind.
+ *
+ * The rule is deterministic and matches what the model can see: prefer a summary
+ * that is still ON the surface (that is the one it was shown), and among those
+ * the newest. Only when none is visible fall back to the ledger order's newest.
+ */
+function pickKernelEntry(
+  session: Session,
+  kernelBlockId: string,
+): AcpBlockRegistryEntry | undefined {
+  const all = blockRegistry(session).filter((entry) => entry.kernelBlockId === kernelBlockId)
+  if (all.length <= 1) return all[0]
+  const surfaceSeqs = new Set<number>(session.surface.nodes as readonly number[])
+  const visible = all.filter((entry) => entry.summarySeq !== null && surfaceSeqs.has(entry.summarySeq))
+  const pool = visible.length > 0 ? visible : all
+  return pool.reduce((best, entry) =>
+    ((entry.summarySeq ?? -1) > (best.summarySeq ?? -1) ? entry : best))
+}
+
 export function blockIdOfKernelRef(session: Session, kernelRef: string): string | null {
   if (!/^b\d+$/.test(kernelRef)) return null
-  const entry = blockRegistry(session).find((r) => r.kernelBlockId === kernelRef)
-  return entry?.blockId ?? null
+  return pickKernelEntry(session, kernelRef)?.blockId ?? null
 }
 
 /** The checkpoint summary seq of an ACTIVE kernel block (`bN`), or null. */
 export function summarySeqOfKernelBlock(session: Session, kernelBlockId: string): number | null {
-  const entry = blockRegistry(session).find((r) => r.kernelBlockId === kernelBlockId)
+  const entry = pickKernelEntry(session, kernelBlockId)
   return entry?.active ? entry.summarySeq : null
 }
 
@@ -2012,7 +2266,7 @@ export function expandShadowedSeqs(session: Session, blockId: string): number[] 
 }
 
 /**
- * Default decompress page size (#112): a block shadowing hundreds of
+ * Default page size for a recall block read (#112): a block shadowing hundreds of
  * messages used to be returned whole in ONE tool result — big enough to
  * flood the context window or get silently trimmed by the host's
  * tool-result pruner before the model ever saw the tail. One page per call
@@ -2030,13 +2284,13 @@ export function expandShadowedSeqs(session: Session, blockId: string): number[] 
 export const DEFAULT_DECOMPRESS_PAGE = 100
 
 /**
- * Rendered-character budget per decompress page (#112). Kept below the host's
+ * Rendered-character budget per recall page (#112). Kept below the host's
  * tool-result pruner threshold (8192, docs/dsh-porting-analysis.md) with
  * headroom for the block header, the `[seq N]` prefixes, and the continue hint,
  * so a normal page survives intact instead of middle-trimmed. Deliberately NOT
  * tied to acp-kernel's `config.truncate.threshold`: that knob truncates a single
  * oversized tool output during compression, whereas the host pruner trims our
- * whole decompress result — different mechanisms, different thresholds.
+ * whole recall result — different mechanisms, different thresholds.
  */
 export const DEFAULT_DECOMPRESS_PAGE_CHARS = 7000
 

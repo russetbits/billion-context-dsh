@@ -24,8 +24,6 @@ import { createContentStore } from "./content-store.ts";
 import type { MessageContentStore } from "./content-store.ts";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.ts";
 import { activeBlockSpans, resolveBlockSpan } from "./block-map.ts";
-import { createRenderRefsNode } from "./render-refs.ts";
-import type { RenderStrategy } from "./render-refs.ts";
 import {
   collectLatestProtected,
   hasMediaPayload,
@@ -91,19 +89,6 @@ export interface ProcessTurnInput {
   state: CompressionState;
   config: Config;
   tokenCount: number;
-  /**
-   * Which messages get an <acp> ref tag injected into their text
-   * (the render-refs pipeline node). Refs are ALWAYS assigned regardless
-   * (assign-refs node runs unconditionally).
-   *   - "all" (default): tag every mapped message — in-process hosts
-   *     like pai-acp want tags for the LLM to reference compress ranges.
-   *   - "text-only": tag only user/assistant text; leave tool-call args
-   *     and tool-result content pristine — proxy hosts where structured
-   *     content must not be polluted.
-   *   - "none": leave all text untouched — hosts that read the ref map
-   *     directly from result.state.messageRefs.
-   */
-  renderTags?: RenderStrategy;
   /** Per-session CCR content store (pass result.contentStore back here).
    *  Omit for pre-CCR sessions — an empty store is used. */
   contentStore?: MessageContentStore;
@@ -484,7 +469,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
     }
 
     if (input.config.compress.minCompressRange > 0 && input.ranges.length > 0) {
-      let totalRangeChars = 0;
+      // Token caliber, matching `mergeRangesToThreshold` and every other
+      // threshold on the nudge path (acp-kernel#511: this used to sum
+      // `msg.text.length`, i.e. characters, so a CJK batch at the same token
+      // size was ~4x further from the floor and the whole batch was refused).
+      let totalRangeTokens = 0;
       let hasBlockBoundaryRange = false;
       let countedRanges = 0;
       for (const [spec, resolution] of classifications) {
@@ -496,13 +485,13 @@ export function createCore(ports: Ports = {}): CompressionCore {
         countedRanges++;
         for (const id of resolution.resolved.messageIds) {
           const msg = input.messages.find((m) => m.id === id);
-          totalRangeChars += msg?.text?.length ?? 0;
+          totalRangeTokens += msg ? countMessageTokens(msg, countTokens) : 0;
         }
       }
       if (
         !allRefold &&
         !hasBlockBoundaryRange &&
-        totalRangeChars < input.config.compress.minCompressRange
+        totalRangeTokens < input.config.compress.minCompressRange
       ) {
         const diagnostics = refGateDiagnostics(
           state,
@@ -558,7 +547,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
                 ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — the refs exist in this session's ref map, but the messages they point to are no longer in the visible context and no active block covers them: the message content changed (or the message was filtered out of the view) and now carries a new ref, leaving your old refs dangling. ${diagnostics} Run acp_status, then call the compress tool again using only the refs it reports.`
                 : `Requested range(s) already compressed (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — ${coverDetail}${refoldDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(input.config, state)}`
               : countedRanges > 0
-                ? `Total compressible content too small (${totalRangeChars} chars across ${countedRanges} range(s), min ${input.config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
+                ? `Total compressible content too small (${totalRangeTokens} tokens across ${countedRanges} range(s), min ${input.config.compress.minCompressRange} tokens). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
                 : null;
         if (gateMessage === null) {
           // No range was counted (every spec failed classification, e.g.
@@ -711,11 +700,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state: input.state,
       effects: {},
     };
-    // Conversion (assign-refs) and rendering (render-refs) are separate
-    // concerns. Refs are always assigned; renderTags only controls which
-    // message texts receive an <acp> tag.
-    const strategy: RenderStrategy = input.renderTags ?? "all";
-    const nodes = buildNodes(strategy);
+    // Refs are ALWAYS assigned (the assign-refs node runs unconditionally);
+    // no node injects an <acp> tag into message text.
+    const nodes = defaultNodes();
     // #462: snapshot the raw inbound ids BEFORE any node runs — reconcile-
     // live-ids consumes the PREVIOUS pass's snapshot (echo continuity), and the
     // returned state carries THIS pass's snapshot for the next one.
@@ -782,15 +769,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
     };
   }
 
+  /** The pipeline node list. Each node owns ONE concern (see the section
+   *  below); nothing renders <acp> tags. */
   function defaultNodes(): PipelineNode[] {
-    return buildNodes("all");
-  }
-
-  /** Build the pipeline node list for a given render strategy. "none" omits
-   *  the render-refs node entirely; "all"/"text-only" append a render-refs
-   *  node bound to that strategy. */
-  function buildNodes(strategy: RenderStrategy): PipelineNode[] {
-    const base: PipelineNode[] = [
+    return [
       reconcileLiveIdsNode,
       assignRefsNode,
       syncBlocksNode,
@@ -805,8 +787,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       nudgeNode,
       emergencyTruncateNode,
     ];
-    if (strategy === "none") return base;
-    return [...base, createRenderRefsNode(strategy)];
   }
 
   return {
@@ -822,9 +802,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
 
 // --- Pipeline nodes -------------------------------------------------------
 // Each node owns ONE concern. The ref map has a SINGLE writer (assignRefsNode);
-// tags are DERIVED at the end (renderRefsNode) — no dual source of truth, so
-// the old stripHallucinations band-aid is gone. Truncation is the LAST
-// token-reducing safety valve; render-refs is the final annotation pass.
+// nothing injects an <acp> tag into message text, so there is no second source
+// of truth and the old stripHallucinations band-aid is gone. Truncation is the
+// LAST token-reducing safety valve.
 
 const reconcileLiveIdsNode: PipelineNode = {
   name: "reconcile-live-ids",
@@ -1650,12 +1630,11 @@ function resolveMinPressureBenefit(
 }
 
 /** Compressible amount for each tier. T1 = EFFECTIVE merged-range tokens —
- *  only ranges whose real char count >= minCompressRange count (avoids
- *  inflation from fragmentation; matches the apply-side gate, which counts
- *  raw `msg.text.length`, so a nudge never offers a range the kernel would
- *  atomically reject — see CompressibleRange.chars); T2 = total summary
- *  tokens of all active tier-1 blocks; T3 = total summary tokens of all
- *  active tier-2 blocks. */
+ *  only ranges whose token size >= minCompressRange (avoids inflation from
+ *  fragmentation; matches the apply-side gate, which counts tokens through
+ *  the same caliber, so a nudge never offers a range the kernel would
+ *  atomically reject); T2 = total summary tokens of all active tier-1 blocks;
+ *  T3 = total summary tokens of all active tier-2 blocks. */
 function pendingByTier(
   state: CompressionState,
   recommendation: Recommendation | undefined,
@@ -1669,7 +1648,7 @@ function pendingByTier(
   const merged = recommendation?.recommendedRanges ?? [];
   const effective =
     minCompressRange > 0
-      ? merged.filter((r) => (r.chars ?? r.tokens * 4) >= minCompressRange)
+      ? merged.filter((r) => r.tokens >= minCompressRange)
       : merged;
   out[1] = {
     pending: effective.reduce((s, r) => s + r.tokens, 0),
@@ -1988,7 +1967,6 @@ function cloneState(state: CompressionState): CompressionState {
       byRaw: { ...state.messageRefs.byRaw },
       byRef: { ...state.messageRefs.byRef },
     },
-    tokenSnapshot: { ...(state.tokenSnapshot ?? {}) },
     nudge: { ...state.nudge, anchors: { ...state.nudge.anchors } },
     stats: { ...state.stats },
     absorbed: (state.absorbed ?? []).map((record) => ({ ...record })),

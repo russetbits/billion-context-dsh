@@ -15,6 +15,7 @@
  */
 
 import { defaultConfig, type Config } from './kernel/index.ts'
+import type { TextOverrides } from './prompts.ts'
 import { DEFAULT_FOLD_FLOOR_PCT, KV_BLOCK_TOKENS, type FoldPricing } from './region.ts'
 
 /** The kernel-facing knobs shared by the nudge path and the compress tool. */
@@ -93,22 +94,25 @@ export const WORKING_SET_FLOOR_MIN_TOKENS = 8192
  * surface split that can never be folded again, so this arithmetic is biased
  * TOWARD the larger floor and the 16K choice is the conservative reading.
  */
+/**
+ * The number the condense CAPACITY gate uses: a fold whose remainder falls under
+ * `floorTokens` is refused (`condenseFloorRefusal` names the compliant move), and
+ * `force: true` is the operator's bypass. This is the ONLY gate — M-3 (2026-11-25)
+ * removed the other two (affordability, payback): they were never independently
+ * decisive on a live session and are guarded by the batch pricing instead.
+ * Capacity is the only one with experimental support (Appendix D of
+ * arXiv 2611.05306).
+ */
 export const WORKING_SET_FLOOR_MAX_TOKENS = KV_BLOCK_TOKENS
 
 /**
- * Smallest reclaim worth a permanent barrier once the election degrades below the
- * floor (cross-review Q5): a 1K fold buys 1K of relief for one surface split that
- * can never be folded again — the worst barrier-per-byte ratio possible.
+ * Retained PRICING annotations, no longer gates (M-3, 2026-11-25): the condense
+ * election applies the working-set floor alone. Payback (`foldCost / spanTokens`
+ * in requests) and re-prefill cost stay REPORTED — nudge range rows, condense
+ * result lines, provenance — so the model still sees the trade, but no ceiling
+ * refuses a fold for being a bad trade.
  */
-export const MIN_DEGRADED_FOLD_TOKENS = 4096
 
-// Round-3 added a fold-count gate here (ceil(limit / (2 × floor))) and round 4
-// deleted it: a barrier is a summary NOTE, not a floor-sized hole, so no fold
-// count measures the debt that formula claimed, and on a 32K window with a 16K
-// clamp the gate could never be reached at all — the deadlock it was meant to
-// open stayed closed. condenseDegradable (src/tools.ts) reads the live rows
-// instead: degrade only when NO eligible row can keep the floor, which needs no
-// measurement and can never fire early.
 export function foldPricingFor(input: KernelConfigInput): FoldPricing {
   const pct = input.foldFloorPct ?? DEFAULT_FOLD_FLOOR_PCT
   return {

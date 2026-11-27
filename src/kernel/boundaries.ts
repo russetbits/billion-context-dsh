@@ -417,11 +417,3 @@ export function earliestIndexOfIds(
   }
   return earliest;
 }
-
-export function toResolvedBoundary(range: ResolvedRange): ResolvedBoundary {
-  return {
-    startIndex: range.startIndex,
-    endIndex: range.endIndex,
-    protectedGaps: range.protectedGaps,
-  };
-}

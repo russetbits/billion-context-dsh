@@ -116,28 +116,3 @@ export function retrieveByRef(
   if (text === undefined) return { ok: false, reason: "not-found" };
   return { ok: true, text, entry };
 }
-
-export function hasStoredRef(store: MessageContentStore, ref: string): boolean {
-  return store.byRef[ref] !== undefined;
-}
-
-export interface ContentStoreStats {
-  /** Number of stored refs. */
-  entries: number;
-  /** Number of unique contents after dedup. */
-  uniqueContents: number;
-  /** Total characters held across unique contents. */
-  totalChars: number;
-}
-
-export function contentStoreStats(
-  store: MessageContentStore,
-): ContentStoreStats {
-  let totalChars = 0;
-  for (const text of Object.values(store.byHash)) totalChars += text.length;
-  return {
-    entries: Object.keys(store.byRef).length,
-    uniqueContents: Object.keys(store.byHash).length,
-    totalChars,
-  };
-}

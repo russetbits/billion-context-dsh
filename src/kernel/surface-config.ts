@@ -68,20 +68,6 @@ export function applySectionOverrides(
   return out;
 }
 
-/**
- * Deep-clone a JSON-like tool parameter schema, replacing the `description` of
- * every property whose name matches an override key, at any nesting depth.
- * Returns the input unchanged when there are no overrides. Never mutates the
- * input.
- */
-export function cloneWithDescriptions(
-  schema: unknown,
-  overrides: Record<string, string>,
-): unknown {
-  if (Object.keys(overrides).length === 0) return schema;
-  return cloneNode(schema, overrides);
-}
-
 function cloneNode(node: unknown, overrides: Record<string, string>): unknown {
   if (Array.isArray(node))
     return node.map((item) => cloneNode(item, overrides));
@@ -104,66 +90,4 @@ function cloneNode(node: unknown, overrides: Record<string, string>): unknown {
     return out;
   }
   return node;
-}
-
-/** Structural superset of the three ACP wire tool shapes. */
-export interface AcpToolLike {
-  name?: string;
-  description?: string;
-  input_schema?: unknown;
-  parameters?: unknown;
-  function?: { name: string; description?: string; parameters?: unknown };
-  type?: string;
-}
-
-/**
- * Apply per-name surface overrides to ACP tool definitions. Handles the three
- * wire shapes: anthropic `{name, description, input_schema}`, openai
- * `{type, function: {name, description, parameters}}`, responses flat
- * `{type, name, description, parameters}`. Returns a new array; the shared
- * tool constants are never mutated. Tools without an override pass through by
- * reference.
- */
-export function applyAcpToolOverrides<T extends AcpToolLike>(
-  tools: readonly T[],
-  overrides?: ToolPrompts,
-): T[] {
-  if (!overrides) return [...tools];
-  return tools.map((tool) => {
-    const name = tool.function?.name ?? tool.name;
-    const ov = name ? overrides[name] : undefined;
-    if (!ov) return tool;
-    if (tool.function) {
-      return {
-        ...tool,
-        function: {
-          ...tool.function,
-          ...(ov.description !== undefined
-            ? { description: ov.description }
-            : {}),
-          ...(ov.paramDescriptions
-            ? {
-                parameters: cloneWithDescriptions(
-                  tool.function.parameters,
-                  ov.paramDescriptions,
-                ),
-              }
-            : {}),
-        },
-      } as T;
-    }
-    const hasInputSchema = tool.input_schema !== undefined;
-    const schema = hasInputSchema ? tool.input_schema : tool.parameters;
-    return {
-      ...tool,
-      ...(ov.description !== undefined ? { description: ov.description } : {}),
-      ...(ov.paramDescriptions
-        ? hasInputSchema
-          ? {
-              input_schema: cloneWithDescriptions(schema, ov.paramDescriptions),
-            }
-          : { parameters: cloneWithDescriptions(schema, ov.paramDescriptions) }
-        : {}),
-    } as T;
-  });
 }

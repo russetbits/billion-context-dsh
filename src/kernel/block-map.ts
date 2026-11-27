@@ -49,21 +49,3 @@ export function activeBlockSpans(state: CompressionState): BlockSpan[] {
   return spans;
 }
 
-/** Format newly created blocks for tool-result display, e.g.
- *  `blocks: b3=m00044–m00097, b4=m00103–m00123`. Adapters append this to their
- *  compress result line so the model's block ledger comes from the kernel
- *  instead of being inferred from its own arguments (#376). Empty string when
- *  no blocks were created. */
-export function formatCreatedBlocks(
-  state: CompressionState,
-  newBlocks: CompressionBlock[],
-): string {
-  const parts: string[] = [];
-  for (const block of newBlocks) {
-    const span = resolveBlockSpan(block, state.messageRefs.byRaw);
-    parts.push(
-      span ? `${block.blockId}=${span.startRef}–${span.endRef}` : block.blockId,
-    );
-  }
-  return parts.length > 0 ? `blocks: ${parts.join(", ")}` : "";
-}

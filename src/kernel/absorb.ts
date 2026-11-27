@@ -63,15 +63,6 @@ export function buildAbsorbPrompt(
   );
 }
 
-/** System-prompt section for adapters with absorb enabled. */
-export function buildAbsorbSystemPrompt(
-  toolName: string = ABSORB_TOOL_NAME,
-): string {
-  return `INSTANT TOOL-RESULT ABSORPTION (${toolName})
-
-Some tool results end with a ${ABSORB_PROMPT_MARKER} instruction. When you see one, your IMMEDIATE next action must be calling ${toolName}({ ref, summary }) — distill that tool result's essentials into summary: outcome, key values, exact paths:lines, error text verbatim, decisions. The original output is then removed from context; your ${toolName} summary becomes the only durable record of it, so distill carefully. Never call another tool or answer the user before absorbing a marked result. Do not re-run the original tool afterwards — work from your summary. ${toolName} calls are ordinary context: the regular compression system may fold them later like any other message.`;
-}
-
 function isAcpOrConfiguredTool(
   toolName: string | undefined,
   cfg: AbsorbConfig,
@@ -176,45 +167,6 @@ export interface ParsedAbsorb {
   absorbCallId?: string;
 }
 
-/** Lenient parse of an absorb tool-call argument object. Accepts `ref`
- *  spellings ref/messageId/of and summary spellings summary/content, plus a
- *  JSON-encoded string payload (stringifying providers). */
-export function parseAbsorbInput(
-  input: unknown,
-  callId?: string,
-  onWarn?: (message: string) => void,
-): ParsedAbsorb | null {
-  let obj: Record<string, unknown> | null = null;
-  if (typeof input === "string") {
-    try {
-      const parsed: unknown = JSON.parse(input);
-      if (parsed && typeof parsed === "object") {
-        obj = parsed as Record<string, unknown>;
-      }
-    } catch {
-      obj = null;
-    }
-  } else if (input && typeof input === "object") {
-    obj = input as Record<string, unknown>;
-  }
-  if (!obj) {
-    onWarn?.(`[acp-absorb-input] rejected: not an object (${typeof input})`);
-    return null;
-  }
-  const ref = pickString(obj, "ref", "messageId", "of");
-  const summary = pickString(obj, "summary", "content");
-  if (typeof ref !== "string" || typeof summary !== "string") {
-    onWarn?.(
-      `[acp-absorb-input] rejected: need ref (string) + summary (string); keys: ${Object.keys(obj).join(",")}`,
-    );
-    return null;
-  }
-  return {
-    ref: ref.trim(),
-    summary,
-    ...(callId ? { absorbCallId: callId } : {}),
-  };
-}
 
 function pickString(
   obj: Record<string, unknown>,
