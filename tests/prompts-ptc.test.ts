@@ -84,7 +84,7 @@ test('PTC 2: native mode is byte-identical — nothing the PTC work adds leaks i
   // condense:, moments: ...). What this pins is the CONTRACT, not the label: the
   // native, non-SDK call shape is still the one the description teaches.
   assert.ok(DEFAULT_PROMPTS.tools.compress.includes('compress({ content: [{ startSeq, endSeq, summary'), 'native call shape intact')
-  assert.ok(DEFAULT_PROMPTS.rangeTable.footer.startsWith('fold = re-prefilling'), 'native footer shape intact')
+  assert.ok(DEFAULT_PROMPTS.rangeTable.footer.startsWith('A fold re-prefills every token AFTER its rewrite point'), 'native footer shape intact')
   assert.equal(ptcText(rendered, 'native'), rendered, 'ptcText is identity in native mode')
 })
 

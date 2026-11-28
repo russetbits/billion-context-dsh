@@ -1,5 +1,4 @@
 import { assignRefs, highestUsedIndex, indexToRef } from "./refs.ts";
-import { remintCoveredLiveIds } from "./instance-reid.ts";
 import { prune, isSummaryMessageId } from "./prune.ts";
 import { syncBlocks } from "./sync.ts";
 import { advanceSurvival, activeBlocks, blockById } from "./state.ts";
@@ -16,13 +15,6 @@ import type { ResolvedRange } from "./boundaries.ts";
 import { activeAncestorIds } from "./decompress.ts";
 import { truncateLargeToolOutputs } from "./truncate-tools.ts";
 import { hideConsumedCompressCalls } from "./hide-consumed.ts";
-import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.ts";
-import { applyCrushToMessages } from "./crush.ts";
-import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.ts";
-import type { ApplyRetrieveResult, CcrEffect } from "./ccr.ts";
-import { createContentStore } from "./content-store.ts";
-import type { MessageContentStore } from "./content-store.ts";
-import { applyMessageFilters, listMessageFilters } from "./filter/index.ts";
 import { activeBlockSpans, resolveBlockSpan } from "./block-map.ts";
 import {
   collectLatestProtected,
@@ -54,8 +46,8 @@ import type {
   Config,
   ContextBreakdown,
   CoreMessage,
-  NudgeConfig,
   NudgeDecision,
+  NudgeState,
   ProcessTurnResult,
   Recommendation,
   StatusReport,
@@ -67,9 +59,6 @@ export interface Ports {
 
 export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
-  /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
-   *  original plus the wire-safe injection pair (see ccr.ts). */
-  retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
   defaultNodes(): PipelineNode[];
   decompress(
@@ -89,9 +78,6 @@ export interface ProcessTurnInput {
   state: CompressionState;
   config: Config;
   tokenCount: number;
-  /** Per-session CCR content store (pass result.contentStore back here).
-   *  Omit for pre-CCR sessions — an empty store is used. */
-  contentStore?: MessageContentStore;
 }
 
 export interface ApplyCompressionInput {
@@ -504,7 +490,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
           : [];
         const coverDetail =
           covering.length > 0
-            ? `its content is already summarized in active block(s) ${covering.join(", ")}${covering.length === 1 ? ` — use search_context or decompress ${covering[0]} if you need details from it` : ""}`
+            ? `its content is already summarized in active block(s) ${covering.join(", ")}${covering.length === 1 ? ` — use recall({ blockId: "${covering[0]}" }) to search inside it or read it back if you need details` : ""}`
             : `its refs no longer point to directly compressible content (stale block ref(s) distilled or consumed by higher-tier blocks)`;
         // All consumed ranges contribute blockers (deduped), not just the first:
         // a later blocked range must still be named when the batch is rejected.
@@ -518,7 +504,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         ];
         const refoldSuffix = (reasons: string[]) =>
           reasons.length > 0
-            ? ` Refold blocked: ${reasons.join("; ")}. Restore the affected block(s) inline (decompress with inline:true), then recompressing the same range updates them in place`
+            ? ` Refold blocked: ${reasons.join("; ")}. The originals behind those blocks stay readable through the recall tool — this surface cannot re-fold an already-shadowed range`
             : "";
         const refoldDetail = refoldSuffix(refoldReasons);
         // #402: under full-log hosts a covered span RESOLVES (status ok)
@@ -654,15 +640,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
     state.stats.tokensCompressed += tokensCompressed;
 
     if (blocksCreated > 0) {
-      // Compress succeeded: clear the growth baseline so the next turn
-      // re-establishes it at the new (lower) token count. Without this the
-      // nudge re-fires in a feedback loop (the §5.7 baseline-reset bug).
-      state.nudge.lastPerMessageNudgeTokens = 0;
-      state.nudge.lastNudgeShownTokens = 0;
-      // Clearing the per-tier cadence too: after a successful compression
-      // (which may have consumed blocks of tier N to produce tier N+1), every
-      // tier should be eligible to re-evaluate from the new token count.
-      state.nudge.lastShownByTier = {};
       // A successful compression is by definition viable progress — restart
       // the terminal-floor streak so the escape signal can only fire again
       // after N fresh stuck events (#300).
@@ -685,15 +662,13 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const configErrors = validateConfig(input.config);
     if (configErrors.length > 0) {
       console.warn(
-        `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
+        `[acp] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
       );
     }
-    const contentStore = input.contentStore ?? createContentStore();
     const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
       countTokens,
-      contentStore,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -703,29 +678,15 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // Refs are ALWAYS assigned (the assign-refs node runs unconditionally);
     // no node injects an <acp> tag into message text.
     const nodes = defaultNodes();
-    // #462: snapshot the raw inbound ids BEFORE any node runs — reconcile-
-    // live-ids consumes the PREVIOUS pass's snapshot (echo continuity), and the
-    // returned state carries THIS pass's snapshot for the next one.
-    const inboundIds = input.messages.map((m) => m.id);
     const result = runPipeline(nodes, initial, ctx);
-    const state = { ...result.state, lastPassIds: inboundIds };
-    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
+    const state = result.state;
     return {
       messages: result.messages,
       state,
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
-      contentStore: ccrEffect?.store ?? contentStore,
     };
-  }
-
-  function retrieve(
-    store: MessageContentStore,
-    ref: string,
-    opts?: { exportDir?: string; inlineTokenLimit?: number },
-  ): ApplyRetrieveResult {
-    return applyRetrieve({ store, ref, ...opts });
   }
 
   function decompress(blockId: string, state: CompressionState) {
@@ -763,8 +724,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       breakdown: {
         active: active.length,
         total: state.blocks.length,
-        storedMessages: state.stats.storedCount ?? 0,
-        retrievals: state.stats.retrievalCount ?? 0,
       },
     };
   }
@@ -773,15 +732,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
    *  below); nothing renders <acp> tags. */
   function defaultNodes(): PipelineNode[] {
     return [
-      reconcileLiveIdsNode,
       assignRefsNode,
       syncBlocksNode,
       pruneNode,
-      ccrStoreNode,
-      absorbHideNode,
-      crushNode,
-      absorbPromptNode,
-      filterNode,
       hideCompressCallsNode,
       recommendNode,
       nudgeNode,
@@ -791,7 +744,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
 
   return {
     processTurn,
-    retrieve,
     applyCompression,
     defaultNodes,
     decompress,
@@ -805,13 +757,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
 // nothing injects an <acp> tag into message text, so there is no second source
 // of truth and the old stripHallucinations band-aid is gone. Truncation is the
 // LAST token-reducing safety valve.
-
-const reconcileLiveIdsNode: PipelineNode = {
-  name: "reconcile-live-ids",
-  run(io) {
-    return { ...io, messages: remintCoveredLiveIds(io.messages, io.state) };
-  },
-};
 
 const assignRefsNode: PipelineNode = {
   name: "assign-refs",
@@ -836,8 +781,6 @@ const assignRefsNode: PipelineNode = {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       isProtected: protectedFn,
-      // Ephemeral retrieval injections never consume a ref slot.
-      shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
     });
     return { ...io, state: { ...io.state, messageRefs: refResult.map } };
   },
@@ -856,70 +799,6 @@ const pruneNode: PipelineNode = {
   name: "prune",
   run(io) {
     return { ...io, messages: prune(io.messages, io.state) };
-  },
-};
-
-const absorbHideNode: PipelineNode = {
-  name: "absorb-hide",
-  enabled: (io) => (io.state.absorbed?.length ?? 0) > 0,
-  run(io) {
-    return { ...io, messages: hideAbsorbedMessages(io.messages, io.state) };
-  },
-};
-
-const absorbPromptNode: PipelineNode = {
-  name: "absorb-prompt",
-  enabled: (_io, ctx) => ctx.config.absorb?.enabled === true,
-  run(io, ctx) {
-    const applied = appendAbsorbPrompts(
-      io.messages,
-      io.state,
-      ctx.config,
-      ctx.tokenCount,
-      ctx.countTokens,
-    );
-    return {
-      ...io,
-      messages: applied.messages,
-      effects: { ...io.effects, absorbPromptedCount: applied.promptedCount },
-    };
-  },
-};
-
-// Tier 1 of the two-tier absorb gate: deterministic compression of eligible
-// oversized tool results. Runs after absorb-hide (already-absorbed pairs are
-// gone) and before absorb-prompt, which then re-decides on post-crush sizes —
-// results crushed below minToolTokens stop triggering model round-trips.
-const crushNode: PipelineNode = {
-  name: "crush",
-  enabled: (_io, ctx) =>
-    ctx.config.crush?.enabled === true && ctx.config.absorb?.enabled === true,
-  run(io, ctx) {
-    const applied = applyCrushToMessages(
-      io.messages,
-      ctx.config,
-      ctx.tokenCount,
-      ctx.countTokens,
-    );
-    return {
-      ...io,
-      messages: applied.messages,
-      effects: {
-        ...io.effects,
-        crushCount: applied.crushedCount,
-        crushDistilledCount: applied.distilledCount,
-      },
-    };
-  },
-};
-
-const filterNode: PipelineNode = {
-  name: "filter",
-  enabled: (_io, ctx) =>
-    !!ctx.config.messageFilters?.enabled && listMessageFilters().length > 0,
-  run(io, ctx) {
-    const applied = applyMessageFilters(io.messages, ctx.config.messageFilters);
-    return { ...io, messages: applied.messages };
   },
 };
 
@@ -967,63 +846,30 @@ const recommendNode: PipelineNode = {
 const nudgeNode: PipelineNode = {
   name: "nudge-inject",
   run(io, ctx) {
+    // Decide against the RAW stamps: the gate measures |current − shown|, and a
+    // pre-decision clamp would erase exactly the signal the gate exists to see. A
+    // foreign fold that drops 100K is a change the model must be told about; the
+    // injection below then re-stamps at the new size, so the next gate reads Δ from
+    // there rather than from a watermark the surface can no longer reach.
+    const state: CompressionState = io.state
     const nudge = decideNudge({
       tokenCount: ctx.tokenCount,
       config: ctx.config,
-      state: io.state,
+      state,
       messages: io.messages,
       recommendation: io.effects.recommendation,
       countTokens: ctx.countTokens,
     });
 
-    const baseline = io.state.nudge.lastPerMessageNudgeTokens;
-    const shownAtDecision = io.state.nudge.lastNudgeShownTokens;
-    const nudgeGrowthTokens = resolveAdaptiveGrowth(
-      ctx.config.modelContextLimit,
-      ctx.config.nudge,
-    );
-
-    let stamped = { ...io.state.nudge };
-
-    if (
-      (baseline > 0 && ctx.tokenCount < baseline - nudgeGrowthTokens) ||
-      (shownAtDecision > 0 &&
-        ctx.tokenCount < shownAtDecision - nudgeGrowthTokens)
-    ) {
-      stamped.lastPerMessageNudgeTokens = ctx.tokenCount;
-      stamped.lastNudgeShownTokens = 0;
-      // The context shrank dramatically — host compaction, or a tokenCount
-      // scale switch (an adapter moving from session-tree accounting to
-      // sent-view estimation). Per-tier cadence stamps recorded at the old
-      // scale would otherwise make `tokenCount - lastShownByTier[t] >=
-      // growthFloor` unreachable (a stamp above the window never re-arms),
-      // suppressing mid-band nudges until the absolute overLimit band fires.
-      // Restart tier cadence from the new baseline, mirroring the full stamp
-      // reset a successful applyCompression performs.
-      // The second clause is load-bearing (#478): decideNudge keys growth to
-      // lastNudgeShownTokens whenever it is non-zero, so an estimate-grade
-      // overshoot pinned far above the baseline dead-zones every growth-gated
-      // inject in [baseline - interval, shown + floor) unless a sustained
-      // real drop below the shown reference re-anchors the cadence here.
-      stamped.lastShownByTier = {};
-    }
-
-    if (stamped.lastPerMessageNudgeTokens === 0) {
-      stamped.lastPerMessageNudgeTokens = ctx.tokenCount;
-    }
-
-    if (nudge.shouldInject) {
-      stamped.lastNudgeShownTokens = ctx.tokenCount;
-      // Record the injected tier's own cadence baseline. Shared baseline
-      // (lastNudgeShownTokens) suppresses lower-priority tiers within this
-      // turn; the per-tier entry throttles re-firing of the SAME tier.
-      if (nudge.tier !== null) {
-        stamped.lastShownByTier = {
-          ...stamped.lastShownByTier,
-          [nudge.tier]: ctx.tokenCount,
-        };
-      }
-    }
+    // The pacing record is written ONLY when a nudge actually reaches the model.
+    // A fold moves the billed number and therefore fires the same gate as growth —
+    // that is the whole point of keeping one record. Resetting it on a fold (what the
+    // old two-baseline machinery did, in both directions) either re-fires the nudge
+    // immediately after a successful fold or hides the fold, depending on which way
+    // the clamp went.
+    const stamped: NudgeState = nudge.shouldInject
+      ? { ...state.nudge, lastNudgeShownTokens: ctx.tokenCount }
+      : state.nudge;
 
     return {
       ...io,
@@ -1064,11 +910,8 @@ const emergencyTruncateNode: PipelineNode = {
     // streak so one noisy turn doesn't declare terminality; N consecutive
     // stuck events emit the escape signal for the host to surface once.
     const nudge = io.effects.nudge;
-    const minBenefit = nudge?.breakdown.minPressureBenefit ?? 0;
     const maxPending = nudge?.breakdown.maxPending ?? 0;
-    const noViableCompression =
-      nudge !== undefined &&
-      (minBenefit > 0 ? maxPending < minBenefit : maxPending <= 0);
+    const noViableCompression = nudge !== undefined && maxPending <= 0;
     const stuck = noViableCompression && trunc.savedTokens <= 0;
     const streak = stuck ? prevStreak + 1 : 0;
     const escapeAfter = ctx.config.truncate.terminalEscapeAfter ?? 3;
@@ -1246,7 +1089,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   });
   if (mediaExcluded.length > 0) {
     warnings.push(
-      `Excluded ${mediaExcluded.length} message(s) carrying image/attachment payload(s) from compression range — their bytes are unrecoverable once folded (billion-context#1188); enable stripImages to release old ones.`,
+      `Excluded ${mediaExcluded.length} message(s) carrying image/attachment payload(s) from compression range — their bytes are unrecoverable once folded (billion-context#1188), so those rows stay visible for the rest of the session.`,
     );
   }
 
@@ -1599,42 +1442,12 @@ interface NudgeInput {
   countTokens: (t: string) => number;
 }
 
-function resolveAdaptiveGrowth(
-  modelContextLimit: number,
-  nudge: NudgeConfig,
-): number {
-  if (!modelContextLimit || modelContextLimit <= 0) return nudge.growthFloor;
-  return Math.min(
-    nudge.growthCap,
-    Math.max(
-      nudge.growthFloor,
-      Math.round(modelContextLimit * nudge.growthRatio),
-    ),
-  );
-}
-
-/** Minimum reclaimable tokens for a pressure-band nudge to be worth injecting.
- *  A sub-threshold rewrite (e.g. re-distilling a 232-token summary at near-
- *  equal size) resets the nudge baselines on success, re-arming the still-hot
- *  band next turn — a zero-yield loop (#198). Scales with the window so an
- *  inflated host tokenCount can never make a tiny pending look actionable:
- *  max(5000, round(limit × 0.01)); explicit 0 restores legacy any-pending. */
-function resolveMinPressureBenefit(
-  modelContextLimit: number,
-  nudge: NudgeConfig,
-): number {
-  return (
-    nudge.minPressureBenefitTokens ??
-    Math.max(5000, Math.round(modelContextLimit * 0.01))
-  );
-}
-
 /** Compressible amount for each tier. T1 = EFFECTIVE merged-range tokens —
  *  only ranges whose token size >= minCompressRange (avoids inflation from
- *  fragmentation; matches the apply-side gate, which counts tokens through
- *  the same caliber, so a nudge never offers a range the kernel would
- *  atomically reject); T2 = total summary tokens of all active tier-1 blocks;
- *  T3 = total summary tokens of all active tier-2 blocks. */
+ *  fragmentation; matches the apply-side gate, which counts tokens through the
+ *  same caliber, so a nudge never offers a range the kernel would atomically
+ *  reject); T2 = total summary tokens of all active tier-1 blocks; T3 = total
+ *  summary tokens of all active tier-2 blocks. */
 function pendingByTier(
   state: CompressionState,
   recommendation: Recommendation | undefined,
@@ -1654,7 +1467,10 @@ function pendingByTier(
     pending: effective.reduce((s, r) => s + r.tokens, 0),
     targetBlocks: [],
   };
-  const active = activeBlocks(state);
+  // A block written by ANOTHER backend is registered as opaque so its rows leave the
+  // compressible geometry (coveredMessageIds) without ever being recommended for
+  // distillation: we cannot rename its summary, and its rows are not ours to fold.
+  const active = activeBlocks(state).filter((b) => !b.opaque);
   const t1 = active.filter((b) => b.tier === 1);
   const t2 = active.filter((b) => b.tier === 2);
   out[2] = {
@@ -1668,41 +1484,44 @@ function pendingByTier(
   return out;
 }
 
+/**
+ * The one need signal: how far the provider-billed prompt has moved since the last
+ * nudge, measured against the record kept in `state.nudge`.
+ *
+ * The record is the billed length AT THE MOMENT a nudge was shown, so every nudge
+ * demands a fresh movement of its own. A fold moves that number DOWN and fires the
+ * same gate as growth — before this existed the shrink was clamped away and the
+ * session went silent right where it mattered (live 2026-11-29: usage 84% of the
+ * host line, the ±Δ gate reading Δ≈0 because the pressure number could not fall).
+ *
+ * The only edge case is the first turn: the record is 0, so the movement IS the
+ * whole billed length and the session is told once, immediately. Nothing else gates
+ * an injection — no pending/benefit floor (a barrier-rich surface offers many small
+ * gaps, and gating on the largest single gap silenced exactly those sessions), no
+ * occupancy band, no per-tier cadence.
+ */
 function decideNudge(input: NudgeInput): NudgeDecision {
   const { config, state, tokenCount, recommendation, countTokens } = input;
   const limit = config.modelContextLimit;
   const usage = limit > 0 ? tokenCount / limit : 0;
 
-  const nudgeGrowthTokens = resolveAdaptiveGrowth(limit, config.nudge);
-  const minPressureBenefit = resolveMinPressureBenefit(limit, config.nudge);
+  const floor =
+    limit > 0
+      ? Math.max(
+          config.compress.minCompressRange,
+          Math.round(limit * config.nudge.changeFloorPct),
+        )
+      : Math.max(1, config.compress.minCompressRange);
 
-  const overLimit = usage >= config.nudge.maxContextLimitPct;
-  const emergencyOverride = usage >= config.nudge.emergencyThresholdPct;
-  // High-pressure band: over maxContextLimitPct (subsumes the emergency
-  // threshold). Bypasses growth gate + cadence; gated on effective pending.
-  const pressure = overLimit || emergencyOverride;
+  const record = state.nudge.lastNudgeShownTokens;
+  const signedChange = record > 0 ? tokenCount - record : tokenCount;
+  const changeSince = Math.abs(signedChange);
 
-  const baseline = state.nudge.lastPerMessageNudgeTokens;
-  const hadPendingNudge = state.nudge.lastNudgeShownTokens > 0;
-
-  const hasPendingNudge = hadPendingNudge;
-  const effectiveThreshold = hasPendingNudge
-    ? Math.floor(nudgeGrowthTokens / 2)
-    : nudgeGrowthTokens;
-
-  const growthReference =
-    state.nudge.lastNudgeShownTokens > 0
-      ? state.nudge.lastNudgeShownTokens
-      : baseline > 0
-        ? baseline
-        : tokenCount;
-
-  const growthFloor = Math.max(
-    config.nudge.minGrowthFloor,
-    config.nudge.minGrowthRatio * nudgeGrowthTokens,
-  );
-
-  const growthSinceReference = tokenCount - growthReference;
+  // Inside the last sliver of the window the next request may be rejected outright,
+  // so the emergency band speaks on EVERY step, movement or not.
+  const emergency = limit > 0 && usage >= config.nudge.emergencyThresholdPct;
+  const overLimit = limit > 0 && usage >= config.nudge.maxContextLimitPct;
+  const ready = emergency || changeSince >= floor;
 
   const rec = recommendation;
   const tiers = pendingByTier(
@@ -1711,189 +1530,53 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     countTokens,
     config.compress.minCompressRange,
   );
-
-  // Tier arbitration. Emergency (usage >= emergencyThresholdPct) ignores tier
-  // priority and picks the tier with the MAX pending. Non-emergency defaults to
-  // T1; T2/T3 override via either path: (a) COUNT — the number of active
-  // lower-tier blocks reached tiers.tier2Trigger/tier3Trigger (the documented
-  // block-count trigger; summaries are ~10:1 condensed so a token comparison
-  // against raw pending starves), or (b) TOKEN MASS — crossed the shared 1.5x
-  // threshold AND exceeds the effective pending of every lower tier (T2 > T1
-  // effective; T3 > T2 and > T1 effective).
-  const tier2Threshold = Math.round(
-    nudgeGrowthTokens * (config.nudge.tier2GrowthMultiplier ?? 1.5),
-  );
-  let injectedTier: CompressionTier | null = null;
-  let injectedReason = "";
-  let bestPending = 0;
-  const t1Eff = tiers[1]?.pending ?? 0;
-  const t2Pen = tiers[2]?.pending ?? 0;
-  const t3Pen = tiers[3]?.pending ?? 0;
+  const t1Eff = tiers[1]!.pending;
+  const t2Pen = tiers[2]!.pending;
+  const t3Pen = tiers[3]!.pending;
   const maxPending = Math.max(0, t1Eff, t2Pen, t3Pen);
-  // First-sight mass bypass (#194): growthReference seeds to tokenCount when
-  // no baseline exists, so a session that ARRIVES with a huge ready mass
-  // (stateless full-history ingest / restored state) shows growthSinceReference
-  // ≈ 0 and waits for a full floor of NEW tokens before its first compress —
-  // #351 sat 934K-ready for 18 idle minutes and died ~4 min short of the floor.
-  // The floor paces WITHIN a backlog; it must not gate draining one. The bypass
-  // re-arms after every SUCCESSFUL compression (which clears the baseline):
-  // still-in-band with ready mass over threshold keeps nudging the backlog
-  // down, one compress per re-fire — no growth debt between compressions.
-  // Guardrails: while the model IGNORES a nudge the shown stamp stays set, so
-  // this never re-fires on an unresponsive session; a fresh session below the
-  // usage band still waits, as before; and the tier branches below apply
-  // unchanged.
-  const firstSightMassReady =
-    state.nudge.lastNudgeShownTokens === 0 &&
-    baseline === 0 &&
-    usage >= config.nudge.minContextLimitPct &&
-    Math.max(t1Eff, t2Pen, t3Pen) >= nudgeGrowthTokens;
-  const growthReady =
-    firstSightMassReady || growthSinceReference >= growthFloor;
-  const t2Count = tiers[2]?.targetBlocks.length ?? 0;
-  const t3Count = tiers[3]?.targetBlocks.length ?? 0;
+  const t2Count = tiers[2]!.targetBlocks.length;
+  const t3Count = tiers[3]!.targetBlocks.length;
 
-  // Count-triggered tier distillation (#379): block COUNT is not a need
-  // signal — 10:1-condensed summaries can stack 5 blocks of almost nothing
-  // to reclaim, and each distillation rewrites the wire from the fold anchor
-  // onward (prefix-cache loss, billion-context#1249). The count path defaults
-  // OFF (tier2Trigger 1000 / tier3Trigger 2000) and fires on pure count when
-  // explicitly configured — no usage gate: growth/token-mass are the need
-  // signal, percentages are not (#379 deletes the #238 gate).
-  const t2CountReady = t2Count >= config.tiers.tier2Trigger;
-  const t3CountReady = t3Count >= config.tiers.tier3Trigger;
-  if (pressure) {
-    // High pressure: pick the tier with the MAX pending so pressure can route
-    // to distillation when that reclaims the most tokens. Gated on effective
-    // pending (real chars >= minCompressRange for T1) so we never offer ranges
-    // the kernel would atomically reject. emergency vs over-limit only
-    // changes the reason label/voice; truncate.threshold remains the
-    // independent last resort when there is genuinely nothing to compress.
-    const candidates: CompressionTier[] = [1];
-    if (config.tiers.enabled) {
-      candidates.push(2, 3);
-    }
-    let best: CompressionTier | null = null;
-    for (const t of candidates) {
-      const p = tiers[t]?.pending ?? 0;
-      if (p > bestPending) {
-        bestPending = p;
-        best = t;
-      }
-    }
-    // Minimum-benefit gate (#198): a sub-threshold pending can never look
-    // actionable, no matter how hot the band is — otherwise every "success"
-    // resets the baselines and the same EMERGENCY nudge re-injects each turn.
-    if (best !== null && bestPending >= minPressureBenefit) {
-      injectedTier = best;
-      const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
-      injectedReason =
-        best === 1
-          ? `${label} T1: max effective pending ${bestPending}, usage ${Math.round(usage * 100)}%`
-          : `${label} T${best} distill: max pending ${bestPending} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
-    }
-  } else if (growthReady) {
-    if (t1Eff >= nudgeGrowthTokens) {
-      injectedTier = 1;
-      injectedReason = `T1 effective ${t1Eff} >= ${nudgeGrowthTokens}, growth ${growthSinceReference}, usage ${Math.round(usage * 100)}%`;
-    } else if (
+  // Which tier to name. Distillation wins when the block set reclaims MORE than
+  // folding raw text would (its summaries are ~10:1 condensates, so a bare token
+  // comparison starves them) or when the operator raised the count trigger. No
+  // benefit floor on top: a barrier-rich surface offers many small gaps, and
+  // gating on the largest single gap silenced exactly those sessions.
+  let injectedTier: CompressionTier | null = null;
+  if (ready) {
+    const t3Ready =
       config.tiers.enabled &&
-      (t2CountReady || (t2Pen >= tier2Threshold && t2Pen > t1Eff))
-    ) {
-      const lastShown = state.nudge.lastShownByTier[2] ?? 0;
-      const cadenceMet =
-        lastShown === 0 || tokenCount - lastShown >= growthFloor;
-      if (cadenceMet) {
-        injectedTier = 2;
-        injectedReason = t2CountReady
-          ? `T2 distill ready: ${t2Count} tier-1 blocks >= tier2Trigger ${config.tiers.tier2Trigger} (${t2Pen} tokens), usage ${Math.round(usage * 100)}%`
-          : `T2 distill ready: ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens) >= ${tier2Threshold} (1.5x) and > T1 effective ${t1Eff}, usage ${Math.round(usage * 100)}%`;
-      }
-    } else if (
+      (t3Count >= config.tiers.tier3Trigger ||
+        (t3Pen > 0 && t3Pen >= t2Pen && t3Pen > t1Eff));
+    const t2Ready =
       config.tiers.enabled &&
-      (t3CountReady ||
-        (t3Pen >= tier2Threshold && t3Pen > t2Pen && t3Pen > t1Eff))
-    ) {
-      const lastShown = state.nudge.lastShownByTier[3] ?? 0;
-      const cadenceMet =
-        lastShown === 0 || tokenCount - lastShown >= growthFloor;
-      if (cadenceMet) {
-        injectedTier = 3;
-        injectedReason = t3CountReady
-          ? `T3 condense ready: ${t3Count} tier-2 blocks >= tier3Trigger ${config.tiers.tier3Trigger} (${t3Pen} tokens), usage ${Math.round(usage * 100)}%`
-          : `T3 condense ready: ${tiers[3]!.targetBlocks.length} tier-2 blocks (${t3Pen} tokens) >= ${tier2Threshold} (1.5x) and > T2 ${t2Pen} and > T1 effective ${t1Eff}, usage ${Math.round(usage * 100)}%`;
-      }
-    }
+      (t2Count >= config.tiers.tier2Trigger || (t2Pen > 0 && t2Pen > t1Eff));
+    injectedTier = t3Ready && t3Pen >= t2Pen ? 3 : t2Ready ? 2 : 1;
   }
 
   const shouldInject = injectedTier !== null;
-  if (shouldInject && firstSightMassReady) {
-    injectedReason += " [first-sight mass]";
-  }
-
+  const pct = Math.round(usage * 100);
   let reason: string;
-  if (injectedTier !== null) {
-    reason = injectedReason;
-  } else if (pressure) {
-    const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
+  if (shouldInject) {
+    const label = emergency ? "EMERGENCY" : overLimit ? "OVER-LIMIT" : "CHANGE";
+    const distill =
+      injectedTier === 2
+        ? ` (T2: ${t2Count} tier-1 blocks)`
+        : injectedTier === 3
+          ? ` (T3: ${t3Count} tier-2 blocks)`
+          : "";
     reason =
-      bestPending === 0
-        ? `${label}: usage ${Math.round(usage * 100)}% but no tier has effective compressible content (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}) — nudge suppressed to avoid offering ranges below minCompressRange`
-        : `${label}: usage ${Math.round(usage * 100)}% but max pending ${bestPending} < min benefit ${minPressureBenefit} tokens (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}) — suppressed: rewriting below the benefit floor reclaims almost nothing while usage stays high; truncate.threshold remains the safety valve`;
+      record > 0 && emergency
+        ? `${label}: usage ${pct}%${distill}`
+        : `${label}: ${changeSince}t since the last nudge (floor ${floor})${record > 0 ? "" : ", no nudge shown yet"}, usage ${pct}%${distill}`;
   } else {
-    const tiersList = [1, 2, 3] as const;
-    const eligible = tiersList.filter((t) => config.tiers.enabled || t === 1);
-    const countReady = (t: 1 | 2 | 3) =>
-      t === 2
-        ? t2Count >= config.tiers.tier2Trigger
-        : t === 3
-          ? t3Count >= config.tiers.tier3Trigger
-          : false;
-    const ready = eligible
-      .filter((t) => (tiers[t]?.pending ?? 0) >= nudgeGrowthTokens)
-      .map((t) => `T${t} ${tiers[t]!.pending}`);
-    const readyCount = eligible
-      .filter(
-        (t) => (tiers[t]?.pending ?? 0) < nudgeGrowthTokens && countReady(t),
-      )
-      .map((t) => `T${t} ${t === 2 ? t2Count : t3Count} blocks (count)`);
-    const readyAll = [...ready, ...readyCount];
-    const readyHint =
-      readyAll.length > 0 ? `, ready: ${readyAll.join(", ")}` : "";
-    const blocked = eligible
-      .filter(
-        (t) =>
-          ((tiers[t]?.pending ?? 0) >= nudgeGrowthTokens || countReady(t)) &&
-          (state.nudge.lastShownByTier[t] ?? 0) > 0 &&
-          tokenCount - (state.nudge.lastShownByTier[t] ?? 0) < growthFloor,
-      )
-      .map((t) => `T${t} (cadence)`);
-    const blockedHint =
-      blocked.length > 0 ? `, blocked: ${blocked.join(", ")}` : "";
-    // Report the ACTUAL blocking condition, not a fixed template. A session
-    // can have plenty to compress (pending >= threshold) but still not
-    // inject because growth/floor/cadence isn't met — the old fixed
-    // "< threshold" string lied in that case.
-    const pendingShort = maxPending < nudgeGrowthTokens;
-    const growthShort = growthSinceReference < growthFloor;
-    const parts: string[] = [];
-    if (pendingShort)
-      parts.push(
-        `max compressible ${maxPending} < threshold ${nudgeGrowthTokens}`,
-      );
-    if (growthShort)
-      parts.push(`growth ${growthSinceReference} < floor ${growthFloor}`);
-    if (parts.length === 0)
-      parts.push(
-        `max compressible ${maxPending}, growth ${growthSinceReference}`,
-      );
-    reason = `${parts.join("; ")}${readyHint}${blockedHint}`;
+    reason = `idle: ${changeSince}t since the last nudge < floor ${floor}, usage ${pct}%, max pending ${maxPending}`;
   }
 
   const ctxBreakdown = computeContextBreakdown(
     input.messages,
     tokenCount,
-    growthSinceReference,
+    signedChange,
     countTokens,
   );
 
@@ -1908,18 +1591,14 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     tier: injectedTier,
     breakdown: {
       usage,
-      growth: growthSinceReference,
-      growthReference,
-      effectiveThreshold,
-      nudgeGrowthTokens,
-      growthFloor,
-      hasPendingNudge: hasPendingNudge ? 1 : 0,
+      change: signedChange,
+      changeReference: record,
+      changeFloor: floor,
       overLimit: overLimit ? 1 : 0,
-      emergencyOverride: emergencyOverride ? 1 : 0,
-      minPressureBenefit,
-      pendingT1: tiers[1]!.pending,
-      pendingT2: tiers[2]!.pending,
-      pendingT3: tiers[3]!.pending,
+      emergencyOverride: emergency ? 1 : 0,
+      pendingT1: t1Eff,
+      pendingT2: t2Pen,
+      pendingT3: t3Pen,
       maxPending,
     },
     contextBreakdown: ctxBreakdown,
@@ -1929,7 +1608,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
 function computeContextBreakdown(
   messages: CoreMessage[],
   total: number,
-  growth: number,
+  change: number,
   countTokens: (t: string) => number,
 ): ContextBreakdown {
   const count = countTokens ?? ((t: string) => Math.ceil(t.length / 4));
@@ -1952,7 +1631,7 @@ function computeContextBreakdown(
       text += tokens;
     }
   }
-  return { system, tool, summaries, code, text, total, growth };
+  return { system, tool, summaries, code, text, total, change };
 }
 
 function cloneState(state: CompressionState): CompressionState {
@@ -1969,9 +1648,6 @@ function cloneState(state: CompressionState): CompressionState {
     },
     nudge: { ...state.nudge, anchors: { ...state.nudge.anchors } },
     stats: { ...state.stats },
-    absorbed: (state.absorbed ?? []).map((record) => ({ ...record })),
-    rules: (state.rules ?? []).map((rule) => ({ ...rule })),
-    nextRuleId: state.nextRuleId,
     terminalStreak: state.terminalStreak,
     nextBlockId: state.nextBlockId,
     nextRunId: state.nextRunId,

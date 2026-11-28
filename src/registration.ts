@@ -2,8 +2,9 @@
  * Registration self-healing.
  *
  * `tools.register()` / `commands.register()` are `layers.effect(ctx, …)` calls
- * (host `@deepseek-ai/dsh-tools/lib/index.js:433-446`,
- * `@deepseek-ai/dsh-commands/lib/index.js:266-269`): the contribution lives in a
+ * (the `register` method of `@deepseek-ai/dsh-tools` and of
+ * `@deepseek-ai/dsh-commands`, each returning `layer.tools.insert(...)` /
+ * `layer.commands.insert(...)`): the contribution lives in a
  * LAYER tied to the registry instance that received it. When the host tears down
  * and rebuilds an agent realm (an interrupted loop, a stopped session that is
  * resumed later), the registry service is re-instantiated with empty layers
@@ -22,10 +23,11 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { makeTools, type ToolEnvironment } from './tools.ts'
+import { COMPRESS_TOOL_NAME } from './shared.ts'
 import { acpCommand } from './commands.ts'
 
 /** The ACP surface the model needs; a step missing any of them is unusable. */
-export const ACP_TOOL_NAMES = ['compress', 'recall', 'acp_status'] as const
+export const ACP_TOOL_NAMES = [COMPRESS_TOOL_NAME, 'recall', 'acp_status'] as const
 
 /** ACP slash command name (`/acp-prune`), healed on the same pass. */
 export const ACP_COMMAND_NAME = 'acp-prune'

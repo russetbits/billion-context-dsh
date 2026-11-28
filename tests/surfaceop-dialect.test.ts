@@ -100,7 +100,7 @@ test('issue #136: the host-owned system prompt node is never offered as compress
   // surface node 0 ahead of every conversation message.
   const session = Session.create('surfaceop-system')
   // Like every surface-eligible event, the system node marks its append.
-  session.append('system/message', { message: createSystemMessage('You are a test agent.', 'test-plugin') }, { surfaceOp: 'append' })
+  session.append('system/message', { message: createSystemMessage('You are a test agent.') }, { surfaceOp: 'append' })
   const systemSeq = session.surface.nodes[0]!
   appendTurn(session, 1)
   appendUser(session, longText('q1', 1))                  // seq 2
@@ -137,7 +137,7 @@ test('issue #136: a system prompt NOT at seq 0 stays out of the surface (mid-ses
   appendToolCall(session, 'checking the docs', 'call_1')  // seq 2
   appendToolResult(session, 'done', 'call_1')             // seq 3
   // Mid-session system injection lands at seq 4.
-  session.append('system/message', { message: createSystemMessage('Runtime refresh.', 'test-plugin') }, { surfaceOp: 'append' })
+  session.append('system/message', { message: createSystemMessage('Runtime refresh.') }, { surfaceOp: 'append' })
   const sysSeq = session.surface.nodes[3]!
   assert.equal(sysSeq, 4, 'the system node is surface node index 3, seq 4')
   appendUser(session, longText('q2', 2))                  // seq 5
@@ -161,7 +161,7 @@ test('issue #136: live-path resolution has an explicit system-node guard (defens
   const session = Session.create('surfaceop-live-guard')
   appendTurn(session, 1)                                     // seq 0
   appendUser(session, longText('q1', 1))                  // seq 1
-  session.append('system/message', { message: createSystemMessage('Mid.', 'test-plugin') }, { surfaceOp: 'append' })
+  session.append('system/message', { message: createSystemMessage('Mid.') }, { surfaceOp: 'append' })
   const sysSeq = session.surface.nodes[1]!
   assert.equal(sysSeq, 2, 'the system node is surface node index 1, seq 2')
   appendUser(session, longText('q2', 2))                  // seq 3
@@ -185,7 +185,7 @@ test('issue #136: stale-range recovery skips system nodes in the live remainder'
   appendToolCall(session, 'checking the docs', 'call_1')  // seq 2
   appendToolResult(session, 'done', 'call_1')             // seq 3
   appendUser(session, longText('q2', 2))                  // seq 4
-  session.append('system/message', { message: createSystemMessage('Mid.', 'test-plugin') }, { surfaceOp: 'append' })
+  session.append('system/message', { message: createSystemMessage('Mid.') }, { surfaceOp: 'append' })
   const sysSeq = session.surface.nodes[4]!
   assert.equal(sysSeq, 5, 'the system node is surface node index 4, seq 5')
   appendUser(session, longText('q3', 3))                  // seq 6

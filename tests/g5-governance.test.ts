@@ -19,6 +19,7 @@ import assert from 'node:assert/strict'
 import { Session } from '@deepseek-ai/dsh-session'
 import { runCompactionTransaction, readCompactionSummary, verifiedReadingsOf, type CompactionTransactionInput } from '../src/region.ts'
 import { compressParameters } from '../src/tools.ts'
+import { validateContentItems } from '../src/compress-args.ts'
 import { buildNudgeText } from '../src/nudge.ts'
 import type { NudgeDecision } from '../src/kernel/index.ts'
 import { ACP_SYSTEM_PROMPT } from '../src/system-prompt.ts'
@@ -72,7 +73,7 @@ test('B6-1 nudge 正文（不含范围表）≤300 B', () => {
     tierTargetBlocks: [],
     contextUsage: 0.5,
     tier: null,
-    breakdown: { usage: 0.5, growth: 0, growthReference: 0, effectiveThreshold: 0, nudgeGrowthTokens: 50000, growthFloor: 20000, currentTokens: 50000, referenceTokens: 50000 } as never,
+    breakdown: { usage: 0.5, growth: 0, growthReference: 0, effectiveThreshold: 0, nudgeGrowthTokens: 50000, growthFloor: 20000 } as never,
     contextBreakdown: { system: 1000, tool: 2000, summaries: 0, code: 0, text: 3000 },
   } as never
   const text = buildNudgeText(decision, false, session, wholeSurfaceRangeView(session))
@@ -93,7 +94,7 @@ test('B6-2 哲学段与规则段移出 nudge、仍留在系统提示里（移出
     tierTargetBlocks: [],
     contextUsage: 0.5,
     tier: null,
-    breakdown: { usage: 0.5, growth: 0, growthReference: 0, effectiveThreshold: 0, nudgeGrowthTokens: 50000, growthFloor: 20000, currentTokens: 50000, referenceTokens: 50000 } as never,
+    breakdown: { usage: 0.5, growth: 0, growthReference: 0, effectiveThreshold: 0, nudgeGrowthTokens: 50000, growthFloor: 20000 } as never,
     contextBreakdown: { system: 1000, tool: 2000, summaries: 0, code: 0, text: 3000 },
   } as never
   const text = buildNudgeText(decision, false, session, wholeSurfaceRangeView(session))
@@ -123,18 +124,24 @@ test('B6-3 默认模板不再内嵌 {philosophy}，但 systemPrompt 覆盖通道
 
 // 独立复核（2026-09-08 重载后活体核验）发现：B3-1/B3-2 只经 region.ts 的
 // runCompactionTransaction 验证，绕过了工具的参数 schema 闸。而
-// compressParameters.content.items 声明了 additionalProperties:false 却没列出
-// verifiedReadings → 实调用被 schema 闸拒收
+// content item 的声明没列出 verifiedReadings → 实调用被拒收
 // （`invalid arguments: "content[0].verifiedReadings" is not a declared property`），
-// 结构化字段在模型工具面上不可达。此例锁住「声明面必须暴露该字段」，
-// 同时锁住 additionalProperties 仍为 false（不放宽未知字段）。
+// 结构化字段在模型工具面上不可达。此例锁住「声明面必须暴露该字段」。
+// 未知字段的拒收位置变了（2026-11-29）：content 与 condense 都改成 oneOf
+// 声明以让形态修复可达，而 oneOf 下闸只会说 "matched 0"、不点字段名，
+// 所以闸放开 additionalProperties，由 validateContentItems 给出同名报错。
 test('B3-4 工具面可达：compress 参数 schema 必须声明 verifiedReadings', () => {
-  const items = compressParameters.content.items
-  assert.equal(items.additionalProperties, false, '未知字段仍应被拒（不靠放宽 additionalProperties 修）')
+  const items = compressParameters.content.oneOf[0].items
+  assert.equal(items.additionalProperties, true, '闸层放宽（未知字段改由 validateContentItems 点名拒收）')
   const prop = items.properties.verifiedReadings
-  assert.ok(prop, 'content[].verifiedReadings 必须在声明里，否则 schema 闸会拒收合法调用')
+  assert.ok(prop, 'content[].verifiedReadings 必须在声明里，否则合法调用无处落')
   assert.equal(prop.type, 'array')
   assert.equal(prop.items.type, 'string')
   assert.ok(prop.description.length > 0, '声明面需带说明，模型才知道该字段存在')
   assert.ok(DEFAULT_PROMPTS.tools.compress.includes('verifiedReadings'), '工具描述同样要提到该字段')
+  assert.throws(
+    () => validateContentItems([{ startSeq: 1, endSeq: 2, summary: 'x', bogus: 1 }]),
+    /"content\[0\]\.bogus" is not a declared property/,
+    '未知字段仍必须被拒，且报出字段名',
+  )
 })

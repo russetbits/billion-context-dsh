@@ -14,60 +14,17 @@
  * @module billion-context-dsh/tools
  */
 
-import { defineTool, ToolArgsError, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { buildStatusReport, defaultCountTokens, searchBlocks, type CompressionCore, type MessageRole, type SearchDoc } from './kernel/index.ts'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { AcpStateStore } from './state.ts'
-import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
-import { resolveTokenCount } from './nudge.ts'
-import { routeFor, type AcpWindow } from './window.ts'
-import {
-  AlreadyCompressedRangeError,
-  buildCompressibleSeqRanges,
-  blockIdOfKernelRef,
-  blockRefForSummarySeq,
-  belowWorkingSetFloor,
-  MIN_CONDENSE_SPAN_TOKENS,
-  blockRegistry,
-  compactionIdsOfKernelBlocks,
-  expandShadowedSeqs,
-  guardedSurfaceSeqsOf,
-  type KernelRangeView,
-  type SeqCompressibleRange,
-  isExactSurfaceSpan,
-  rebuildBlockLedger,
-  resolveSurfaceRange,
-  runCompactionTransaction,
-  liveCheckpointCarriersInSpan,
-  shadowedSeqsOf,
-  stripOrphanedSurfaceToolMessages,
-  summarySeqOfKernelBlock,
-  openToolCallIds,
-  protectedSurfaceSeqs,
-  sliceDecompressPage,
-  surfaceSuffixTokens,
-  surfaceSummary,
-  DEFAULT_DECOMPRESS_PAGE,
-  DEFAULT_DECOMPRESS_PAGE_CHARS,
-  foldSpanPricing,
-  type FoldPricing,
-  type ResolvedSurfaceRange,
-} from './region.ts'
-import { allLogMessages, attachmentsOfEvent, buildToolCallIndex, classifySurfaceEvent, eventsToCoreMessages, extractEventText, isAgentInstructionsRow, isCheckpointNode, isRealUserTurn, isSkillCatalogRow, surfaceEventsOf, toolCallsOf, withSummaryFramePrefix } from './messages.ts'
-import { shadowedTokensViaMeter } from './host-tokens.ts'
-import { lastRequestInput, peakRequestInput, providerUsage, recordCompressCost, totalRequestInput } from './usage.ts'
-import { eventAtOf, sessionEventsOf } from './session-events.ts'
-import { DEFAULT_PROMPTS, DEFAULT_RESOLVED, DEFAULT_TOOL_PARAM_TEXTS, type ResolvedPrompts } from './prompts.ts'
-import { callHint, type ResolvedCallStyle } from './ptc.ts'
-import type { SettingsCommandSurface } from './settings.ts'
-import type { PresetName } from './presets.ts'
-import { CompressArgs, compressParameters } from './compress-args.ts'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+
+
+import { DEFAULT_RESOLVED } from './prompts.ts'
+
+import { CompressArgs } from './compress-args.ts'
 import { handleCompress } from './condense-apply.ts'
 import { RecallArgs, handleRecall } from './recall.ts'
-import { StatusArgs, handleStatus, statusParameters } from './status.ts'
+import { StatusArgs, handleStatus } from './status.ts'
 import { compressParametersFor, recallParametersFor, statusParametersFor } from './params.ts'
-import { textOutput, type ToolEnvironment } from './shared.ts'
+import { COMPRESS_TOOL_NAME, textOutput, type ToolEnvironment } from './shared.ts'
 
 // M-3 (2026-11-25): the file was split by responsibility (shared/compress-args/
 // condense-elect/condense-note/condense-apply/recall/status/params); this entry
@@ -107,7 +64,7 @@ export function makeTools(env: ToolEnvironment): ToolDefinition[] {
   const prompts = env.prompts ?? DEFAULT_RESOLVED
   return [
     defineTool({
-      name: 'compress',
+      name: COMPRESS_TOOL_NAME,
       description: prompts.tools.compress,
       parameters: compressParametersFor(prompts),
       output: textOutput(),

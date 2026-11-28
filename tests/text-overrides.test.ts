@@ -124,15 +124,17 @@ test('textOverrides 5: every id in ableTextIds() is actually override-able', () 
 })
 
 test('textOverrides 6: an override over 1.5x the default warns but still applies', () => {
-  const doubled = DEFAULT_PROMPTS.nudge.growth + DEFAULT_PROMPTS.nudge.growth
-  assert.ok(estimateTextTokens(doubled) > estimateTextTokens(DEFAULT_PROMPTS.nudge.growth) * 1.5)
-  const report = applyTextOverrides(DEFAULT_RESOLVED, { 'nudge.growth': doubled })
-  assert.equal(report.prompts.nudge.growth, doubled, 'applied anyway')
+  const slot = 'nudge.tip' as const
+  const base = DEFAULT_PROMPTS.nudge.tip
+  const doubled = base + base
+  assert.ok(estimateTextTokens(doubled) > estimateTextTokens(base) * 1.5)
+  const report = applyTextOverrides(DEFAULT_RESOLVED, { 'nudge.tip': doubled })
+  assert.equal(report.prompts.nudge.tip, doubled, 'applied anyway')
   assert.equal(report.oversized.length, 1)
-  assert.equal(report.oversized[0]!.id, 'nudge.growth')
+  assert.equal(report.oversized[0]!.id, slot)
   const lines = textOverrideWarningLines(report)
   assert.equal(lines.length, 1)
-  assert.match(lines[0]!, /nudge\.growth is ~\d+ tokens vs ~\d+ default \(2\.00x\)/)
+  assert.match(lines[0]!, /nudge\.tip is ~\d+ tokens vs ~\d+ default \(\d+\.\d+x\)/)
   assert.match(lines[0]!, /makes every request heavier/)
 })
 
@@ -152,22 +154,25 @@ test('textOverrides 7: engine wiring — tool descriptions and acp_status self-c
   const byName = new Map(tools.map((tool) => [tool.name, tool]))
   assert.equal(byName.get('compress')!.description, 'OVERRIDDEN-COMPRESS')
   const schemaOf = (tools[0]!.parameters as { properties: Record<string, { description: string }> }).properties
-  assert.equal(schemaOf.condense!.description, 'OVERRIDDEN-CONDENSE')
+  // `condense` became a oneOf node (object form + leaked-markup text recovery),
+  // so the overridable copy is on branch 0 — the branch the model is meant to use.
+  type OneOfNode = { oneOf?: Array<{ description?: string }> }
+  assert.equal((schemaOf.condense as OneOfNode | undefined)?.oneOf?.[0]?.description, 'OVERRIDDEN-CONDENSE')
   // The shipped sheet is untouched for every other caller (see tests/g5-governance).
   const shipped = makeTools({ ...env, prompts: DEFAULT_RESOLVED }).find((tool) => tool.name === 'compress')!
   assert.equal(
-    (shipped.parameters as { properties: Record<string, { description: string }> }).properties.condense!.description,
+    ((shipped.parameters as { properties: Record<string, OneOfNode> }).properties.condense?.oneOf?.[0]?.description ?? ''),
     DEFAULT_PROMPTS.tools.condense,
   )
 })
 
 test('textOverrides 8: structured config.prompts still wins less than textOverrides', () => {
-  const viaPrompts = resolvePrompts({ nudge: { growth: '+{growth}K from structured' } })
-  const report = applyTextOverrides(viaPrompts, { 'nudge.growth': '+{growth}K flat override' })
-  assert.equal(report.prompts.nudge.growth, '+{growth}K flat override')
+  const viaPrompts = resolvePrompts({ nudge: { change: '+{change}K from structured' } })
+  const report = applyTextOverrides(viaPrompts, { 'nudge.change': '+{change}K flat override' })
+  assert.equal(report.prompts.nudge.change, '+{change}K flat override')
   // …and the structured value survives when the id is not overridden.
   const untouched = applyTextOverrides(viaPrompts, { 'nudge.tip': 'x' })
-  assert.equal(untouched.prompts.nudge.growth, '+{growth}K from structured')
+  assert.equal(untouched.prompts.nudge.change, '+{change}K from structured')
 })
 
 test('textOverrides 9: acp_status prints the self-check line, and nothing when clean', async () => {
@@ -191,18 +196,18 @@ test('textOverrides 9: acp_status prints the self-check line, and nothing when c
 const PARAM_PATH: Readonly<Record<string, readonly (string | number)[]>> = {
   'compress.arguments': ['arguments'],
   'compress.topic': ['topic'],
-  'compress.content': ['content'],
-  'compress.startSeq': ['content', 'items', 'properties', 'startSeq', 'oneOf', 0],
-  'compress.startSeq.text': ['content', 'items', 'properties', 'startSeq', 'oneOf', 1],
-  'compress.endSeq': ['content', 'items', 'properties', 'endSeq', 'oneOf', 0],
-  'compress.endSeq.text': ['content', 'items', 'properties', 'endSeq', 'oneOf', 1],
-  'compress.summary': ['content', 'items', 'properties', 'summary'],
-  'compress.item.topic': ['content', 'items', 'properties', 'topic'],
-  'compress.verifiedReadings': ['content', 'items', 'properties', 'verifiedReadings'],
+  'compress.content': ['content', 'oneOf', 0],
+  'compress.startSeq': ['content', 'oneOf', 0, 'items', 'properties', 'startSeq', 'oneOf', 0],
+  'compress.startSeq.text': ['content', 'oneOf', 0, 'items', 'properties', 'startSeq', 'oneOf', 1],
+  'compress.endSeq': ['content', 'oneOf', 0, 'items', 'properties', 'endSeq', 'oneOf', 0],
+  'compress.endSeq.text': ['content', 'oneOf', 0, 'items', 'properties', 'endSeq', 'oneOf', 1],
+  'compress.summary': ['content', 'oneOf', 0, 'items', 'properties', 'summary'],
+  'compress.item.topic': ['content', 'oneOf', 0, 'items', 'properties', 'topic'],
+  'compress.verifiedReadings': ['content', 'oneOf', 0, 'items', 'properties', 'verifiedReadings'],
   'compress.force': ['force'],
-  'compress.condense.topic': ['condense', 'properties', 'topic'],
-  'compress.condense.force': ['condense', 'properties', 'force'],
-  'compress.condense.verifiedReadings': ['condense', 'properties', 'verifiedReadings'],
+  'compress.condense.topic': ['condense', 'oneOf', 0, 'properties', 'topic'],
+  'compress.condense.force': ['condense', 'oneOf', 0, 'properties', 'force'],
+  'compress.condense.verifiedReadings': ['condense', 'oneOf', 0, 'properties', 'verifiedReadings'],
   'recall.query': ['query'],
   'recall.blockId': ['blockId'],
   'recall.seq': ['seq'],

@@ -1,8 +1,8 @@
 /**
  * Kernel configuration assembly — the DSH counterpart of billion-context-pi's
- * `resolveConfig`: build acp-kernel's `Config` from adapter-level knobs.
+ * `resolveConfig`: build the kernel's `Config` from adapter-level knobs.
  *
- * Defaults are deliberately the acp-kernel `defaultConfig` values (the same
+ * Defaults are deliberately the kernel's `defaultConfig` values (the same
  * defaults billion-context-pi ships: nudge window 45%–75%, emergency 95%,
  * growth ratio 5%, protected last messages 5). Every knob is optional — an
  * omitted value keeps the kernel default, so the behavior matches the Pi
@@ -15,14 +15,14 @@
  */
 
 import { defaultConfig, type Config } from './kernel/index.ts'
-import type { TextOverrides } from './prompts.ts'
+
 import { DEFAULT_FOLD_FLOOR_PCT, KV_BLOCK_TOKENS, type FoldPricing } from './region.ts'
 
 /** The kernel-facing knobs shared by the nudge path and the compress tool. */
 export interface KernelConfigInput {
   readonly modelContextLimit: number
   /** Nudge window lower bound (usage fraction; validation only — the growth-driven trigger has no percentage floor). Kernel default: 0.45. */
-  readonly nudgeMinContextLimitPct?: number
+  readonly nudgeChangeFloorPct?: number
   /** Nudge window upper bound — over-limit guarantee line. Kernel default: 0.75. */
   readonly nudgeMaxContextLimitPct?: number
   /** Emergency nudge threshold (bypasses per-turn dedup; capped at 3 injections per user turn — issue #108). Kernel default: 0.95. */
@@ -34,36 +34,19 @@ export interface KernelConfigInput {
    * Appendix D of arXiv 2611.05306 — see src/region.ts.
    */
   readonly foldFloorPct?: number
-  /** Any other acp-kernel Config override (the billion-context-pi escape hatch). */
+  /** Any other kernel Config override (the billion-context-pi escape hatch). */
   readonly coreOverrides?: Partial<Config>
 }
 
-/**
- * Assemble the kernel config: `defaultConfig(limit)` merged with the optional
- * nudge thresholds (merged into the defaults, never replacing them wholesale)
- * and any additional `coreOverrides`.
- */
-/**
- * Fold pricing for a composition: the working-set floor (window × foldFloorPct).
- * There is NO reuse-floor term: measured 2026-11-15, post-fold `reused` is the
- * rewrite point's token offset, not a block constant. An unset pct lands on
- * DEFAULT_FOLD_FLOOR_PCT; pct 0 disables the working-set guard entirely.
- */
-/**
- * NOT one of the six hot-editable settings keys, deliberately. The six hot keys are
- * pressure thresholds — changing them mid-session only changes when we ask. These
- * two are PRICING inputs that appear in numbers already shown to the model (range-row
- * fold costs, the `below floor` marks, the elected-span refusal); editing them
- * mid-session would make the tool contradict its own earlier quotes, and adding them
- * to the settings layer means declaring them volatile in AcpPluginConfigSchema,
- * filtering the composition base, and extending the legacy-seam tests — a change in
- * its own right, not a follow-up to this batch. Until then they are composition-row
- * keys set per deployment, which is also where they belong: `foldFloorPct` is
- * the working set that provider can hold. There is NO reuse-floor knob any more:
- * measured 2026-11-15 the post-fold `reused` was 31,378 — the rewrite point's
- * token offset, not a block-aligned constant — so a subtracted floor had no
- * measurement behind it.
- */
+// 这两个键为什么刻意不进六个热编辑设置键：六个热键是压力阈值——会话中改它们只
+// 改变「何时提醒」。而定价输入出现在已经展示给模型的数字里（范围行的折叠成本、
+// `below floor` 标记、当选范围的拒绝理由），会话中改它们会让工具与自己先前的报价
+// 自相矛盾；把它们加进设置层还意味着在 AcpPluginConfigSchema 里声明 volatile、
+// 过滤组合 base、扩展旧接缝的测试——那本身是一项改动，不是这批的收尾。在此之前
+// 它们是组合行上按部署设定的键，也正是它们该在的位置：`foldFloorPct` 就是这个
+// provider 能驻留的工作集。已经不再有 reuse 下限旋钮：2026-11-15 实测折叠后的
+// `reused` 是 31,378 —— 改写点的 token 偏移，不是块对齐的常量 —— 被减的下限背后
+// 没有任何测量支撑。
 /**
  * The working-set floor is window x foldFloorPct, CLAMPED to 8K-16K tokens.
  * A bare percentage is wrong in both directions: on a 262144 window 0.15 demands
@@ -94,25 +77,25 @@ export const WORKING_SET_FLOOR_MIN_TOKENS = 8192
  * surface split that can never be folded again, so this arithmetic is biased
  * TOWARD the larger floor and the 16K choice is the conservative reading.
  */
-/**
- * The number the condense CAPACITY gate uses: a fold whose remainder falls under
- * `floorTokens` is refused (`condenseFloorRefusal` names the compliant move), and
- * `force: true` is the operator's bypass. This is the ONLY gate — M-3 (2026-11-25)
- * removed the other two (affordability, payback): they were never independently
- * decisive on a live session and are guarded by the batch pricing instead.
- * Capacity is the only one with experimental support (Appendix D of
- * arXiv 2611.05306).
- */
 export const WORKING_SET_FLOOR_MAX_TOKENS = KV_BLOCK_TOKENS
 
-/**
- * Retained PRICING annotations, no longer gates (M-3, 2026-11-25): the condense
- * election applies the working-set floor alone. Payback (`foldCost / spanTokens`
- * in requests) and re-prefill cost stay REPORTED — nudge range rows, condense
- * result lines, provenance — so the model still sees the trade, but no ceiling
- * refuses a fold for being a bad trade.
- */
+// `floorTokens` 是 condense 的容量门唯一使用的数字：折叠后余量低于 `floorTokens`
+// 即被拒绝（`condenseFloorRefusal` 会给出合规的下一步），`force: true` 是操作者的
+// 绕行。这是**唯一**的门——M-3（2026-11-25）删掉了另外两个（可负担性、回本），它们
+// 在真实会话里从未单独起决定作用，已由批量定价守卫。容量是唯一有实验支撑的一条
+// （arXiv 2611.05306 附录 D）。
 
+// 保留的定价注释，已不再是门（M-3，2026-11-25）：condense 的当选只应用工作集下限。
+// 回本（`foldCost / spanTokens`，以请求计）与 re-prefill 成本继续**被报告**——nudge
+// 范围行、condense 结果行、provenance——模型仍然看得见这笔账，但不再有任何上限因为
+// 「这笔交易不划算」而拒绝一次折叠。
+
+/**
+ * Fold pricing for a composition: the working-set floor (window × foldFloorPct).
+ * There is NO reuse-floor term: measured 2026-11-15, post-fold `reused` is the
+ * rewrite point's token offset, not a block constant. An unset pct lands on
+ * DEFAULT_FOLD_FLOOR_PCT; pct 0 disables the working-set guard entirely.
+ */
 export function foldPricingFor(input: KernelConfigInput): FoldPricing {
   const pct = input.foldFloorPct ?? DEFAULT_FOLD_FLOOR_PCT
   return {
@@ -125,9 +108,14 @@ export function foldPricingFor(input: KernelConfigInput): FoldPricing {
   }
 }
 
+/**
+ * Assemble the kernel config: `defaultConfig(limit)` merged with the optional
+ * nudge thresholds (merged into the defaults, never replacing them wholesale)
+ * and any additional `coreOverrides`.
+ */
 export function kernelConfigFor(input: KernelConfigInput): Config {
   const nudgePatch: Partial<Config['nudge']> = {}
-  if (input.nudgeMinContextLimitPct !== undefined) nudgePatch.minContextLimitPct = input.nudgeMinContextLimitPct
+  if (input.nudgeChangeFloorPct !== undefined) nudgePatch.changeFloorPct = input.nudgeChangeFloorPct
   if (input.nudgeMaxContextLimitPct !== undefined) nudgePatch.maxContextLimitPct = input.nudgeMaxContextLimitPct
   if (input.nudgeEmergencyThresholdPct !== undefined) nudgePatch.emergencyThresholdPct = input.nudgeEmergencyThresholdPct
 

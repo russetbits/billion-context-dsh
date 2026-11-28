@@ -1,6 +1,6 @@
 /**
  * M2 — kernel-state rehydration tests: a restarted engine must rebuild the
- * acp-kernel CompressionState from the durable log (tier, kernel block ids,
+ * the kernel's CompressionState from the durable log (tier, kernel block ids,
  * and — the BLOCKER fix — the ORIGINAL message coverage of distilled blocks),
  * and rehydrated blocks must stay anchorable for further distillation.
  */
@@ -118,8 +118,10 @@ test('M2: block topic persists through the log — the acp_status block title su
   const state = fresh.stateFor(session)
   assert.equal(state.blocks[0]!.topic, 'auth subsystem')
 
-  // Optional semantics: a compress without topic records no topic field, and
-  // the rehydrated block has none (kernel renders "(no topic)" — unchanged).
+  // Optional semantics, round 23: a compress without a topic is NOT left unlabeled —
+  // the engine derives one from the summary's first meaningful line, because `acp_status`
+  // lists blocks by topic and a long session of `(no topic)` rows is unreadable. Explicit
+  // topic still wins (asserted above); a summary with no qualifying line still gets none.
   // Distinct session id: kernel >= 0.0.54 refuses ranges fully covered by an
   // active block, and the store keys state by session.id — sharing
   // 'test-session' would make this compress look like a duplicate of the one
@@ -129,9 +131,40 @@ test('M2: block topic persists through the log — the acp_status block title su
     content: [{ startSeq: 1, endSeq: 5, summary: TIER_SUMMARY }],
   } as never, fakeExec(plain))
   const plainLedger = rebuildBlockLedger(plain.snapshotEvents())
-  assert.equal(plainLedger[0]!.topic, undefined)
+  const derived = plainLedger[0]!.topic
+  assert.ok(
+    typeof derived === 'string' && derived.startsWith('Tiered distillation test summary'),
+    `derived topic missing or wrong: ${derived}`,
+  )
+  assert.ok(derived!.length <= 64, `derived topic not capped: ${derived!.length}`)
   const plainState = new AcpStateStore().stateFor(plain)
-  assert.equal(plainState.blocks[0]!.topic, undefined)
+  assert.equal(plainState.blocks[0]!.topic, derived)
+})
+
+test('M2: a topic derived from the summary skips skeleton headings and stays absent for a note with no prose', async () => {
+  const env = makeEnv()
+  // A condense-style note whose only lines are `## Task` / `## Now` names the note's
+  // SHAPE, not its content — labelling a block "Task" would be worse than no label,
+  // so nothing qualifies and the block keeps no topic.
+  const skeleton = buildTextSession(12, 'skeleton-session')
+  // Long enough to be a valid summary (the kernel rejects a stub), but every line is
+  // either a skeleton heading or two characters — nothing qualifies as a label.
+  await toolOf(env, 'compress').execute({
+    content: [{ startSeq: 1, endSeq: 5, summary: `## Task\n## Now\n${'- xx\n'.repeat(20)}` }],
+  } as never, fakeExec(skeleton))
+  assert.equal(rebuildBlockLedger(skeleton.snapshotEvents())[0]!.topic, undefined)
+
+  // The first line that carries prose wins, even under a heading.
+  const heading = buildTextSession(12, 'heading-session')
+  await toolOf(env, 'compress').execute({
+    content: [{ startSeq: 1, endSeq: 5, summary: '## Task\nWire the ledger reader into the status report so a restart keeps block ids.' }],
+  } as never, fakeExec(heading))
+  assert.ok(
+    rebuildBlockLedger(heading.snapshotEvents())[0]!.topic?.startsWith(
+      'Wire the ledger reader into the status report',
+    ),
+    `derived label wrong: ${rebuildBlockLedger(heading.snapshotEvents())[0]!.topic}`,
+  )
 })
 
 function buildNamedTextSession(id: string, count: number): Session {

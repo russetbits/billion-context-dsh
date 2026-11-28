@@ -24,7 +24,7 @@
  * and assert:
  *   1. the durable claim equals the meter's own ledger-basis price of the
  *      shadowed span,
- *   2. the mirror agrees with the meter (claim == mirror == meter),
+ *   2. the fallback agrees with the meter (claim == fallback == meter),
  *   3. the host projection stays non-negative and agrees with the meter,
  *   4. the OLD claims would have overdrawn the meter (the #54 and #103
  *      arithmetic reproduced in-test).
@@ -47,7 +47,8 @@ import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { acpCommand } from '../src/commands.ts'
 import { stripOrphanedSurfaceToolMessages } from '../src/region.ts'
-import { estimateHostContent, hostPriceEvent, shadowedHostTokens, shadowedTokensViaMeter } from '../src/host-tokens.ts'
+import { estimateContent, estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
+import { hostMediaStructuralPrice, hostPriceEvent, shadowedHostTokens, shadowedTokensViaMeter } from '../src/host-tokens.ts'
 import { extractEventText } from '../src/messages.ts'
 
 const CJK_UNIT =
@@ -76,8 +77,7 @@ function buildCjkPairSession(pairs: number): Session {
       stream: [],
       message: createAssistantMessage({
         content: [{ type: 'text', text: cjkText(`a${index}`, 2000) }],
-        provider: 'test-provider',
-        model: 'test-model',
+        source: { provider: 'test-provider', model: 'test-model' },
       }),
     }, { surfaceOp: 'append' })
     session.append('step/end', { turn: 1, step })
@@ -146,7 +146,7 @@ const ROUTE_IMAGE_TOKENS = 4000
  * the route's visual tokens), `heuristicTokens` keeps the fixed flat-4
  * heuristic the projection ledger accumulates appends with. The pinned test
  * devDep (0.1.0-rc.6) has no route pricing, so the routed meter is simulated
- * around the REAL meter's own heuristic prices (`hostPriceEvent` mirror —
+ * around the REAL meter's own heuristic prices (`hostPriceEvent` fallback —
  * proven equal to the meter price by the #54 tests).
  */
 function routedMeterStub(imageSeqs: ReadonlySet<number>, visualTokens: number): { measure(session: Session): { nodes: ReadonlyArray<{ seq: number; tokens: number; heuristicTokens: number }> } } {
@@ -174,8 +174,8 @@ test('L3: compress tool claims the HOST price — host projection stays non-nega
   const shadowed = [2, 3, 6, 7]
   const preTotal = meter.measure(session).surfaceTokens
   const hostClaim = meterPriceOf(meter, session, shadowed)
-  // The mirror agrees with the meter on the same span.
-  assert.equal(shadowedHostTokens(session, shadowed), hostClaim, 'mirror == meter price')
+  // The fallback agrees with the meter on the same span.
+  assert.equal(shadowedHostTokens(session, shadowed), hostClaim, 'fallback == meter price')
 
   const compress = makeTools(env).find((definition) => definition.name === 'compress')
   assert.ok(compress)
@@ -198,8 +198,8 @@ test('L3: compress tool claims the HOST price — host projection stays non-nega
   // 1. The durable claim equals the meter's own price of the shadowed span.
   assert.equal(claim, hostClaim, 'claim == meter price of the shadowed span')
 
-  // 2. The mirror reproduces the claim from the append-only log (still intact).
-  assert.equal(shadowedHostTokens(session, shadowed), claim, 'mirror == claim')
+  // 2. The fallback reproduces the claim from the append-only log (still intact).
+  assert.equal(shadowedHostTokens(session, shadowed), claim, 'fallback == claim')
 
   // 4. The #54 arithmetic, reproduced: the OLD defaultCountTokens claim would
   //    overdraw the meter (CJK priced 1 char/token vs the host's 4 chars/token).
@@ -271,8 +271,7 @@ test('L3: /acp-prune compress uses RESOLVED edges and prices the host vocabulary
         { type: 'text', text: cjkText('plan', 400) },
         { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"command":"ls"}' },
       ],
-      provider: 'test-provider',
-      model: 'test-model',
+      source: { provider: 'test-provider', model: 'test-model' },
     }),
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn: 1, step: 1 })
@@ -312,25 +311,38 @@ test('L3: /acp-prune compress uses RESOLVED edges and prices the host vocabulary
   assert.equal(summaryEvent!.data.shadowedTokenCount, hostClaim, 'claim == meter price of the RESOLVED span')
 })
 
-test('L3: estimateHostContent mirrors the host estimator exactly (edge cases)', () => {
-  // text: ceil(4/4)+4 = 5
-  assert.equal(estimateHostContent([{ type: 'text', text: 'abcd' }]), 5)
+test('L3: the fallback claim IS the host estimator (numbers pinned on the published subpath)', () => {
+  // The engine no longer keeps a copy of the host heuristic: `src/host-tokens.ts`
+  // prices the fallback through `@deepseek-ai/dsh-token-meter/estimate`, the same
+  // module the meter service itself prices with. These numbers are pinned on
+  // purpose — a host-side change to the heuristic turns this red so the claim
+  // moves deliberately instead of drifting silently behind a copy.
+  assert.equal(estimateContent([{ type: 'text', text: 'abcd' }]), 5)
   // CJK: ceil(4/4)+4 = 5 — the host prices CJK at 4 chars/token, NOT 1.
-  assert.equal(estimateHostContent([{ type: 'text', text: '中文面试' }]), 5)
+  assert.equal(estimateContent([{ type: 'text', text: '中文面试' }]), 5)
   // tool-call: ceil(4/4) + ceil(13/4) + 4 = 1 + 4 + 4 = 9
-  assert.equal(estimateHostContent([{ type: 'tool-call', name: 'bash', arguments: '{"command":"ls"}' }]), 9)
-  // tool-result with STRING content: every char falls to the default branch
-  // (4 + ceil(JSON.stringify(char)/4) = 5 per unescaped char).
-  assert.equal(estimateHostContent([{ type: 'tool-result', toolCallId: 'x', content: 'abc' }]), 3 * 5 + 4)
-  // nested tool-result content blocks recurse.
-  assert.equal(estimateHostContent([{ type: 'tool-result', toolCallId: 'x', content: [{ type: 'text', text: 'abcd' }] }]), 5 + 4)
+  assert.equal(estimateContent([{ type: 'tool-call', name: 'bash', arguments: '{"command":"ls"}' }]), 9)
+  // tool-result has NO typed arm in the host estimator: the whole block prices as
+  // its JSON structure. The retired mirror recursed over `content` instead and
+  // quoted 19 / 9 for these two — a fallback claim off by 16 tokens is the #54
+  // class of bug, so the divergence is pinned here rather than papered over.
+  assert.equal(estimateContent([{ type: 'tool-result', toolCallId: 'x', content: 'abc' }]), 18)
+  assert.equal(estimateContent([{ type: 'tool-result', toolCallId: 'x', content: [{ type: 'text', text: 'abcd' }] }]), 25)
   // unknown block: 4 + ceil(JSON.stringify/4) over the ORIGINAL object.
   const weird = { type: 'custom-block', payload: 'abcdefgh' }
   const expected = 4 + Math.ceil(JSON.stringify(weird).length / 4)
-  assert.equal(estimateHostContent([weird]), expected)
-  // empty content / empty string.
-  assert.equal(estimateHostContent([]), 0)
-  assert.equal(estimateHostContent(''), 0)
+  assert.equal(estimateContent([weird]), expected)
+  assert.equal(estimateContent([]), 0)
+  // A system-role message goes to `estimateSystemMessage`: total chars + role
+  // framing with NO per-block overhead. The retired mirror added the per-block
+  // overhead to every message and quoted 9 for this same system row, so folding a
+  // shadowed `system/message` node overstated the claim.
+  assert.equal(estimateMessage({ role: 'system', content: [{ type: 'text', text: 'abcd' }] }), 5)
+  assert.equal(estimateMessage({ role: 'user', content: [{ type: 'text', text: 'abcd' }] }), 9)
+  // An image carries an offload mark once the host spills it; the host prices the
+  // REFERENCE by stripping `offloaded` before serializing (8, not the 15 the
+  // mirror paid for the mark).
+  assert.equal(hostMediaStructuralPrice([{ type: 'image', offloaded: 'spilled:abc' }]), 8)
 })
 
 test('L3: hostPriceEvent projects non-surface events to 0 and empty assistant messages to 0', () => {
@@ -345,7 +357,7 @@ test('L3: hostPriceEvent projects non-surface events to 0 and empty assistant me
     turn: 1,
     step: 1,
     stream: [],
-    message: createAssistantMessage({ content: [], provider: 'p', model: 'm' }),
+    message: createAssistantMessage({ content: [], source: { provider: 'p', model: 'm' } }),
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn: 1, step: 1 })
   const byType = new Map<SessionEvent['type'], SessionEvent>()
@@ -363,7 +375,7 @@ test('L3: image-route meters price the claim in heuristicTokens — a node.token
   const session = Session.create('image-route')
   session.append('turn/start', { turn: 1 })
   // Pair 0 — the image turn (the range to compress): a real-shape image block
-  // (attachment ref — the mirror and the host ledger both price it via the
+  // (attachment ref — the fallback and the host ledger both price it via the
   // structural default branch, a few dozen tokens) with CJK text large enough
   // for the kernel's 5000-char compressible minimum.
   session.append('step/start', { turn: 1, step: 1 })
@@ -389,8 +401,7 @@ test('L3: image-route meters price the claim in heuristicTokens — a node.token
     stream: [],
     message: createAssistantMessage({
       content: [{ type: 'text', text: cjkText('报错原因是上游连接超时，重试即可恢复。', 2600) }],
-      provider: 'test-provider',
-      model: 'test-model',
+      source: { provider: 'test-provider', model: 'test-model' },
     }),
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn: 1, step: 1 })
@@ -411,8 +422,7 @@ test('L3: image-route meters price the claim in heuristicTokens — a node.token
       stream: [],
       message: createAssistantMessage({
         content: [{ type: 'text', text: cjkText(`回答${step}：加重试和熔断即可。`, 1300) }],
-        provider: 'test-provider',
-        model: 'test-model',
+        source: { provider: 'test-provider', model: 'test-model' },
       }),
     }, { surfaceOp: 'append' })
     session.append('step/end', { turn: 1, step })
@@ -424,9 +434,9 @@ test('L3: image-route meters price the claim in heuristicTokens — a node.token
   }
 
   // The ledger basis: the REAL meter's fixed-heuristic price of the span
-  // (no routing), which the mirror reproduces from the log.
+  // (no routing), which the fallback reproduces from the log.
   const heuristicClaim = meterPriceOf(meter, session, shadowed)
-  assert.equal(shadowedHostTokens(session, shadowed), heuristicClaim, 'mirror == meter price of the shadowed span')
+  assert.equal(shadowedHostTokens(session, shadowed), heuristicClaim, 'fallback == meter price of the shadowed span')
   // The BUG's claim: summing the routed node.tokens overstates by the visual price.
   const routedClaim = heuristicClaim + ROUTE_IMAGE_TOKENS
 
@@ -473,7 +483,7 @@ test('L3: image-route meters price the claim in heuristicTokens — a node.token
 test('L3: pre-0.1.2 meters expose a single tokens field — the claim keeps reading it', () => {
   const session = buildCjkPairSession(1)
   const seqs = [2, 3]
-  const mirror = shadowedHostTokens(session, seqs)
+  const fallback = shadowedHostTokens(session, seqs)
   // Old node shape: { seq, tokens } only, tokens IS the fixed heuristic.
   const oldShapeMeter = {
     measure(measured: Session) {
@@ -488,5 +498,65 @@ test('L3: pre-0.1.2 meters expose a single tokens field — the claim keeps read
   const claim = shadowedTokensViaMeter(session, seqs, {
     get: (name: string) => (name === 'tokenMeter' ? oldShapeMeter : undefined),
   })
-  assert.equal(claim, mirror, 'single-tokens shape: claim == tokens sum == mirror')
+  assert.equal(claim, fallback, 'single-tokens shape: claim == tokens sum == fallback')
+})
+
+// The host estimator prices a tool-call block with `block.arguments.length`, i.e.
+// the wire shape its own type declares. A code-mode (`run_code`) row logs its
+// arguments as an ALREADY-PARSED object, so that read is `undefined`, the whole
+// message price becomes NaN, and `dsh-session` rejects the resulting
+// `compaction/prune` append as non-JSON-serializable: the fold over a PTC turn
+// died inside its own transaction and the pair stayed resident forever
+// (surfaced by tests/ptc-pair-hiding.test.ts PTC-HIDE-5/7).
+
+function appendToolCallRow(session: Session, toolArguments: unknown): SessionEvent {
+  session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    stream: [],
+    message: createAssistantMessage({
+      content: [
+        { type: 'text', text: 'dispatching through the code-mode bus' },
+        { type: 'tool-call', id: 'call-shape', name: 'run_code', arguments: toolArguments as never },
+      ],
+      source: { provider: 'p', model: 'm' },
+    }),
+  }, { surfaceOp: 'append' })
+  const events = session.snapshotEvents()
+  return events[events.length - 1]!
+}
+
+test('L3: a tool-call row logged with parsed arguments still claims a finite host price', () => {
+  const args = { code: 'await tools.compress({ content: [] })', description: 'fold the consumed span' }
+  const wire = appendToolCallRow(Session.create('wire-args'), JSON.stringify(args))
+  const parsed = appendToolCallRow(Session.create('parsed-args'), args)
+
+  const price = hostPriceEvent(parsed)
+  assert.ok(Number.isFinite(price), `parsed arguments must not poison the claim, got ${price}`)
+  assert.ok(price > 0, 'the row still carries a price')
+  // Re-priced with the field in the shape the estimator was written for, so the
+  // number IS the host's own price of the same bytes — no second counter (rule 12).
+  assert.equal(price, hostPriceEvent(wire), 'parsed-args price == the host price of the identical wire shape')
+})
+
+test('L3: a meter node poisoned by the same NaN is treated as missing, not claimed', () => {
+  const session = buildCjkPairSession(1)
+  const seqs = [2, 3]
+  const fallback = shadowedHostTokens(session, seqs)
+  const poisonedMeter = {
+    measure(measured: Session) {
+      return {
+        nodes: measured.surface.nodes.map((seq) => ({
+          seq,
+          heuristicTokens: seq === 2 ? Number.NaN : 0,
+          tokens: seq === 2 ? Number.NaN : 0,
+        })),
+      }
+    },
+  }
+  const claim = shadowedTokensViaMeter(session, seqs, {
+    get: (name: string) => (name === 'tokenMeter' ? poisonedMeter : undefined),
+  })
+  assert.ok(Number.isFinite(claim), `the claim must stay finite, got ${claim}`)
+  assert.equal(claim, fallback, 'a NaN node is not a seq the meter answered for — the estimator fallback re-prices the span')
 })

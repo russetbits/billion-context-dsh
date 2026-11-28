@@ -19,7 +19,7 @@
 模型自写的压缩摘要里常出现义务句（"必须 X"、"不要 Y"——从被压缩的用户消息蒸馏而来）。摘要本身是模型转述，不是用户原话；模型若把其中的义务句当成用户当前指令直接执行，等于让旧上下文里的二手指令继续驱动行为。
 
 ### 方案
-`src/messages.ts` 导出 `SUMMARY_FRAME_PREFIX = '[Model-written summary — not user words; re-verify any obligations before relying on them]'` 与幂等的 `withSummaryFramePrefix(text)`。
+`src/messages.ts` 导出 `SUMMARY_FRAME_PREFIX = '[compress-folded summary — model or operator, not an auto/host fold, not user words; verify obligations; originals via recall.]'` 与幂等的 `withSummaryFramePrefix(text)`。这句话必须把「人为发起的折叠」与「宿主后端自动折叠」分开，且**不能**用第二人称指称作者：真机上折叠成功后，发起折叠的那条推理行与工具结果行会被 pair-hiding 墓碑遮掉、重注入副本又落在后来的折叠区间里，下一轮找不到任何「谁折的」痕迹，于是把摘要当成宿主后端自动产生的、照旧执行里面的旧指令——所以归因必须活在**存下来的那一行字**里，不能要求模型去翻日志（那是把引擎早已知道的信息藏起来让它猜）。但写成「你（模型）自己写的」会同时制造两个新问题：无折叠记忆的读者无法验证这个断言，容易补出虚假记忆或反过来因为「是我写的」而信任内容（与「verify obligations」正好相反）；而且 `/acp-prune compress <start> <end> <summary>`（`src/commands.ts`）写的是**人类**敲的摘要，走同一条 `runCompactionTransaction` 写入口，那个块曾被标成「你自己通过 compress 工具写的」——作者和工具都错。因此 header 只声明**来源类别**（model or operator），两种发起方都成立。历史文案（第二人称版与两代 `Model-written summary …`）全部留在 `LEGACY_FRAME_PREFIXES` 里继续被识别：durable 字节永远带着它创建时的 frame，缺了这张表，重投影会把旧块当作未加帧、在旧帧上再叠一层新帧。
 
 写入点（**创建时一次成型**，两处持久化文本完全一致）：
 - `runCompactionTransaction`（src/region.ts）：`const framedSummary = prefixSummaryBlocks(input.summary)` 同时作为 `compaction/summary` 事件的 `summary` 字段与 checkpoint 节点（`user/message`,由 `isCheckpointNode` 判定——旧宿主 `source.plugin === 'compact'`,0.1.7+ `source.kind === 'compact-checkpoint'`,issue #168）的 content。事件与节点不一致会让 decompress 头行与投影文本分叉（评审 P2）。
@@ -52,17 +52,17 @@ PR 原设计：`agent/pre-step` 时，若注入帧（agent-instructions / skill-
 长会话中模型反复读同一批文件来"确认"细节。压缩时若把"我读过并核实过什么"丢掉，后续回合只能重读。
 
 ### 方案
-- `compress` 的每个 content item 增加可选 `verifiedReadings: string[]`（schema 保持 `additionalProperties: false`，tests/g5-governance.test.ts B3-4 锁定）。
+- `compress` 的每个 content item 增加可选 `verifiedReadings: string[]`（tests/g5-governance.test.ts B3-4 锁定声明面必须暴露该字段）。当时的做法是把 `additionalProperties` 保持 `false` 让未知字段在 schema 闸被拒；**2026-11-29 之后拒收位置变了**：`content`/`condense` 改成 `oneOf` 声明以让形态修复可达（闸一旦 `oneOf`，报文只剩「matched 0」、不点字段名），闸层放开 `additionalProperties`，未知字段由 `validateContentItems` / `validateCondenseShape` 以同样的 `… is not a declared property` 文案点名拒绝。
 - **持久化纪律（rule 15 / issue #141）**：v0 冻结读取器对 `compaction/summary` 做 EXACT member allow-list 校验，任何顶层新成员都会让升级前日志在宿主切换读取器时 brick。因此 `verifiedReadings` 作为第七个字段进入 `encodeAcpBlockLedger` 的 rawOutput 命名空间 JSON（`$dshAcpBlockLedger`, version 1；空数组省略），**绝不写顶层**。
 - 读取面：`verifiedReadingsOf(event)`（src/region.ts）= `decodeAcpBlockLedger(data.rawOutput).verifiedReadings ?? data.verifiedReadings`（legacy 顶层回退），`Array.isArray` 守卫、永不抛错（非摘要事件返回 `[]`）。`rebuildBlockLedger` 同步提取进 `AcpBlockLedgerEntry.verifiedReadings`。
 - **可读性（评审 fix #6）**：compress 结果按块回显 `, verified: <a; b>`（仅非空时），否则该数据模型可见但永不被看见——纯负债。
 
 ## 4. B6 —— nudge 瘦身
 
-- `src/nudge.ts` 导出 `stripNudgeGuidance(text)`：摘除 `COMPRESS_PHILOSOPHY` / `HOW_TO_COMPRESS_RULES` / `TIER2_DISTILL_RULES` / `TIER3_CONDENSE_RULES` 四段（这些已在系统提示里，每次 nudge 重复一遍纯属浪费），随后折叠多余空行并 trim。
-- kernel 默认路径（`adaptKernelNudgeToSeq`）与模板路径（`renderNudgeFromTemplates`）都应用——模板槽位由宿主覆盖时同样生效（独立复核发现的软缺口，B6-4 测试锁定）。
+- 内核侧开关：`src/kernel/nudge-text.ts` 的 `renderNudgeText(decision, prompts, { omitGuidance: true })`——置真时哲学后缀、`howToCompressRules` 段与 TIER2/TIER3 规则段**根本不拼装**（默认仍为上游版式）。引擎默认路径（`adaptKernelNudgeToSeq`）即传此开关。
+- 宿主侧守卫：`src/nudge.ts` 的 `stripNudgeGuidance(text)` 只守**模板路径**（`renderNudgeFromTemplates`）——宿主只要覆盖任一 `config.prompts.nudge` 槽位，拼装就换成我们自己的模板，而校验器为兼容既有覆盖仍接受 `{philosophy}` 占位符，落进正文的指引段必须在此剥掉（独立复核发现的软缺口，B6-4 测试锁定）。随后折叠多余空行并 trim。
 - 实测（probe，12 节点会话）：正文（`Surface:` 之前）≈ 224 字节 ≤ 300 预算；触发框架句与 `Context breakdown:` 保留。
-- 测试纪律：断言 pin **真实渲染输出**的子串（框架句、breakdown 存在；哲学/规则缺席），不用"用常量拼输入再断言常量被摘掉"的同义反复形式。
+- 测试纪律：断言 pin **真实渲染输出**的子串（框架句、breakdown 存在；哲学/规则缺席），不用"用常量拼输入再断言常量被摘掉"的同义反复形式。开关替换的保真性由 `tests/nudge-guidance-omit.test.ts` 逐字节钉住：gentle / emergency / tier-2 三档下「省略渲染」必须等于「渲染后剥离」，且默认渲染仍带全部指引段（开关不 fork 内核）。
 
 ## 5. Skill 目录保护（issue #185）
 
@@ -89,7 +89,17 @@ PR 原设计：`agent/pre-step` 时，若注入帧（agent-instructions / skill-
 
 回归测试：tests/skill-catalog.test.ts（全部形状识别、pinning、range 表 barrier、工具/人路径拒绝、stale 可压缩）；tests/instruction-barrier.test.ts 同步更新（guarded 集合含目录行；拒绝说明双通道措辞）。
 
-## 6. 验证
+## 6. B7 —— nudge 的注入帧
+
+nudge 以前是一段裸文本的 user 行：模型看到的是「Context: …」开头的普通用户消息，和真正的人类输入在形状上没有区别。宿主自己的机器通知不是这么写的——`dsh-agent-loop` 的 runtime-context 模块把正文包成 `<system-reminder>…</system-reminder>`，`dsh-tool-todo` 的 reminder 模块拼的是同一个标签；`dsh-time-context` 走的是另一条路，只声明 `source: { kind, form: 'snapshot', sections }`，不拼标签。两代写法都在用，说明约定是「可识别为注入的帧 + 结构化的 source 声明」。
+
+现在 nudge 同时给两样：正文包 `<system-reminder>` 帧，闭合标签出现时转义成 `<\/system-reminder>`（宿主 runtime-context 第 84 行的 `/<\/system-reminder\s*>/gi` 正则正是为此存在，否则 nudge 正文里若引用这个标签就会提前闭合帧），并在 `createUserMessage` 的 source 上声明 `form: 'snapshot'` 与 `sections`。效果有两条：模型能把这一行读成「注入的上下文」而不是用户的指令；宿主的 session projection 也能按 snapshot 归类，不必猜。
+
+帧带来一个必须守住的边界：帧是给模型看的包装，不是给压缩算法看的。nudge 行仍然走 `EPHEMERAL_SNAPSHOT_KINDS` 那条元数据分类（可折叠、不保护最后用户轮、不算工作集），帧标签不改变这一点——否则每一条 nudge 都会变成永久屏障，正是 B2 想避免的那种累积。
+
+回归：`tests/injection-governance.test.ts`（帧存在且有闭合标记转义、source 声明 form/snapshot 与 sections、nudge 行分类不变）。
+
+## 7. 验证
 
 - `npm run typecheck` ✓；`npm test` 273/273 ✓（含 tests/injection-governance.test.ts B1-1..4、tests/g5-governance.test.ts B3-1..4/B6-1..4 重写版、tools.test.ts M3 头行断言更新）；`npm run build` ✓；`npm run test:e2e` ✓（4 场景全 PASS）。
-- dist/ 不进 PR（dist-bot 合并后刷新；AGENTS.md §5）。
+- dist/ 不进 PR（由发布提交或维护者手动刷新；AGENTS.md §5）。

@@ -1,13 +1,18 @@
 import type { Config, CoreMessage } from "./types.ts";
 
 /** Tools that are ALWAYS protected, regardless of user config. These are ACP's
- *  own metadata tools whose records must remain in context: compress calls
- *  carry the summaries that decompress/search rely on, and the system prompt
- *  treats past compress calls as load-bearing metadata. acp_rule calls record
- *  persistent user rules that are re-injected every turn — compressing them
- *  away would silently lose what the rules state. Letting any of these be
- *  compressed away breaks decompress and the "summary is historical" contract. */
-export const ALWAYS_PROTECTED_TOOLS = ["compress", "acp_rule"] as const;
+ *  own metadata tools whose records must remain in context: compress calls carry
+ *  the summaries that `recall` reads back, and the system prompt treats past
+ *  compress calls as load-bearing metadata. Letting one be folded away breaks
+ *  both the read-back path and the "summary is historical" contract.
+ *  Upstream this list also carried `acp_rule` (the persistent-rule tool, whose
+ *  module this fork never had) and the prose spoke of `decompress` (renamed to
+ *  `recall`, and recall results are deliberately NOT always-protected — see
+ *  NEVER_PRESERVE_RECENT_TOOLS below). A name this adapter never registers
+ *  cannot match any message, so keeping it only makes the list look
+ *  load-bearing when it is inert; `tests/kernel-protected-tools.test.ts` now
+ *  checks every entry against the tool names the engine actually registers. */
+export const ALWAYS_PROTECTED_TOOLS = ["compress"] as const;
 
 /** Tool results that must NEVER participate in the soft-protected recent zone
  *  (preserveRecentMessages / preserveRecentTokens / last user message).
@@ -23,6 +28,12 @@ export const ALWAYS_PROTECTED_TOOLS = ["compress", "acp_rule"] as const;
  *
  *  - `decompress`: large restored content as an inline tool result.
  *  - `search_context`: large result lists (10 ranked hits with previews).
+ *  - `recall`: this fork's engine tool that replaced the two above in one call
+ *    (SEARCH over block summaries OR a READ of a block's original messages), so
+ *    its result is exactly the same class of payload — a whole shadowed block can
+ *    come back in one result. Listing only the retired names was a rename miss:
+ *    the dump then landed in the last-N window, locked itself there, and hid the
+ *    rest of the tail from the compressible-range recommendations.
  *  - `read`: file/image contents — the largest common source of context bloat.
  *  - `bash`: command output (build/test/logs) — frequently large and spent.
  *
@@ -31,6 +42,7 @@ export const ALWAYS_PROTECTED_TOOLS = ["compress", "acp_rule"] as const;
 export const NEVER_PRESERVE_RECENT_TOOLS = [
   "decompress",
   "search_context",
+  "recall",
   "read",
   "bash",
 ] as const;

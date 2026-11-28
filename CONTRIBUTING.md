@@ -14,11 +14,56 @@ npm run test:e2e   # end-to-end host regression (scripts/e2e/)
 
 - No `as any`, no `@ts-ignore`; tests use ESM static imports.
 - Every bug fix ships with a regression test (AGENTS.md §4).
-- `acp-kernel` upgrades follow the manual SOP in AGENTS.md §4b — don't bump the version yourself.
+- There is no kernel package to upgrade: the compression core is vendored source in
+  `src/kernel/` (AGENTS.md §4b). A kernel fix is an ordinary edit to that directory, run
+  through the same three gates — `npm run typecheck && npm test && npm run build`.
+
+## Reading a real session (dev-only)
+
+`scripts/lib/replay-session.mjs` rebuilds a session's durable surface from its on-disk log
+without starting the host — the quickest way to see what the model actually looks at:
+
+```bash
+# what is on the surface: nodes, seq range, gaps
+node --import tsx scripts/lib/replay-session.mjs ~/.dsh/sessions/<slug>/<id>/session.v4.jsonl.zstd --count
+# which block summaries are still visible, plus their refs
+node --import tsx scripts/lib/replay-session.mjs <file> --carriers [--json]
+```
+
+`--carriers` reports the number that matters when studying barrier growth: active blocks whose
+summary node is still on the surface. `blockRegistry` counts every active block, but the model
+only sees the ones whose summary survived — and the count of surface nodes carrying
+`surfaceOp: 'replace'` is not carriers at all (on a real session that set held 16 nodes while
+only 8 were block summaries; the rest were a system-prompt replacement, developer injections
+and superseded nudges).
+
+### Census over every session (dev-only, aggregates only)
+
+`npm run census` scans all session logs on the machine and prints **counts only** — never
+event bodies, tool arguments, message text, session ids, or paths. That boundary is what makes
+the tool safe to keep in a public repository while still reading real logs, and
+`tests/session-census.test.ts` fails if a fixture's body text or directory name reaches
+stdout. Point it elsewhere with `--root <dir>` or `DSH_SESSIONS_DIR`.
+
+```bash
+npm run census                       # both views, human-readable
+npm run census -- --view ptc --json  # code-mode wrapped compress calls
+npm run census -- --view tools       # call/result distribution and error rate
+```
+
+The `ptc` view answers a build decision that used to be answered by a throwaway script nobody
+could re-run: among `run_code` blocks that call `tools.compress`, how many are compress-ONLY
+(so the whole call/result pair can be hidden) versus mixed with sibling tools (hiding one would
+delete the sibling call and make the model re-read the file). Measured on 75 sessions: 154
+blocks, 74% exclusive, ~324K characters of call text reclaimable, and only 27 blocks whose
+summary is a plain literal a stub could shrink — which is why the two-state shape (hide
+exclusive, leave mixed alone) is the right one and an argument-patching mechanism is not.
+A wrapped call reached through an alias (`const t = tools; t.compress(…)`) is deliberately not
+matched: the census under-counts rather than guesses.
 
 ## Writing for readers
 
-Assume the reader sees your PR title, description, and commit message for the first time — no internal jargon, no abbreviations. PR title = one sentence on what changed and what problem it fixes; PR description = problem → cause → fix → verification. Plain, however, never means lossy: keep the precise anchors (function names, parameter names, file paths, line numbers) verbatim — they are the grep-able evidence. See AGENTS.md §4 (Plain-language writing).
+Assume the reader sees your PR title, description, and commit message for the first time — no internal jargon, no abbreviations. PR title = one sentence on what changed and what problem it fixes; PR description = problem → cause → fix → verification. Plain, however, never means lossy: keep the precise anchors (function names, parameter names, file paths) verbatim — they are the grep-able evidence. The one exception is `path:line`: a doc that describes current behavior cites the SYMBOL instead, because a line number survives neither a rename nor an insertion above it; line numbers belong in dated records — `docs/dsh-porting-analysis.md` and its siblings, where the number is evidence about the tree as it was that day. See AGENTS.md §4 (Plain-language writing).
 
 ## Commit convention
 
@@ -51,9 +96,9 @@ PR titles are enforced by CI (`.github/workflows/pr-lint.yml`, rule in `scripts/
 `dist/` is committed so git-source installs work with zero build steps (AGENTS.md §5, issue #92) — but it is invisible to your workflow:
 
 - PR branches never carry `dist/` and you never rebuild or commit it. Push freely — the CI dist check does not gate PRs.
-- After every merge that can change the build output (`src/**`, `package.json`, `package-lock.json`, `tsup.config.ts`), `.github/workflows/dist-bot.yml` rebuilds and pushes one fresh-`dist/` commit directly to main as `github-actions[bot]` (main's branch protection has `enforce_admins` disabled and the bot pushes with the maintainer's `DIST_BOT_TOKEN` PAT; humans still land everything via PRs). Your branch is never touched — no bot commits to pull, no dist conflicts.
+- `dist/` has no automated refresh: the workflow that used to do it was removed when the fork switched to shipping `dist/` inside the release commit. After a merge that changes the build output, the maintainer rebuilds (`npm run build`) and pushes the fresh `dist/` straight to main with their admin credential. Your branch is never touched and you never commit `dist/`.
 - Local `npm run build` is optional (typecheck and tests run off `src/`). Its output may show as a tracked modification of the `dist/` you inherited from main — just don't commit it (`git checkout -- dist` restores).
-- Releases: after merging the release PR, the dist-bot refreshes main's dist if the build output changed; if so, wait for that commit before `gh release create` so the `#<tag>` install carries the final artifacts.
+- Releases: the release commit carries the built `dist/`, so main and the npm version are already identical once it merges — `gh release create` can run immediately.
 
 ## Branch protection on main (enabled)
 
@@ -61,18 +106,16 @@ PR titles are enforced by CI (`.github/workflows/pr-lint.yml`, rule in `scripts/
 
 - PRs must pass the `ci` and `pr-title` status checks;
 - Force pushes and branch deletion are disabled;
-- `enforce_admins` is **disabled** — the maintainer's admin credential may push directly, which is what lets the dist-bot's `DIST_BOT_TOKEN` PAT land its `dist/` commit on main (`.github/workflows/dist-bot.yml`);
+- `enforce_admins` is **disabled** — the maintainer's admin credential may push directly, which is how the `dist/` refresh commit lands on main outside the PR flow;
 - By convention ALL human changes land via PRs; no reviewer approval required (solo maintainer can't approve their own PR).
 
 ## Releasing
 
-See AGENTS.md §5: `npm version` bump → sync version refs in docs → `npm publish` → release PR (no dist to carry; after the merge the dist-bot refreshes main's `dist/` if the build output changed) → `gh release create` → Pages rebuilds automatically.
+See AGENTS.md §5: `npm version` bump → sync version refs in docs → `npm run build` → `npm publish` → release PR (carrying the built `dist/`) → `gh release create` → Pages rebuilds automatically.
 
-## Issue triage automation (labels → Roadmap project)
+## Issue triage (labels → Roadmap project)
 
-`.github/workflows/issue-triage.yml` keeps the GitHub Project「billion-context-dsh Roadmap」in sync with issue labels:
+> The automation that used to sit here, `.github/workflows/issue-triage.yml`, was removed in the 0.2.28 publish commit — nothing syncs labels to the project any more, and the repository secret it needed (**GH_PROJECT_TOKEN**, a fine-grained PAT with Projects → Read and write) is unused. Triage is manual; the mapping below is the convention to apply by hand, and the reference `docs/upstream-tracker.md` points at.
 
-- **sync job** — when an issue is opened, labeled, or unlabeled, it is added to project #1 (idempotently), and the label currently applied maps to project fields: `priority: P0/P1/P2/backlog` → the Priority single-select field; `upstream-pending` → a pointer in the Upstream text field (see `docs/upstream-tracker.md`). Only the label from the triggering event is synced — other labels are left untouched.
-- **watch-upstream job** — a daily cron compares the upstream PRs referenced in `docs/upstream-tracker.md` and in issue bodies (links of the form `acp-kernel/pull/<n>`); when an upstream PR is merged, the issue gets the `upstream-merged` label and an SOP comment. Requires `docs/upstream-tracker.md` to exist (skipped otherwise).
-
-Both jobs write to the project via a repository secret **GH_PROJECT_TOKEN** — a fine-grained PAT with the user-level **Projects → Read and write** permission (Project V2 GraphQL mutations need more than the default `GITHUB_TOKEN`). To activate the automation, add the secret under Settings → Secrets and variables → Actions. Without it, the workflow prints a notice and exits 0 (CI stays green; project fields are simply not updated).
+- Label → Roadmap project #1 field: `priority: P0/P1/P2/backlog` → the Priority single-select; `upstream-pending` → a pointer in the Upstream text field.
+- Upstream cross-checks are manual too. The previous fork's `watch-upstream` cron compared `acp-kernel/pull/<n>` links found in `docs/upstream-tracker.md` and issue bodies; there is no replacement, because the kernel is our own source now (AGENTS.md §4b) and there is no upstream to watch.

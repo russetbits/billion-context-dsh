@@ -13,7 +13,8 @@ updates:
           - "typescript"
           - "@types/node"
     ignore:
-      # Pinned exactly; upgrades are a controlled manual process (AGENTS.md §4b).
-      - dependency-name: "acp-kernel"
-      # Stay on the 0.1.0-rc.6 line (AGENTS.md §4).
+      # The seam packages must stay on the single verified host line. AGENTS.md §4
+      # owns that band and tests/peer-range.test.ts pins it: an automated bump would
+      # widen the install surface against a host line nobody has verified, so these
+      # upgrades are a controlled manual process.
       - dependency-name: "@deepseek-ai/*"

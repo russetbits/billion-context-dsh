@@ -86,8 +86,7 @@ function buildPerfSession(events: number, blocks: number): Session {
       step: i,
       message: createAssistantMessage({
         content: [{ type: 'text', text: `assistant reply ${i} with some filler text` }],
-        provider: 'p',
-        model: 'm',
+        source: { provider: 'p', model: 'm' },
       }),
     }, { surfaceOp: 'append' })
     session.append('tool/result', {

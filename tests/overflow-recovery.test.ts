@@ -304,7 +304,7 @@ function appendWork(session: Session, label: string, count: number, base: number
   }
 }
 
-// Round-11 review Q5: barriers (an instruction row, a checkpoint, the active turn) split the
+// a review pass: barriers (an instruction row, a checkpoint, the active turn) split the
 // surface, so folding the LARGEST span can leave the projection above the window while a second,
 // disjoint span would fit. The old single pass burned the ONE retry on the insufficient fold,
 // committed a permanent barrier, and stalled the session. Extra passes inside the SAME retry
@@ -323,7 +323,7 @@ test('M5: an insufficient fold keeps folding disjoint spans inside the SAME retr
   // and the absolute overhead is 80K, BELOW the 100K window so the overhead cap does not stop
   // the loop. Folding segA leaves ~12.5K live → projected ~105K (FIT RISK, keep folding);
   // folding segB leaves ~6.5K → projected ~93K (fits, stop). (The old fixture used overhead
-  // 130K > the window — a projection NO fold can satisfy, which round-12 review Q1 showed now
+  // 130K > the window — a projection NO fold can satisfy, which a review pass showed now
   // stops after one pass: folding removes surface, never overhead.)
   recordRequestPair(session, 125_000, 45_000)
   const action = await requestError(ctx, fakeAgent(session, ctx), OVERFLOW)
@@ -341,7 +341,7 @@ test('M5: an insufficient fold keeps folding disjoint spans inside the SAME retr
   void engine
 })
 
-// Round-12 review Q1 (both reviewers): when the fixed request head ALONE beats the window, no
+// a review pass (both reviewers): when the fixed request head ALONE beats the window, no
 // fold can bring the projection under it — a fold removes SURFACE tokens, never overhead. The
 // old `if (!fitRisk) break` kept looping anyway and burned up to OVERFLOW_FOLD_PASSES permanent
 // barriers for a projection that is mathematically unreachable.
@@ -365,7 +365,7 @@ test('M5: a fixed head that alone beats the window folds once, not three times',
   void engine
 })
 
-// Round-13 review Q3c: the fixed head is not the only way a projection can be unreachable. When
+// a review passc: the fixed head is not the only way a projection can be unreachable. When
 // the UN-foldable remainder (the protected recent tail, instruction rows, the newest skill
 // catalog, the active turn) times the calibrated inflation plus the overhead already beats the
 // window, NO combination of further folds can fit — yet `overheadBlocksFit` is false, so the old
@@ -394,7 +394,7 @@ test('M5: when the un-foldable remainder alone beats the window, folding stops a
   void engine
 })
 
-// Round-14 review Q4: `remainingReclaim` summed over the PASS's `pool` under-estimates what the
+// a review pass: `remainingReclaim` summed over the PASS's `pool` under-estimates what the
 // NEXT pass can fold. `pool` is `aboveFloor` while any row clears the working-set floor; once that
 // row is folded, the next pass finds `aboveFloor` empty and falls back to `ranges`, exposing a
 // below-floor row the snapshot never counted — so the reachability break stopped after one pass on

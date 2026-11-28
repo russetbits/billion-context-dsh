@@ -4,29 +4,48 @@
 # package.json as `dsh.bundle.patch`) becomes a layer of the profile's
 # composition automatically. No manual configuration is needed.
 #
-# Two rows land in the profile's composition root:
-#   1. `compaction-basic` disabled — the host's own auto-compaction backend
-#      would otherwise register `ctx.compaction` at the root realm too, and
-#      only one provider per realm may own that service name. (On dsh
-#      0.1.0-rc.6+ the web-app bundle already ships this disable; the row is
-#      idempotent and keeps the plugin self-sufficient on every supported DSH.)
-#   2. `compaction-acp` — the ACP engine, mounted at the HOST plane, so its
-#      model tools (`compress`, `recall`, `acp_status`),
-#      the `/acp-prune` command, the advisory nudge, and the guidance section reach
-#      EVERY mode (standard / code / minimal / cordis / custom presets) of the
-#      profile the plugin was installed into.
+# ONE row lands in the profile's composition root: `compaction-acp`, mounted at
+# the HOST plane, so its model tools (`compress`, `recall`, `acp_status`),
+# the `/acp-prune` command, the advisory nudge, and the guidance section reach
+# EVERY mode (standard / code / minimal / cordis / custom presets) of the
+# profile the plugin was installed into.
+#
+# The host's own `compaction-basic` is the DEFAULT FALLBACK, and this patch
+# deliberately does NOT disable it (round-18 G-D2, user decision: "插件应该默认
+# 宿主的压缩作为兜底策略，主动靠拢其压缩纪律并提供比其更优的成本与效率，插件策略
+# 失效时使用宿主策略兜底"). Two facts decide who owns the compaction service,
+# and neither of them is a patch row:
+#   1. ONE realm can host exactly ONE provider of `ctx.compaction` — a second
+#      `provide()` throws ("service "compaction" has been registered at <fiber>")
+#      and disposes that fiber, so ACP cannot co-exist with basic in the SAME
+#      realm. The root-plane handoff is therefore a RUNTIME act, and it is OFF by
+#      default: `disableBasic` is `false`, so mounting this plugin changes nothing
+#      about the host's own composition. Only an explicit `disableBasic: true`
+#      takes root-plane rows down (never preset-realm ones), for the rare host that
+#      neither disables basic at the root nor keeps it inside preset realms.
+#   2. The shipped presets isolate compaction per realm (`dsh-web-app
+#      presets/cordis.patch.yml`, `isolate: { compaction: true }`) and mount
+#      `compaction-basic` inside the agent preset's own realm, where it is the
+#      only provider and `command-compact` waits on that service. ACP never
+#      touches realm rows — disposing them reported "waiting for compaction" on
+#      all four presets and killed `/compact` (live-verified 2026-11-27) — so the
+#      host's automatic compaction stays mounted as the fallback ACP defers to
+#      whenever its own path cannot act.
+#
+# The division of labour this contract names:
+#   - ACP is the earlier and cheaper path: a nudge inside the growth band plus a
+#     model-written fold costs ZERO extra LLM calls, and every fold is priced
+#     against what actually re-prefills (see AGENTS.md rule 3).
+#   - basic is the fallback: an LLM-written summary at its `thresholdRatio`, and
+#     the provider-confirmed overflow recovery. When ACP answers
+#     `agent/request-error` with `next()` — nothing eligible, budget spent, or a
+#     fold that cannot fit the window — the waterfall reaches basic, which is
+#     exactly the handoff the user asked for.
 #
 # No `config` is set on purpose: the context window is auto-detected from the
 # model API (fallback 128000) and the built-in prompt copy is used. Users who
-# want custom config write a SAME-ID `compaction-acp` row in their profile's
-# own `cordis.patch.yml` — it overrides this row (see README).
-#
-# Shipped presets (standard / code / cordis) keep their realm-local
-# compaction-basic fallback (automatic pressure compression); minimal and
-# presets without a compaction realm use the host ACP engine directly.
-- id: compaction-basic
-  disabled: true
-
+# want custom config write a SAME-ID `compaction-acp` row in their profile's own
+# `cordis.patch.yml` — it overrides this row (see README).
 - insert:
     - id: compaction-acp
       name: 'billion-context-dsh'

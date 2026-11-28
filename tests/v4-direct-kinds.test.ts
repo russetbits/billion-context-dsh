@@ -70,6 +70,27 @@ test('compact-basic (host compaction summary row) is a barrier, like its legacy 
   assert.equal(isRealUserTurn(e), false)
 })
 
+test('time-context (the per-step host time notice) is foldable metadata, not a barrier', () => {
+  // an earlier pass: dsh-time-context writes a DIRECT kind absent from the host's own
+  // MessageSourceMap, so the conservative default made every one of its ~43 rows
+  // per session a permanent fold barrier. It is superseded the moment the next
+  // step samples a new timestamp, and the host does NOT re-send one because a copy
+  // vanished — so it must fold, but it must not be counted as working-set content
+  // nor win last-user protection.
+  const realShape = {
+    kind: 'time-context',
+    form: 'snapshot',
+    sections: [{ name: 'time-context', text: 'Time sampled while preparing turn 1, step 1: 2026-11-28T13:43:50+08:00[Asia/Shanghai]' }],
+  }
+  assert.equal(classifySurfaceEvent(ev(realShape)), 'metadata', 'the real durable shape')
+  assert.equal(classifySurfaceEvent(ev({ kind: 'time-context' })), 'metadata', 'bare direct kind')
+  assert.equal(classifySurfaceEvent(ev({ kind: 'plugin', plugin: 'time-context' })), 'metadata', 'legacy V3 wrapper')
+  assert.equal(classifySurfaceEvent(ev({ kind: 'plugin:time-context' })), 'metadata', 'V4 producer kind')
+  assert.equal(isRealUserTurn(ev(realShape)), false, 'must not win the protection window')
+  // A future unknown channel still defaults to a wall.
+  assert.equal(classifySurfaceEvent(ev({ kind: 'some-future-host-channel', form: 'snapshot' })), 'instruction')
+})
+
 test('an unaudited direct kind is a barrier until proven otherwise', () => {
   const e = ev({ kind: 'some-future-host-channel' })
   assert.equal(classifySurfaceEvent(e), 'instruction')

@@ -14,7 +14,7 @@ import type { SeqCompressibleRange } from '../src/region.ts'
 /** This file pins the SUM arithmetic; the three gates are tested in
  *  condense-election.test.ts (E-17..E-19), so the pricing here disables the two
  *  numeric ones and leaves the shared minimum/floor in force. */
-const OPEN = { maxPaybackRequests: null, maxFoldCostTokens: null } as const
+const OPEN = { maxFoldCostTokens: null } as const
 
 function range(partial: Partial<SeqCompressibleRange> & Pick<SeqCompressibleRange, 'start' | 'end' | 'tokens' | 'foldCostTokens'>): SeqCompressibleRange {
   return {

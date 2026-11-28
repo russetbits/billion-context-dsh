@@ -8,7 +8,7 @@
  *    ranges `applyCompression` receives — one range carrying the whole prefix,
  *    plus at most one gap-only range when the prefix ends past the last carrier.
  *    The count is load-bearing: `applyCompression` creates ONE KERNEL BLOCK PER
- *    RANGE (`applySingleRange`, node_modules/acp-kernel/dist/index.js), so one
+ *    RANGE (`applySingleRange`, src/kernel/compress.ts), so one
  *    range per block would turn 50 blocks into 95 and duplicate the single
  *    model-written note 95 times.
  * 2. A range that distils carriers must END on a block ref. A plain seq range
@@ -43,12 +43,10 @@ function makeEnv(): ToolEnvironment {
     kernel: createCore({}) as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
-    // The election SHAPE is what this file pins; the numeric gates (floor, payback,
-    // cost ceiling) have their own files. Leaving them on would refuse fixture
-    // geometries for reasons this file does not test.
+    // The election SHAPE is what this file pins; the working-set floor is the only
+    // numeric gate left on the condense path, and it has its own file. Turning it on
+    // here would refuse fixture geometries for reasons this file does not test.
     foldFloorPct: 0,
-    maxPaybackRequests: null,
-    maxFoldCostTokens: null,
     compressCallIdsToHide: new Set(),
   }
 }
@@ -251,7 +249,7 @@ test('P-6: below the floor the fold is refused with an executable next step', as
   }
   // force is a real escape hatch on the SAME surface.
   const forced = await call(session, floored, 'floor-force', { condense: { summary: NOTE, force: true } })
-  assert.match(forced, /Compressed \d+ block|condense folds \d+t/, 'force lands the fold: ' + forced)
+  assert.match(forced, /Compressed \d+ block|condense folds ~?\d+t/, 'force lands the fold: ' + forced)
 })
 
 // ---------------------------------------------------------------- P-7

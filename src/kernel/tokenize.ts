@@ -1,7 +1,3 @@
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-
 export function defaultCountTokens(text: string): number {
   if (!text) return 0;
   // CJK chars tokenize ~1:1 (chars/4 badly underestimates them). Count them
@@ -33,5 +29,3 @@ export function countMessageTokens(
 }
 
 export type TokenCountFn = (text: string) => number;
-
-const BPE_SIZE_GUARD = 100_000;

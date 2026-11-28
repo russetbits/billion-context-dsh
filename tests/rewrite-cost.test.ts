@@ -104,7 +104,7 @@ test('the rewrite point IS a lever: an earlier fold is priced dearer', () => {
 
 // The fixed request head (system prompt, tool registry, injected rows) sits BEFORE any
 // rewrite point, so it is outside this price — charging it per fold double-counted it
-// and inflated the payback gate (round-10 review B1). Measured the same day: folds at
+// and inflated the payback gate (a review pass B1). Measured the same day: folds at
 // two folds at different rewrite points billed 51,122 uncached tokens in total afterwards
 // while the range table quoted ~92K for a row on that same surface.
 test('the fold price is the suffix only — the fixed request head is not added', () => {
@@ -146,14 +146,15 @@ test('a fold ending at the last node costs nothing to re-prefill', () => {
   assert.equal(widest.foldCostTokens, 0, 'nothing after the END edge, so the next request re-prefills nothing extra')
 })
 
-test('the range table prints the cost column for every row', () => {
+test('the range table row carries geometry only — a span, its size, and no fold price', () => {
   const session = threeSegmentSession('fold-table')
   const table = rangeTable(session, wholeSurfaceRangeView(session), DEFAULT_RESOLVED, undefined, {
     floorTokens: 16_000,
   })
-  const rows = table.split('\n').filter((line) => line.includes('fold ~'))
-  assert.ok(rows.length >= 1, `rows carry the cost column (${rows.length})`)
+  const rows = table.split('\n').filter((line) => /seq \d+\.\.\d+/.test(line))
+  assert.ok(rows.length >= 1, `rows carry the geometry (${rows.length})`)
   for (const row of rows) {
-    assert.match(row, /fold ~\d+/, 'a real number per row')
+    assert.match(row, /~\d+t/, "the span's own size — the one figure that cannot drift")
+    assert.doesNotMatch(row, /fold ~|payback/, 'no price is quoted for a fold that has not happened yet')
   }
 })

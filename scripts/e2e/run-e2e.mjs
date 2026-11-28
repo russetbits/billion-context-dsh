@@ -3,8 +3,8 @@ import { decodeSessionLog } from '../lib/zstd-frames.mjs'
 import { readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { assertReleasedEventPayload, assertReleasedV1Header } from '@deepseek-ai/dsh-session-format-v0-to-v1'
-import { foldSurface } from '@deepseek-ai/dsh-session'
-const scenarioNames = ['basic-compress', 'condense-handoff', 'nudge-rhythm', 'compress-then-decompress', 'acp-status', 'overflow-recovery', 'jsonl-compress']
+import { foldSurface, decodeSeqRanges } from '@deepseek-ai/dsh-session'
+const scenarioNames = ['basic-compress', 'condense-handoff', 'nudge-rhythm', 'growth-floor-small-window', 'compress-then-decompress', 'acp-status', 'overflow-recovery', 'jsonl-compress']
 const countsOf = (events) => {
   const starts = events.filter((event) => event.type === 'compaction/start').length
   const ends = events.filter((event) => event.type === 'compaction/end').length
@@ -16,6 +16,31 @@ const nudgeIndices = (requests) => {
   if (JSON.stringify(request.body).includes('efficiency nudge to compress early') || JSON.stringify(request.body).includes('Context limit reached')) list.push(i + 1)
   })
   return list
+}
+// A nudge row STAYS on the surface for many following requests, so a marker hit in the
+// wire proves the row is visible, not that this step injected it. Pacing is the delta:
+// one entry per request that gained an active nudge row over the one before it.
+const NUDGE_MARKER = 'efficiency nudge to compress early'
+const NUDGE_SUPERSEDED_NOTE = '(superseded pressure nudge'
+const messageText = (message) => (typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? ''))
+const carriesActiveNudge = (message) => {
+  const text = messageText(message)
+  return text.includes(NUDGE_MARKER) && !text.includes(NUDGE_SUPERSEDED_NOTE)
+}
+const nudgeInjections = (requests) => {
+  const out = []
+  // Identity, not a count: the stale-nudge sweep collapses the older row in the SAME step
+  // a new one lands, so the number of active nudge rows can stay flat across a firing and a
+  // count-based delta (current value or running max) would miss it. A firing is a nudge text
+  // this request has not shown before; a row that merely stays visible repeats itself
+  // byte-for-byte, so prefix-cache stability keeps it out of the tally.
+  let previous = new Set()
+  requests.forEach((request, i) => {
+    const active = outboundMessagesOf(request).filter(carriesActiveNudge).map(messageText)
+    if (active.some((text) => !previous.has(text))) out.push(i + 1)
+    previous = new Set(active)
+  })
+  return out
 }
 const wirePairing = (requests) => {
   const last = requests.filter((request) => request.kind === 'tool').slice(-1)[0]
@@ -94,7 +119,7 @@ const nudgeTableChecks = (result) => {
   // (the cheapest re-prefill first), no longer oldest-first.
   const ascending = costs.length >= 1 && costs.every((value, i) => i === 0 || value >= costs[i - 1])
   return [
-    ['nudge range table header (cheapest rewrite point first)', table.includes('Ranges (') && table.includes('cheapest rewrite point first'), ''],
+    ['nudge range table header (latest rewrite point first)', table.includes('Ranges (') && table.includes('latest rewrite point first'), ''],
     ['nudge range rows carry the tool/text share', rows.length >= 1, `rows=${rows.length}`],
     ['nudge range rows cheapest-first (ascending foldCostTokens)', ascending, `foldCosts=${costs.join(',')}`]
   ]
@@ -106,7 +131,7 @@ const checksBasic = (result) => {
   list.push(['shadowedTokenCount non-negative', shadowedTokenCountOf(result.events) >= 0, `sum=${shadowedTokenCountOf(result.events)}`])
   list.push(['durable replace node landed', surfaceOpOf(result.events), ''])
   list.push(['strict tool pairing in final request', wirePairing(result.requests), ''])
-  list.push(['nudge injected at least once', nudgeIndices(result.requests).length >= 1, `nudges on requests ${nudgeIndices(result.requests).join(',')}`])
+  list.push(['nudge injected at least once', nudgeInjections(result.requests).length >= 1, `injections on requests ${nudgeInjections(result.requests).join(',')}`])
   list.push(['conversation continued after end', continuationOf(result.events, lastEndSeq(result.events)), ''])
   const projection = projectionAfterFirstTool(result.requests)
   list.push(['projection: summary present after compress', projection.includes('Exchange 1: the user asked for a survey of the durable surface model'), ''])
@@ -116,9 +141,34 @@ const checksBasic = (result) => {
 }
 const checksRhythm = (result) => {
   const list = []
-  list.push(['no nudge while history is small', nudgeIndices(result.requests).every((index) => index > 5), `nudges on requests ${nudgeIndices(result.requests).join(',') || 'none'}`])
-  list.push(['nudge once history is large', nudgeIndices(result.requests).some((index) => index >= 6), `nudges on requests ${nudgeIndices(result.requests).join(',') || 'none'}`])
-  list.push(['nudge not on every request', nudgeIndices(result.requests).length < result.requests.length, ''])
+  const fired = nudgeInjections(result.requests)
+  // The pacing record starts at 0, so the FIRST firing is certain once the provider
+  // reports a prompt length — the old "silence while history is small" rule needed the
+  // first-sight gate this rewrite deleted. What has to hold instead is the CADENCE: a
+  // re-fire needs a change at least one floor wide (max(minCompressRange, limit×0.10)),
+  // so two adjacent requests cannot both inject and the small turns after the first
+  // nudge stay quiet until a fold-sized growth arrives.
+  list.push(['first firing needs a measured prompt, not an occupancy line', fired.length >= 1 && fired[0] <= 3, `fired on ${fired.join(',') || 'none'}`])
+  list.push(['small turns do not re-fire the nudge', fired.every((index, i) => i === 0 || index - fired[i - 1] >= 2), `fired=${fired.join(',') || 'none'}`])
+  list.push(['nudge once history is large', fired.some((index) => index >= 6), `fired on ${fired.join(',') || 'none'}`])
+  list.push(['nudge not on every request', fired.length < result.requests.length, `fired=${fired.length} of ${result.requests.length}`])
+  list.push(...nudgeTableChecks(result))
+  return list
+}
+// A review pass regression on the real host: a 96K-window session growing in ~17K tokens
+// per turn must be nudged BEFORE the host's own compaction line can take the session over
+// (a review pass: ACP fires earlier and cheaper, basic is only the fallback). The shape is
+// five ~73K-character turns on a 96K window, so usage lands on ~76% at the last request —
+// past ACP's 0.70 over-limit line and just under basic's 0.80. Regress the growth floor,
+// the over-limit band, or the nudge injection path and the first row goes red here instead
+// of in a unit fixture.
+const checksGrowthFloor = (result) => {
+  const list = []
+  const nudges = nudgeInjections(result.requests)
+  const last = result.requests.length
+  list.push(['session was growing AND got nudged', nudges.length >= 1, `injections on requests ${nudges.join(',') || 'none'} of ${last}`])
+  list.push(['the nudge lands at the high-water mark, not after it', nudges.length > 0 && nudges[nudges.length - 1] >= last - 1, `last injection=${nudges[nudges.length - 1] ?? 'none'}, last request=${last}`])
+  list.push(['host compaction never took the session before the nudge', countsOf(result.events).starts === 0, `compaction starts=${countsOf(result.events).starts}`])
   list.push(...nudgeTableChecks(result))
   return list
 }
@@ -209,7 +259,13 @@ const cachePrefixChecks = (result) => {
     const leadingDistinct = new Set(leading).size
     list.push(['wire: leading message byte-stable until first surface rewrite', leadingDistinct === 1, `${leadingDistinct} distinct`])
   } else {
-    list.push(['wire: leading message byte-stable until first surface rewrite', true, `no comparable requests before the rewrite (${leadWindow.length})`])
+    // Nothing to compare means the invariant was never exercised, not that it holds:
+    // a scenario whose first request already rewrites the surface proves nothing about
+    // byte-stability. Reporting PASS here is the false-green §4 forbids for host
+    // probes ("a probe that returns early because a peer cannot be resolved is a
+    // FALSE GREEN") — the same trap one level down. Fail closed so the next scenario
+    // that lands here grows a second pre-rewrite turn instead of a silent green.
+    list.push(['wire: leading message byte-stable until first surface rewrite', false, `nothing to compare before the first rewrite (${leadWindow.length} request(s) in the lead window)`])
   }
 
   // A scenario with no compaction is append-only by construction, so the previous
@@ -222,10 +278,19 @@ const cachePrefixChecks = (result) => {
       const before = outboundMessagesOf(requests[i - 1])
       const after = outboundMessagesOf(requests[i])
       for (let j = 0; j < before.length; j += 1) {
-        if (JSON.stringify(after[j]) !== JSON.stringify(before[j])) {
-          firstChange = `request #${i + 1} message ${j}`
-          break
-        }
+        const a = JSON.stringify(before[j])
+        const b = JSON.stringify(after[j] ?? null)
+        if (a === b) continue
+        // The ONE rewrite this sweep is allowed to make: the stale-nudge pass (rule 16)
+        // collapses a superseded nudge rider to its short note. The rider shares the
+        // message it rode on, so those bytes change by design — everything else in that
+        // message must still be byte-identical, which the length-and-marker test below
+        // enforces narrowly rather than skipping the slot.
+        const isNudgeCollapse = a.includes(NUDGE_MARKER)
+          && !b.includes(NUDGE_MARKER) && b.includes(NUDGE_SUPERSEDED_NOTE) && b.length < a.length
+        if (isNudgeCollapse) continue
+        firstChange = `request #${i + 1} message ${j}`
+        break
       }
     }
     list.push(['wire: append-only turns keep every earlier message byte-identical', firstChange === '', firstChange])
@@ -272,6 +337,20 @@ const storedEventsOf = async (result) => {
   const header = raw[0] ?? {}
   const version = header.version ?? header.format?.version ?? 1
   const events = raw.slice(1)
+  // The host's JSONL writer run-length-encodes strictly-increasing
+  // `sourceEventSeqs` into `[start, end]` pairs (encodeSeqRanges) to keep a long
+  // multi-seq fold compact on disk. A raw JSON.parse sees the tuples, and
+  // `foldSurface`'s `assertSourceEventReferences` rejects them ("must densely
+  // contain non-negative safe integers"). Re-expand with the host's own decoder
+  // BEFORE the byte-comparison and the surface replay, so the stored shape matches
+  // the live in-memory shape — a consecutive span is exactly the overflow-recovery
+  // marker's case, the only row carrying sourceEventSeqs with a run ≥ 2.
+  for (const event of events) {
+    const rawSeqs = event.sourceEventSeqs
+    if (Array.isArray(rawSeqs) && rawSeqs.some((entry) => Array.isArray(entry))) {
+      event.sourceEventSeqs = decodeSeqRanges(rawSeqs)
+    }
+  }
   // The released v0/v1 codec only admits those two header shapes (its validator
   // rejects v4's `type` member). On the v4 line the fail-closed guarantee comes
   // from the LIVE writer the harness mounts — every row above went through
@@ -354,8 +433,10 @@ const checksJsonlCompress = (result, stored) => {
   // The frame prefix rides ONLY on real summary nodes (SUMMARY_FRAME_PREFIX in
   // src/messages.ts, pinned by tests/injection-governance.test.ts). An echoed
   // compress argument or a failure note quoting the call never carries it, so
-  // this cannot pass on a compress that did not land.
-  list.push(['projection: framed summary node present after compress', projection.includes('[Model-written summary') && projection.includes('Exchange 1: the user asked for numbered pruning notes'), ''])
+  // this cannot pass on a compress that did not land. The opening literal must
+  // stay in step with the constant; tests/injection-governance.test.ts B1-1 pins
+  // the contract the wording has to satisfy.
+  list.push(['projection: framed summary node present after compress', projection.includes('[compress-folded summary') && projection.includes('Exchange 1: the user asked for numbered pruning notes'), ''])
   list.push(['projection: shadowed original gone after compress', projection.length > 0 && !projection.includes('Note 0: the pruning section documents behavior 0'), ''])
   if (!stored) {
     list.push(['stored transaction checks skipped (decode failed)', false, ''])
@@ -397,7 +478,7 @@ const checksCondense = (result) => {
   list.push(['condense asked for an election, not a model-named range', args.includes('"condense"') && !args.includes('"content"'), `args=${args.slice(0, 60)}`])
   list.push(['engine elected and landed a compaction', counts.starts >= 1 && counts.ends === counts.starts, `starts=${counts.starts} ends=${counts.ends}`])
   list.push(['note weight gate accepted the note (a fold landed at all)', notes.length >= 1, `notes=${notes.length}`])
-  list.push(['stored note carries Goal and Next', notes.some((t) => t.includes('## Goal') && t.includes('## Next')), `notes=${notes.length}`])
+  list.push(['stored note carries Task and Now', notes.some((t) => t.includes('## Task') && t.includes('## Now')), `notes=${notes.length}`])
   list.push(['stored note is the model handoff text, not an engine summary', notes.some((t) => t.includes('E2E-CONDENSE-MARKER-7f3a')), ''])
   list.push(['election covered the oldest user turn', shadowedSeqsOf(result.events, result.seqs.U1), `U1=${result.seqs.U1}`])
   list.push(['durable replace node landed', surfaceOpOf(result.events), ''])
@@ -408,7 +489,7 @@ const checksCondense = (result) => {
   return list
 }
 
-const checksOf = { 'basic-compress': checksBasic, 'condense-handoff': checksCondense, 'nudge-rhythm': checksRhythm, 'compress-then-decompress': checksDecompress, 'acp-status': checksStatus, 'overflow-recovery': checksOverflow, 'jsonl-compress': checksJsonlCompress }
+const checksOf = { 'basic-compress': checksBasic, 'condense-handoff': checksCondense, 'nudge-rhythm': checksRhythm, 'growth-floor-small-window': checksGrowthFloor, 'compress-then-decompress': checksDecompress, 'acp-status': checksStatus, 'overflow-recovery': checksOverflow, 'jsonl-compress': checksJsonlCompress }
 const loadScenario = async (name) => {
   return JSON.parse(readFileSync(new URL(`./scenarios/${name}.json`, import.meta.url), 'utf8'))
 }

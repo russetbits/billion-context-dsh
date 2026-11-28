@@ -84,10 +84,6 @@ function isTextBlock(block: unknown): block is { type: 'text'; text: string } {
 }
 
 /**
- * Build the truncated replacement content through the HOST `pruneContent`,
- * or `null` when the result is within budget.
- */
-/**
  * Build the truncated replacement through the HOST `pruneContent`.
  *
  * The input layer matters: the host `pruneSession` runs `pruneContent` over

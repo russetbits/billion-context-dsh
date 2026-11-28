@@ -1,13 +1,7 @@
 import { activeBlocks, blockById } from "./state.ts";
 import { isRenderedSummaryMessage, summaryMessageId } from "./prune.ts";
-import { isRetrievedMessage } from "./ccr.ts";
 import { BLOCKED_REF, refToIndex } from "./refs.ts";
-import type {
-  CompressionBlock,
-  CompressionState,
-  CoreMessage,
-  ResolvedBoundary,
-} from "./types.ts";
+import type { CompressionBlock, CompressionState, CoreMessage } from "./types.ts";
 
 export type BoundaryKind = "message" | "block";
 
@@ -126,15 +120,10 @@ export function resolveBoundaries(
   const messageIds: string[] = [];
   for (let index = startIndex; index <= endIndex; index++) {
     const message = input.messages[index];
-    // Synthetic summary and retrieval-injection messages are transient view
-    // representations, not compressible content: exclude them so they never
-    // leak into a new block's effectiveMessageIds/directMessageIds.
-    if (
-      message &&
-      !isRenderedSummaryMessage(message) &&
-      !isRetrievedMessage(message)
-    )
-      messageIds.push(message.id);
+    // Synthetic summary messages are transient view representations, not
+    // compressible content: exclude them so they never leak into a new block's
+    // effectiveMessageIds/directMessageIds.
+    if (message && !isRenderedSummaryMessage(message)) messageIds.push(message.id);
   }
 
   const boundaryKind: BoundaryKind =

@@ -30,10 +30,14 @@ import {
   NATIVE_COMPACTION_MARKER,
   applyNativeCompactionLanguage,
   isNativeCompactionInstruction,
-  nativeCompactionInstructionOf,
   nativeCompactionMessageIndexOf,
-  rewriteNativeCompactionRequest,
 } from '../src/native-compact.ts'
+
+/** The text a carrier holds, read the way the engine reads it (string or text blocks). */
+const carrierText = (message: { content?: unknown }): string =>
+  typeof message.content === 'string'
+    ? message.content
+    : (message.content as { text?: string }[]).map((b) => b.text ?? '').join('')
 
 /** Mirrors the host carrier exactly: final user message, ONE text block, frozen. */
 const HOST_INSTRUCTION = [
@@ -105,20 +109,19 @@ test('NC-1: the marker still marks the host instruction in the installed backend
 test('NC-2: detection matches the final user carrier and nothing else', () => {
   const request = hostRequest()
   assert.equal(nativeCompactionMessageIndexOf(request.messages), 3)
-  assert.equal(nativeCompactionInstructionOf(request), HOST_INSTRUCTION)
+  assert.equal(carrierText(request.messages[3]!), HOST_INSTRUCTION)
   assert.ok(isNativeCompactionInstruction(HOST_INSTRUCTION))
   assert.ok(!isNativeCompactionInstruction('summarize this please'))
   // An instruction that appears in assistant output (a quoted template) is not a
   // compaction call: only user carriers match, and the LAST one wins.
   const quoted = { messages: [{ role: 'user', content: HOST_INSTRUCTION }, { role: 'assistant', content: HOST_INSTRUCTION }] }
   assert.equal(nativeCompactionMessageIndexOf(quoted.messages), 0)
-  assert.equal(nativeCompactionInstructionOf(quoted), HOST_INSTRUCTION)
+  assert.equal(carrierText(quoted.messages[0]!), HOST_INSTRUCTION)
 })
 
 test('NC-3: a request with no instruction is refused, not rewritten', () => {
   const plain = { messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] }
-  assert.equal(nativeCompactionInstructionOf(plain), null)
-  assert.equal(rewriteNativeCompactionRequest(plain, NATIVE_COMPACTION_INSTRUCTION_ZH), null)
+  assert.equal(nativeCompactionMessageIndexOf(plain.messages), null)
   assert.equal(applyNativeCompactionLanguage(plain, NATIVE_COMPACTION_INSTRUCTION_ZH), false)
   assert.deepEqual(plain.messages, [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
     'an ordinary conversation request must pass through byte-identical')
@@ -188,14 +191,18 @@ test('NC-7: the rewrite keeps the English headings and the structural contract',
   assert.ok(NATIVE_COMPACTION_INSTRUCTION_ZH.includes('(none)'), 'empty sections stay "(none)"')
 })
 
-test('NC-8: rewriteNativeCompactionRequest is the pure form of the same edit', () => {
-  const request = hostRequest()
-  const carrier = request.messages[3]
-  const rewritten = rewriteNativeCompactionRequest(request, NATIVE_COMPACTION_INSTRUCTION_ZH)
-  assert.ok(rewritten)
-  assert.equal(request.messages[3], carrier, 'the pure form leaves the input untouched')
-  const blocks = rewritten.messages[3] as { content: { text: string }[] }
-  assert.equal(blocks.content[0].text, NATIVE_COMPACTION_INSTRUCTION_ZH)
+test('NC-8: the module exports one rewrite path, not a pure twin that can never fire', async () => {
+  // A copied request is a value the waterfall's later listeners never read, so a
+  // second, non-mutating rewrite function is not an alternative — it is dead code that
+  // tests would keep green while the live path did nothing. Pinned so it stays gone.
+  const surface = Object.keys(await import('../src/native-compact.ts')).sort()
+  assert.deepEqual(surface, [
+    'NATIVE_COMPACTION_INSTRUCTION_ZH',
+    'NATIVE_COMPACTION_MARKER',
+    'applyNativeCompactionLanguage',
+    'isNativeCompactionInstruction',
+    'nativeCompactionMessageIndexOf',
+  ].sort(), 'native-compact must expose exactly the live interception surface')
 })
 
 test('NC-9: wiring — the rewrite fires on llm/stream only when the config asks', async () => {

@@ -16,6 +16,14 @@ export interface NudgePromptSections {
   emergencyHeader?: string | null;
   t2Guidance?: string | null;
   t3Guidance?: string | null;
+  /**
+   * Render without the philosophy / HOW TO COMPRESS / tier-rule blocks.
+   * A host that injects those sections once into the system prompt would
+   * otherwise re-bill the same text in every nudge it appends (measured ≈6 KB
+   * per nudge on a long session). The frame, the context breakdown, the tier
+   * line and the batch tip stay. Default false keeps the upstream layout.
+   */
+  omitGuidance?: boolean;
 }
 
 export interface RenderedNudge {
@@ -28,7 +36,10 @@ function efficiencyNote(
   sections: NudgePromptSections,
 ): string | null {
   if (sections.efficiencyNote !== undefined) return sections.efficiencyNote;
-  return `This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.\n\n${prompts.compressPhilosophy}`;
+  const lead = `This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.`;
+  return sections.omitGuidance
+    ? lead
+    : `${lead}\n\n${prompts.compressPhilosophy}`;
 }
 
 function emergencyHeader(
@@ -36,7 +47,10 @@ function emergencyHeader(
   sections: NudgePromptSections,
 ): string | null {
   if (sections.emergencyHeader !== undefined) return sections.emergencyHeader;
-  return `⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.\n\n${prompts.compressPhilosophy}`;
+  const lead = `⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.`;
+  return sections.omitGuidance
+    ? lead
+    : `${lead}\n\n${prompts.compressPhilosophy}`;
 }
 
 function formatK(n: number): string {
@@ -53,7 +67,9 @@ function formatBreakdown(bd?: ContextBreakdown): string {
   if (bd.code > 0) parts.push(`${formatK(bd.code)} code`);
   if (bd.text > 0) parts.push(`${formatK(bd.text)} text`);
   const growth =
-    bd.growth > 0 ? `\n+${formatK(bd.growth)} since last nudge` : "";
+    bd.change !== 0
+      ? `\n${bd.change > 0 ? "+" : "-"}${formatK(Math.abs(bd.change))} since last nudge`
+      : "";
   return `Context breakdown: ${parts.join(" | ")}${growth}`;
 }
 
@@ -261,10 +277,14 @@ export function renderNudgeText(
         ...(guidance === null ? [] : [guidance]),
         blockList,
         `Example: compress({ content: [{ startId: "${startId}", endId: "${endId}", summary: "..." }] })`,
-        "",
-        prompts.howToCompressRules,
-        "",
-        isT2 ? prompts.tier2DistillRules : prompts.tier3CondenseRules,
+        ...(sections.omitGuidance
+          ? []
+          : [
+              "",
+              prompts.howToCompressRules,
+              "",
+              isT2 ? prompts.tier2DistillRules : prompts.tier3CondenseRules,
+            ]),
       ]).join("\n"),
     };
   }
@@ -278,8 +298,7 @@ export function renderNudgeText(
         "",
         breakdownStr,
         "",
-        prompts.howToCompressRules,
-        "",
+        ...(sections.omitGuidance ? [] : [prompts.howToCompressRules, ""]),
         `{ "topic": "...", "content": [{ "startId": "<ID>", "endId": "<ID>", "summary": "..." }] }`,
         "Only use IDs from visible messages above. Compress older work first.",
         "",
@@ -297,8 +316,7 @@ export function renderNudgeText(
       "",
       breakdownStr,
       "",
-      prompts.howToCompressRules,
-      "",
+      ...(sections.omitGuidance ? [] : [prompts.howToCompressRules, ""]),
       rangesStr,
       ...(blockMapStr ? ["", blockMapStr] : []),
       "",

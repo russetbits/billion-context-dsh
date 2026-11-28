@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
-import { surfaceSuffixTokens } from '../src/region.ts'
+import { surfaceSuffixTokens, workingSetSuffixTokens } from '../src/region.ts'
 import { appendTurn, appendUser, longText } from './helpers.ts'
 
 // Rule 5: the real DSH image block shape — nodePriceOf only consults the media
@@ -41,7 +41,7 @@ test('the suffix cache is keyed on the media price callback, not just its presen
   assert.ok(unpriced[0]! <= cheap[0]! + 1, `the structural price alone stays the lower bound: ${unpriced[0]} vs ${cheap[0]}`)
 })
 
-// Round-11 review Q2: a durable replace can keep the SAME array, the SAME length and the
+// a review pass: a durable replace can keep the SAME array, the SAME length and the
 // SAME last seq while rewriting an interior node — a 1-for-1 fold of one middle row, or
 // hideSurfaceSeqs turning one interior row into one PRUNE_NOTE tombstone (rule 13 writes a
 // VISIBLE user message, so the count survives). A key of identity+length+lastSeq reads a
@@ -64,6 +64,45 @@ test('an in-place replace that keeps length and last seq still invalidates the s
   assert.equal(session.surface.nodes.length, 2, 'the replace kept the node count')
   assert.equal(session.surface.nodes[session.surface.nodes.length - 1]!, lastSeq, 'the replace kept the last seq')
   const after = surfaceSuffixTokens(session, media)
+  assert.notEqual(after, before, 'the rewrite must not be served from the stale cache')
+  assert.ok(after[0]! > before[0]!, `the bigger replacement is priced: ${before[0]} → ${after[0]}`)
+})
+
+// The working-set walk (the numbers the floor guard reads) now shares the cache
+// helper with the walk above, so the two key invariants must hold there too:
+// an un-copied predicate was exactly how the second path could drift.
+test('the working-set suffix cache is keyed on the media price callback as well', () => {
+  const session = Session.create('workingset-cache-identity')
+  appendTurn(session, 1)
+  appendUser(session, longText('text row', 0))
+  session.append('user/message', createUserMessage({ content: [IMAGE], source: { kind: 'user' } }), { surfaceOp: 'append' })
+  const expensiveMedia = (): number => 1000
+  const cheapMedia = (): number => 0
+  const expensive = workingSetSuffixTokens(session, expensiveMedia)
+  assert.equal(expensive, workingSetSuffixTokens(session, expensiveMedia), 'same callback, unchanged surface ⇒ hit')
+  const cheap = workingSetSuffixTokens(session, cheapMedia)
+  assert.notEqual(expensive, cheap, 'a different callback must not reuse the cached walk')
+  assert.ok(expensive[0]! > cheap[0]! + 900, `no media-price leak between callbacks: ${expensive[0]} vs ${cheap[0]}`)
+  assert.notEqual(workingSetSuffixTokens(session), cheap, 'no callback at all is a third identity')
+})
+
+test('the working-set suffix cache invalidates on an in-place replace that keeps length and last seq', () => {
+  const session = Session.create('workingset-replace')
+  appendTurn(session, 1)
+  appendUser(session, longText('middle', 1))
+  const middle = session.surface.nodes[session.surface.nodes.length - 1]!
+  appendUser(session, longText('tail', 2))
+  const lastSeq = session.surface.nodes[session.surface.nodes.length - 1]!
+  const media = (): number => 0
+  const before = workingSetSuffixTokens(session, media)
+  assert.equal(before, workingSetSuffixTokens(session, media), 'an unchanged surface is a cache hit')
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: longText('replaced', 3) + longText('replacedb', 4) }],
+    source: { kind: 'user' },
+  }), { surfaceOp: { op: 'replace', startSeq: middle, endSeq: middle }, sourceEventSeqs: [middle] })
+  assert.equal(session.surface.nodes.length, 2, 'the replace kept the node count')
+  assert.equal(session.surface.nodes[session.surface.nodes.length - 1]!, lastSeq, 'the replace kept the last seq')
+  const after = workingSetSuffixTokens(session, media)
   assert.notEqual(after, before, 'the rewrite must not be served from the stale cache')
   assert.ok(after[0]! > before[0]!, `the bigger replacement is priced: ${before[0]} → ${after[0]}`)
 })

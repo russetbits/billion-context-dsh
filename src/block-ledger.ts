@@ -37,7 +37,7 @@ export const ACP_BLOCK_LEDGER_VERSION = 1
 export interface AcpBlockLedgerPayload {
   /** Compression tier: 1 (message range), 2 (distills tier-1), 3 (distills tier-2). */
   readonly tier?: 1 | 2 | 3
-  /** The acp-kernel block id (`bN`) created for this transaction. */
+  /** The kernel block id (`bN`) created for this transaction. */
   readonly kernelBlockId?: string
   /** Short block label (kernel `CompressionBlock.topic`). */
   readonly topic?: string
@@ -125,6 +125,9 @@ export function decodeAcpBlockLedger(rawOutput: unknown): AcpBlockLedgerPayload 
     }
     return {}
   } catch {
+    // A rawOutput we cannot decode is simply "no embedded ledger fields": the
+    // block still exists, and its tier/lineage stay unknown rather than wrong.
+    // Throwing here would make one malformed row abort the whole log rebuild.
     return {}
   }
 }

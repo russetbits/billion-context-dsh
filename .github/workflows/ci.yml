@@ -6,7 +6,7 @@ on:
   pull_request:
   schedule:
     # Daily backstop: verify main's committed dist still matches the source
-    # even when nothing merged recently (catches a broken dist-bot workflow).
+    # even when nothing merged recently (catches a forgotten dist refresh).
     - cron: '30 3 * * *'
   workflow_dispatch:
 
@@ -52,27 +52,30 @@ jobs:
       # fail if the committed artifacts differ from what the current source
       # produces — otherwise git installs would silently get stale code.
       #
-      # The dist-bot (.github/workflows/dist-bot.yml) keeps main's dist
-      # fresh: after every merge that can change the build output it
-      # rebuilds and pushes one dist commit directly to main. PR branches
-      # intentionally carry whatever dist main last had — contributors
-      # never touch dist. This check therefore does NOT gate PRs: it
-      # backstops main only, daily on a schedule and on the bot's own
-      # dist commits (e.g. catching a broken bot workflow).
+      # Nothing refreshes main's dist automatically any more (the dist-bot
+      # workflow was removed in the 0.2.28 publish commit): the release commit
+      # carries dist, and a merge that only lands source needs a maintainer
+      # push. PR branches intentionally carry whatever dist main last had —
+      # contributors never touch dist. This check therefore does NOT gate PRs:
+      # it backstops main only, daily on a schedule and on direct maintainer
+      # pushes (e.g. catching a forgotten dist refresh). The guard is on the ref
+      # and the event: a push that lands on main directly is exactly the case
+      # where dist can go stale without anyone noticing.
       #
       # This comparison assumes deterministic builds across platforms: the
       # committed dist/ is built locally (macOS) while CI rebuilds on
       # ubuntu-latest. It holds because the toolchain is lockfile-pinned
-      # (typescript / tsup / esbuild, acp-kernel inlined) and the
+      # (typescript / tsup / esbuild) and the compression core is this repo's own
+      # source under src/kernel/ — nothing third-party is bundled — and the
       # sourcemap carries relative paths only. If a future toolchain change
       # introduces platform-dependent bytes or CRLF output, this check will
       # false-positive — treat that as a build-determinism regression to
       # investigate, not as stale artifacts.
       - name: Check committed dist matches the source
-        if: github.event_name == 'schedule' || github.actor == 'github-actions[bot]'
+        if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         run: |
           if [ -n "$(git status --porcelain -- dist)" ]; then
-            echo '::error::dist/ drifted from source — the dist-bot should have refreshed it after the last merge; check its workflow runs'
+            echo '::error::dist/ drifted from the source — main refreshes dist only in a release commit or a direct maintainer push; run npm run build here and commit dist/ yourself'
             git status --short -- dist
             exit 1
           fi

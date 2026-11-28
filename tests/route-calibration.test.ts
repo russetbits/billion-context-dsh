@@ -1,5 +1,5 @@
 /**
- * round-16 review Q4 — `setCalibrationRoute` runs on EVERY `agent/pre-step`, and a route switch
+ * a review pass — `setCalibrationRoute` runs on EVERY `agent/pre-step`, and a route switch
  * must drop the samples: both the tokenizer ratio and the fixed `requestOverhead` were measured
  * on the PREVIOUS route, so a stale pair can read a huge overhead on a smaller-window route and
  * trip `requestOverhead >= window.limit`, stopping emergency recovery after one pass.

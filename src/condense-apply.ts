@@ -1,71 +1,35 @@
-/** handleCompress: the compress tool handler — condense branch, batches, advisories, result lines. */
-
 /**
- * M3 — the three model tools: compress / recall / acp_status, registered
- * through `ctx.tools` (defineTool).
+ * The compress TOOL HANDLER (`handleCompress`) and everything a fold has to do
+ * once it is elected: the condense branch, multi-span batches, advisory notes,
+ * and the per-block result lines the model reads back.
  *
- * compress is the heart of ACP: the model writes the summary and the tool
- * lands it as a durable surface replacement (no second LLM summarization
- * call). recall is the ONE way back into the log — either a SEARCH over the
- * block summaries, the shadowed originals and the still-visible surface
- * (`query`), or a READ of original bytes (`blockId` / `seq`); the two forms
- * are mutually exclusive, so the model face carries one schema instead of two.
- * acp_status reports the block ledger and pressure.
- * @module billion-context-dsh/tools
+ * The handler is the only writer of a MODEL-authored fold. `/acp-prune compress`
+ * is a separate, simpler T1 range transaction (`compressText`, src/commands.ts)
+ * that shares the guard checks but not the election — it has no engine pick to
+ * make — and that divergence is deliberate, not an accident to unify.
  */
 
-import { defineTool, ToolArgsError, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { buildStatusReport, defaultCountTokens, searchBlocks, type CompressionCore, type MessageRole, type SearchDoc } from './kernel/index.ts'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { AcpStateStore } from './state.ts'
-import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defaultCountTokens } from './kernel/index.ts'
+
+import type { Session } from '@deepseek-ai/dsh-session'
+
+import { foldPricingFor, kernelConfigFor } from './config.ts'
 import { resolveTokenCount } from './nudge.ts'
-import { routeFor, type AcpWindow } from './window.ts'
-import {
-  AlreadyCompressedRangeError,
-  buildCompressibleSeqRanges,
-  blockIdOfKernelRef,
-  blockRefForSummarySeq,
-  belowWorkingSetFloor,
-  MIN_CONDENSE_SPAN_TOKENS,
-  blockRegistry,
-  compactionIdsOfKernelBlocks,
-  expandShadowedSeqs,
-  guardedSurfaceSeqsOf,
-  type KernelRangeView,
-  type SeqCompressibleRange,
-  isExactSurfaceSpan,
-  rebuildBlockLedger,
-  resolveSurfaceRange,
-  runCompactionTransaction,
-  liveCheckpointCarriersInSpan,
-  shadowedSeqsOf,
-  stripOrphanedSurfaceToolMessages,
-  summarySeqOfKernelBlock,
-  openToolCallIds,
-  protectedSurfaceSeqs,
-  sliceDecompressPage,
-  surfaceSuffixTokens,
-  surfaceSummary,
-  DEFAULT_DECOMPRESS_PAGE,
-  DEFAULT_DECOMPRESS_PAGE_CHARS,
-  foldSpanPricing,
-  type FoldPricing,
-  type ResolvedSurfaceRange,
-} from './region.ts'
-import { allLogMessages, attachmentsOfEvent, buildToolCallIndex, classifySurfaceEvent, eventsToCoreMessages, extractEventText, isAgentInstructionsRow, isCheckpointNode, isRealUserTurn, isSkillCatalogRow, surfaceEventsOf, toolCallsOf, withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from './messages.ts'
+import { routeFor } from './window.ts'
+import { AlreadyCompressedRangeError, blockRefForSummarySeq, belowSurfaceFloor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, compactionIdsOfKernelBlocks, guardedSurfaceSeqsOf, isExactSurfaceSpan, rebuildBlockLedger, resolveSurfaceRange, runCompactionTransaction, liveCheckpointCarriersInSpan, shadowedSeqsOf, stripOrphanedSurfaceToolMessages, openToolCallIds, workingSetTokensInSpan, foldSpanPricing, foldBatchSnapshot, foldBatchCost, reinjectAllowanceOf, reinjectAllowanceOfHost, surfaceTokens, type ResolvedSurfaceRange } from './region.ts'
+import { allLogMessages, eventsToCoreMessages, surfaceEventsOf, withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from './messages.ts'
 import { shadowedTokensViaMeter } from './host-tokens.ts'
-import { lastRequestInput, peakRequestInput, providerUsage, recordCompressCost, totalRequestInput } from './usage.ts'
+import { billedRatioOf, caliberLabelOf, foldBillPhrase, lastRequestInput, providerUsage, recordCompressCost, recordPendingFoldQuote, setCalibrationAnchor } from './usage.ts'
 import { eventAtOf, sessionEventsOf } from './session-events.ts'
-import { DEFAULT_PROMPTS, DEFAULT_RESOLVED, DEFAULT_TOOL_PARAM_TEXTS, type ResolvedPrompts } from './prompts.ts'
-import { callHint, type ResolvedCallStyle } from './ptc.ts'
-import type { SettingsCommandSurface } from './settings.ts'
-import type { PresetName } from './presets.ts'
-import { parseBoundary, CompressArgs, unwrapCompressArgs, validateContentItems } from './compress-args.ts'
-import { CondenseSpan, CondensePick, CondenseMiss, indexOfSurfaceSeq, condenseNoteBudget, condenseRangesOf, pickCondenseSpan } from './condense-elect.ts'
+
+import { callHint } from './ptc.ts'
+
+import { parseBoundary, CompressArgs, unwrapCompressArgs, coerceCompressShape, validateContentItems, validateCondenseShape } from './compress-args.ts'
+import { CondenseSpan, CondensePick, CondenseMiss, indexOfSurfaceSeq, condenseNoteBudget, pickCondenseSpan } from './condense-elect.ts'
 import { formatPayback, condenseFloorRefusal, missingCondenseHeadings, condenseNoteGaps, describePrefixSpans, MAX_NOTE_WEIGHT_RATIO, MAX_HANDOFF_NOTE_TOKENS, CONDENSE_BATCH_SPLIT_TOKENS, truncateNoteToCeiling, noteWeightRatio, noteWeightRejection, normalizeSegmentNotes, segmentNoteForSpan, mechanicalSpanLine, type SegmentSpanNote } from './condense-note.ts'
 import { ToolEnvironment, TextOutput, requireAgent, resolveEffectiveWindow, guardedRowsInSpan, splitAroundProtected, splitPiecePosition, splitCoverageLine, liveCarrierRejectionNote, protectedRowRejectionNote, edgeRefForSeq } from './shared.ts'
+import { quoteForFold, quoteStalenessNote, type RangeQuote } from './range-quote.ts'
 
 /** Strip the creation-time frame prefix the stored checkpoint node carries (region.ts framedSummary). */
 function stripSummaryFrame(text: string): string {
@@ -82,6 +46,24 @@ interface RecentLandedNote {
   /** The surface seq of the block's checkpoint summary node (null when gone). */
   summarySeq: number | null
   note: string
+}
+
+/**
+ * A block label is what makes a block findable later: `acp_status` lists blocks by
+ * topic, and a long session that compresses without one shows up as a wall of
+ * `(no topic)` rows — the model then cannot tell which block to distill or recall
+ * without opening each one. When the call omitted a topic, take the first meaningful
+ * line of the summary the model just wrote. Skeleton headings (`## Task`, `## Now`) are
+ * skipped, since they name the note's shape rather than its content; a summary with no
+ * qualifying line keeps no topic, so the existing `(no topic)` rendering is untouched.
+ */
+function deriveTopic(summary: string): string | undefined {
+  for (const line of summary.split('\n')) {
+    const body = line.replace(/^\s*#+\s*/, '').replace(/^[-*]\s+/, '').trim()
+    if (body.length < 12) continue
+    return body.length > 64 ? `${body.slice(0, 61)}…` : body
+  }
+  return undefined
 }
 
 /**
@@ -158,6 +140,16 @@ export function duplicateCondenseNoteVerdict(
 export async function handleCompress(env: ToolEnvironment, args: CompressArgs, exec: ToolRunContext): Promise<TextOutput> {
   const agent = requireAgent(exec)
   const session = agent.session
+  // One caliber for every number this result prints: the provider-billed count, the
+  // same unit `acp_status`'s live/peak/window use and the same unit the re-prefill the
+  // model actually pays arrives in. Internally everything stays local; only the printed
+  // figure converts (an earlier pass P3/P6 — one fold used to show two different "saved"
+  // numbers, a local table figure and a host-flat-4 result figure).
+  const billedRatio = billedRatioOf(session)
+  const billed = (tokens: number): number => Math.round(tokens * billedRatio)
+  // an earlier pass G9: the label says which caliber every figure on this line is in — an
+  // uncalibrated `local-est` number must not be read as what the provider billed.
+  const caliber = caliberLabelOf(session)
   // Clean orphan tool messages before any range solve: a single orphan result
   // corrupts the pairing balance cache and rejects every large range (issue
   // #18). Every call still in flight — the compress call itself AND any
@@ -193,10 +185,22 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   const unwrapped = unwrapCompressArgs(args)
   if (unwrapped === null) {
     return {
-      text: `compress: missing content — pass the content array directly: ${callHint(env.toolCallStyle ?? 'native', 'compress', '{ content: [{ startSeq, endSeq, summary }] }')}`,
+      // Name BOTH verbs and the exact shape, and say what the failure was NOT:
+      // a bare `{ content: {…} }` (single object, no array) and a stringified
+      // `condense` are repaired below, so anything reaching here genuinely has
+      // no fold payload at all.
+      text: `compress: no fold payload in the arguments — pass one of these two forms at the TOP level: ${callHint(env.toolCallStyle ?? 'native', 'compress', '{ content: [{ startSeq, endSeq, summary }] }')}  or  ${callHint(env.toolCallStyle ?? 'native', 'compress', '{ condense: { summary: "## Task\\n…\\n## Now\\n…" } }')} (the engine elects the span). A wrapped \`{"arguments": …}\` payload is unwrapped automatically, so the payload is genuinely absent.`,
     }
   }
-  args = unwrapped
+  // Shape-only repairs (single-object content, stringified condense, `condense:
+  // true`) — the 32 live refusals these caused were JSON shape errors, not
+  // misunderstanding, and each one cost a turn plus the re-prefill of retrying.
+  const shape = coerceCompressShape(unwrapped)
+  args = shape.args
+  // The schema admits the shapes this handler can repair, so it no longer rejects
+  // structural mistakes inside `condense` — this is the layer that names the
+  // missing field now (see `validateCondenseShape`). Runs before any write.
+  validateCondenseShape(args.condense)
   // condense: the engine names the span, the model writes the handoff note. From
   // here on the write is IDENTICAL to an explicit range — guarded rows, live
   // checkpoint carriers, pairing balance and the provenance gate all still apply,
@@ -243,7 +247,8 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     const pick = pickCondenseSpan(session, turn, 5, foldPricingFor(env), { force: forcedElection })
     if ('reason' in pick) {
       const rows = pick.candidates.map((range) =>
-        '  - seq ' + range.start + '..' + range.end + ' — ' + range.count + ' messages, ~' + range.tokens + ' tokens — fold costs ~' + range.foldCostTokens + ' once',
+        '  - seq ' + range.start + '..' + range.end + ' — ' + range.count + ' messages, ~' + billed(range.tokens)
+        + ' tokens — fold costs ~' + billed(range.foldCostTokens) + ' once',
       )
       return {
         text: 'compress: condense folded nothing — ' + pick.reason + '.\n'
@@ -278,18 +283,17 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
       // P-a (live session 011470e0): the request-input live disambiguates the two
       // "live" figures — 0 (no billed row yet) falls back to the fixed-head note.
       const requestLive = lastRequestInput(session)
-      return { text: condenseFloorRefusal(pick, floor, requestLive > 0 ? requestLive : undefined) }
+      return { text: condenseFloorRefusal(pick, floor, requestLive > 0 ? requestLive : undefined, { ratio: billedRatio, label: caliberLabelOf(session) }) }
     }
 
     // Priced as the note is STORED: the summary frame prefix the checkpoint node carries
     // (region.ts writes it, messages.ts projects it) is part of what stays resident, so the
-    // weight gate counts the same text the transaction writes (round-13 review Q1: a bare
+    // weight gate counts the same text the transaction writes (a review pass: a bare
     // `defaultCountTokens(note)` under-priced the resident node by ~16-35 tokens).
     const noteTokens = defaultCountTokens(withSummaryFramePrefix(note))
     // A note that is a third the size of the stretch is a second copy, not a
     // briefing — refuse BEFORE anything lands, so the model can rewrite and resend
     // without paying a second re-prefill (nothing was written).
-    const weight = noteWeightRatio(note, pick.tokens, noteTokens)
     // For a distillation the note IS the replacement for every original behind the
     // carriers, so the span it is weighed against is what it overwrites, not the thin
     // residue of carriers it lands on. Weighing it against `pick.tokens` would reject
@@ -348,7 +352,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
           const batchTokens = batch.reduce((total, span) => total + span.tokens, 0)
           const firstSpan = batch[0]!
           const lastSpan = batch[batch.length - 1]!
-          return `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} — ${batch.length} span(s), ~${batchTokens}t (call condense again when this batch has landed; each call pays its own re-prefill)`
+          return `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} — ${batch.length} span(s), ~${billed(batchTokens)}t (call condense again when this batch has landed; each call pays its own re-prefill)`
         })
         condenseNoteAdvisories.push(
           '  condense batch is ~' + pick.tokens + 't, over the ~' + CONDENSE_BATCH_SPLIT_TOKENS
@@ -364,10 +368,19 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
         // formula, measured 2026-11-27): the rewrite point is the earliest span's
         // start edge — shared by every batch — but batch 1 removes less, so the
         // rows this call does NOT fold stay in the suffix it must re-prefill:
-        // batch1Cost = pickCost + (pickTokens − submittedTokens).
-        const surfaceTotal = pick.keptTokens + pick.tokens + pick.noteTokens
+        // batch1FoldCost = pick.foldCostTokens + (pick.tokens − submittedTokens).
+        // `keptTokens` is the CAPACITY caliber (kept + re-injected + note), so the
+        // total comes back as kept − note − reinject + folded.
+        const surfaceTotal = pick.keptTokens + pick.tokens - pick.noteTokens - pick.reinjectTokens
         const submittedNoteBudget = condenseNoteBudget(submittedTokens)
-        const submittedKept = Math.max(0, surfaceTotal - submittedTokens - submittedNoteBudget)
+        const submittedKept = Math.max(0, surfaceTotal - submittedTokens + pick.reinjectTokens + submittedNoteBudget)
+        // WORKING-SET caliber for the floor: what is left that is real conversation.
+        // A batch-1 that folds only part of the pick leaves the rest standing, so its
+        // floor verdict must be taken against the surviving REAL rows, not the capacity
+        // figure (a review pass).
+        let removedReal = 0
+        for (const span of spansToSubmit) removedReal += workingSetTokensInSpan(session, span.start, span.end)
+        const submittedWorking = Math.max(0, pick.workingSetTotal - removedReal)
         const batch1FoldCost = pick.foldCostTokens + Math.max(0, pick.tokens - submittedTokens)
         const payback = submittedTokens > 0 ? batch1FoldCost / submittedTokens : Number.POSITIVE_INFINITY
         condensePick = {
@@ -376,14 +389,16 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
           tokens: submittedTokens,
           noteTokens: submittedNoteBudget,
           keptTokens: submittedKept,
-          belowFloor: belowWorkingSetFloor(surfaceTotal, submittedKept, pick.floorTokens),
+          workingSetTokens: submittedWorking,
+          workingSetTotal: pick.workingSetTotal,
+          belowFloor: belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens),
           carrierCount: spansToSubmit.reduce((total, span) => total + span.carriers.length, 0),
           distilledBlocks: 0,
           foldCostTokens: batch1FoldCost,
           paybackRequests: payback,
           gates: {
             capacity: submittedTokens >= MIN_CONDENSE_SPAN_TOKENS
-              && !belowWorkingSetFloor(surfaceTotal, submittedKept, pick.floorTokens),
+              && !belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens),
           },
         }
       }
@@ -431,11 +446,9 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   const distillBudgetNotes: string[] = []
   if (!condenseSynthesizedRange) {
     const frameTokens = defaultCountTokens(SUMMARY_FRAME_PREFIX)
-    // Smallest ceiling a distill may land under (2026-11-27, three-band
-    // floor): the kernel's own summary minimum is 50 chars ≈ 13t; below ~120t even
-    // the SOURCE summaries are too thin to distill into a readable briefing, so the
-    // item is REJECTED with guidance instead of being truncated to a sliver.
-    const MIN_DISTILL_SOURCE = 120
+    // One absolute ceiling floor (the old three-band split is retired): a 300t
+    // floor keeps any truncated product a readable briefing with its skeleton
+    // headings intact, however thin the absorbed source summaries are.
     const kept: NonNullable<CompressArgs['content']> = []
     for (const item of args.content!) {
       // bN / mN 边界必须先解析成 surface seq：Number('b4')=NaN 会让
@@ -448,6 +461,11 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
         lo = Math.min(startSeq, endSeq)
         hi = Math.max(startSeq, endSeq)
       } catch {
+        // FAIL-OPEN on purpose: an unresolvable boundary means we cannot price
+        // this span, and the distillation budget is an optimization, not a
+        // precondition. Dropping the entry would discard the model's fold;
+        // truncating against a span we could not resolve could cut content the
+        // note still needs. Keep the entry whole and let the normal path run.
         kept.push(item)
         continue
       }
@@ -455,6 +473,8 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
       try {
         span = shadowedSeqsOf(session, lo, hi)
       } catch {
+        // Same fail-open: a span that is not a balanced, anchorable surface run
+        // (rule 4) cannot be measured, so no budget claim can be made about it.
         kept.push(item)
         continue
       }
@@ -492,17 +512,20 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
       const cut = truncateNoteToCeiling(item.summary, Math.max(0, ceiling - frameTokens))
       const cutTokens = defaultCountTokens(withSummaryFramePrefix(cut.note))
       // The 300t ABSOLUTE ceiling floor absorbs the old three-band split: a ceiling
-      // under 300t is raised to 300t, so a cut that still lands below 200 usable
-      // tokens means the ceiling genuinely cannot carry a briefing through the
-      // cut — REJECT with guidance. (The MIN_DISTILL_SOURCE gate stays as the
-      // sanity bound on the REJECT copy itself.)
+      // under 300t is raised to 300t. Reaching this branch therefore means the cut
+      // itself degenerated (the note had no body line the budget could carry) —
+      // reject with guidance instead of storing a skeleton of headings. The copy
+      // must state the numbers the rejection actually rests on: an earlier wording
+      // claimed the ceiling was "below the ~120t minimum a distill needs" while
+      // printing a 300t ceiling next to a 120t minimum, which contradicted itself
+      // and sent the model rewriting a note that was fine.
       if (cutTokens < 200) {
         distillBudgetNotes.push(
-          `  seqs ${item.startSeq}..${item.endSeq} REJECTED — the distill budget for this span is ~${ceiling}t `
-          + `(source summaries Σ ~${base}t × ${ratio}), below the ~${MIN_DISTILL_SOURCE}t minimum a distill needs; `
-          + 'a truncation that fits is not a briefing. Distill FEWER source blocks per call (split the span) '
-          + 'or distill at a phase close — the other ranges in this batch are unaffected; '
-          + 'do not resend this one unchanged.',
+          `  seqs ${item.startSeq}..${item.endSeq} REJECTED — cutting the note to the distill budget `
+          + `(~${ceiling}t = source summaries Σ ~${base}t × ${ratio}) would leave only ~${cutTokens}t of usable text, `
+          + 'and a heading-only skeleton is not a briefing. Write the shorter note yourself rather than letting the cut do it: '
+          + 'distill fewer source blocks per call (split the span) or distill at a phase close — '
+          + 'the other ranges in this batch are unaffected; do not resend this one unchanged.',
         )
         continue
       }
@@ -629,7 +652,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     const priced = foldSpanPricing(session, resolved.start, resolved.end, foldPricingFor(env))
     if (priced.belowFloor && args.force !== true && args.condense?.force !== true) {
       return {
-        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + priced.liveAfterTokens + ' tokens visible, under the working-set floor ~' + (foldPricingFor(env).floorTokens ?? 0) + ' — one fold costs the SAME single re-prefill, so this span is too thin to earn it back. Do NOT just widen blindly: current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so widen only across rows that stay eligible, or fold several disjoint slices in ONE call. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
+        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + billed(priced.liveAfterTokens) + ' tokens visible on the surface (kept rows, the host\'s re-injected copy and the note included), under the fold floor ~' + billed(foldPricingFor(env).floorTokens ?? 0) + ' — one fold costs the SAME single re-prefill, so this span is too thin to earn it back. Do NOT just widen blindly: current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so widen only across rows that stay eligible, or fold several disjoint slices in ONE call. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
       }
     }
     // An edge on an ACTIVE block's checkpoint summary node resolves to the
@@ -688,6 +711,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
       return
     }
     seenRangeKeys.add(rangeKey)
+    const blockTopic = range.topic ?? args.topic ?? deriveTopic(summary)
     ranges.push({
       ...resolved,
       startSeq: origin.startSeq,
@@ -699,7 +723,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
         ? { verifiedReadings: range.verifiedReadings.map(String) }
         : {}),
       summary,
-      ...(range.topic ?? args.topic) === undefined ? {} : { topic: range.topic ?? args.topic },
+      ...(blockTopic === undefined ? {} : { topic: blockTopic }),
       ...(noteGroup === undefined ? {} : { noteGroup }),
       ...(segmentNote === undefined ? {} : { segmentNote }),
     })
@@ -943,6 +967,15 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   }
   env.store.set(session, applied.state)
   if (applied.result.blocksCreated > 0) {
+    // Same anchor discipline as compactForOverflow (src/index.ts): the fold's own
+    // pair-hiding (hideCompressToolPair) shadows the assistant row that CARRIED the
+    // last billed usage, so the newest visible billed row is a PRE-fold number. Point
+    // the calibration anchor at the folded surface — its seq is now past every shadowed
+    // billed row, which resolveTokenCount reads as "the billed figure is stale" and
+    // falls back to the post-fold local estimate instead of freezing pressure at the
+    // pre-fold size (live 2026-11-30: three nudges read 144,537t after folds that took
+    // the real surface to ~56K, and printed +143.7K since last nudge).
+    setCalibrationAnchor(session, surfaceTokens(session))
     // Hide this compress call/result after the tool result lands, so the
     // compaction summary never sits between an assistant tool_calls block and
     // its tool response (strict providers reject that sequence).
@@ -973,9 +1006,39 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
 
   const lines: string[] = []
   // Sum of every landed range's one-time re-prefill (each rewrite point re-reads
-  // everything after it, so a multi-range call pays several times).
+  // everything after it, so a multi-range call pays several times). Kept ONLY as the
+  // per-block column input and as the fallback when the batch snapshot cannot be
+  // built — it is NOT what the call costs (an earlier pass R1).
   let foldCostTotal = 0
+  // an earlier pass R1 — a batch has ONE rewrite point that matters: the EARLIEST one,
+  // because everything after it (including the stretch between the spans and every
+  // later range) is re-prefilled once by the next request. Pricing each range
+  // inside the write loop reads a surface the earlier fold already shrank, and
+  // summing those numbers double-charged the gap (live: two blocks quoted
+  // ~137,166t for a fold that billed ~52,179t). Snapshot BEFORE the first write.
+  const batchSnapshot = foldBatchSnapshot(session)
+  const batchReinject = reinjectAllowanceOf(
+    session,
+    ranges
+      .filter((range) => blockByRangeKey.has(`${range.startRef}::${range.endRef}`))
+      .flatMap((range) => shadowedSeqsOf(session, range.start, range.end)),
+  )
+  const landedSpans: { startSeq: number; spanTokens: number }[] = []
+  // Echo every shape repair at the top of the result so a model that sent a
+  // bare `{content:{…}}` learns the canonical form instead of guessing it was
+  // the span that was wrong (the old silent success left it guessing).
+  if (shape.repairs.length > 0) {
+    lines.push(`Shape repaired: ${shape.repairs.join('; ')}. Prefer the canonical form: content is an ARRAY of {startSeq, endSeq, summary}.`)
+  }
+  // The NET reclaimed volume in our local caliber (re-injected rows removed): the
+  // number the result line converts to the provider-billed one the model reads.
+  let netReclaimedLocal = 0
   const landedBlockIds: string[] = []
+  // Which range-table rows this call actually folded. Kept so the result can name the
+  // number the model READ when it decided to fold (range-quote.ts) next to the number
+  // the fold actually pays — inside one turn the two can differ by several multiples,
+  // because the table is priced at turn start and never re-rendered mid-turn.
+  const printedQuotes: RangeQuote[] = []
   let skippedRanges = 0
   // Batch note dedup (B 方案) state: per group the id of the FIRST block that
   // actually landed (it carries the full note), plus the per-group planned
@@ -993,7 +1056,6 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   const groupNotes = new Map<number, string>()
   // Pointer lines for the result report (one per pointer block, plus a summary
   // count line so a真机 verification can reconcile the saving).
-  const dedupLines: string[] = []
   let dedupPointerBlocks = 0
   let dedupSavedTokens = 0
   for (const range of ranges) {
@@ -1024,15 +1086,21 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
       continue
     }
     // Price the reclaimed tokens in the HOST's token vocabulary (rule 12):
-    // prefer the live meter's per-node prices, fall back to the exact mirror.
+    // prefer the live meter's per-node prices, fall back to the host's own estimator.
     // NEVER defaultCountTokens — that overdraws the meter on CJK (issue #54).
-    const shadowedTokens = shadowedTokensViaMeter(session, shadowed, agent.ctx)
+    const shadowedTokens = Math.max(0, shadowedTokensViaMeter(session, shadowed, agent.ctx)
+      // an earlier pass P4: an injected row the host re-injects after the fold is NOT
+      // reclaimed — the ledger claim must exclude it or the surface keeps paying for
+      // bytes the block says it removed.
+      - reinjectAllowanceOfHost(session, shadowed))
     // Price THIS fold's re-prefill BEFORE the durable write (the write moves the
     // rewrite point). The `content` path used to report no cost at all — only
     // `condense` quoted one — so a model reading a compress result could not
     // compute payback and kept folding spans that cost more than they save.
     // Same implementation as the nudge table rows, so the two cannot drift.
-    const foldCost = foldSpanPricing(session, start, end, foldPricingFor(env)).foldCostTokens
+    const priced = foldSpanPricing(session, start, end, foldPricingFor(env))
+    const foldCost = priced.foldCostTokens
+    netReclaimedLocal += priced.netSavingTokens
     const tier = block.tier === 2 || block.tier === 3 ? block.tier : 1
     const parentBlockIds = compactionIdsOfKernelBlocks(session, block.directBlockIds)
     // Provenance follows the LIVE route, not `agent.options`: after a mid-session
@@ -1126,21 +1194,32 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     const readingsLabel = range.verifiedReadings !== undefined && range.verifiedReadings.length > 0
       ? `, verified: ${range.verifiedReadings.join('; ')}`
       : ''
-    // A fold costs the token offset of its rewrite point, not a constant: naming
-    // the end seq makes the number checkable against the range table.
+    // A fold costs the token offset of its rewrite point, not a constant. The rewrite
+    // point is the START: the durable replace changes the prompt from there onward, so
+    // naming the start seq is what makes the number checkable against the range table.
     const foldCostLabel = foldCost > 0
-      ? `, re-prefills ~${foldCost}t once (everything after seq ${end})`
+      ? `, re-prefills ~${billed(foldCost)}t once (everything from seq ${start} onward)`
       : ''
     const note = range.recovered === true
       ? ` (seqs ${range.startSeq}..${range.endSeq} were already shadowed — compressed the live remainder ${start}..${end})`
       : adjusted
         ? ` (adjusted from ${range.startSeq}..${range.endSeq} to balanced edges)`
         : ''
+    // The summary you just wrote is NEW permanent surface: every figure on this line
+    // prices only what was folded AWAY, so a fold that traded 120K of messages for a
+    // 19K-character note printed as a 120K saving. Name the cost the model created, so
+    // the fold it reports is the NET one. Display currency here (rule 12) — `billed`
+    // puts it in the same caliber as the other figures on the line.
+    const summaryCost = defaultCountTokens(summaryText)
+    const summaryLabel = summaryCost > 0 ? `, summary ~${billed(summaryCost)}t resident` : ''
     lines.push(
-      `  block ${compactionId.slice(0, 8)}: seqs ${start}..${end}, ${shadowed.length} messages shadowed${tierLabel}${readingsLabel}${foldCostLabel}${note}`,
+      `  block ${compactionId.slice(0, 8)}: seqs ${start}..${end}, ${shadowed.length} messages shadowed${tierLabel}${summaryLabel}${readingsLabel}${foldCostLabel}${note}`,
     )
     foldCostTotal += foldCost
+    landedSpans.push({ startSeq: start, spanTokens: priced.spanTokens })
     landedBlockIds.push(compactionId.slice(0, 8))
+    const printed = quoteForFold(session, start, end)
+    if (printed !== undefined) printedQuotes.push(printed)
   }
 
   // Baseline for the nudge cost line: the request after a replace re-prefills
@@ -1154,11 +1233,50 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   const splitLine = splitRangeCount === 0
     ? ''
     : ` from ${splitRangeCount} range${splitRangeCount === 1 ? '' : 's'} (split around ${splitProtectedRows} protected line${splitProtectedRows === 1 ? '' : 's'})`
-  const summaryLine = `Compressed ${applied.result.blocksCreated} block(s)${splitLine}, ~${applied.result.tokensCompressed} tokens reclaimed.`
+  // NET, in the provider caliber the model bills in: `tokensCompressed` is the kernel's
+  // local count of everything folded, including the injected rows the host re-injects
+  // immediately — quoting it next to the re-prefill made one fold read as two different
+  // savings (an earlier pass P6).
+  const netReclaimed = netReclaimedLocal > 0 ? netReclaimedLocal : applied.result.tokensCompressed
+  const summaryLine = `Compressed ${applied.result.blocksCreated} block(s)${splitLine}, ~${billed(netReclaimed)} tokens reclaimed (net of what the host re-injects).`
     // `condense` prices its own re-prefill in its result line; the plain path has
     // to say it here or the model has no denominator for the next fold decision.
+    // an earlier pass R1: the figure is the BATCH price from the earliest rewrite point,
+    // not the sum of the per-block columns — summing them double-charged the
+    // stretch between spans (live: ~137,166t quoted against ~52,179t billed).
     + (condensePick === undefined && foldCostTotal > 0
-      ? `\n  Fold cost: ~${foldCostTotal}t re-prefilled ONCE by this call (every token AFTER each rewrite point; the fixed request head sits before them). Payback = that divided by the reclaimed tokens; batching spans into one call pays one re-prefill per span, so fold what you would fold anyway in a single call.`
+      ? (() => {
+          const batch = landedSpans.length === 0
+            ? { foldCostTokens: foldCostTotal }
+            : foldBatchCost(batchSnapshot, landedSpans, batchReinject)
+          // A review passb: this figure is an UPPER bound, not a prediction. Measured against
+          // the provider's own usage rows, a fold's bill ranges from ≈0 (warm cache answered
+          // it for free) up to the whole post-fold prompt (a changed request head re-prefills
+          // everything), so the honest label is the bound plus the last bill this session
+          // actually saw — two plain numbers, no coefficient in between.
+          recordPendingFoldQuote(session, batch.foldCostTokens)
+          const observed = foldBillPhrase(session)
+          const reinjectCopy = landedSpans.length > 0 && batchReinject > 0
+            ? ` (incl. ~${billed(batchReinject)}t the host re-injects after the fold — instruction baseline and/or skill catalog, so that part is NOT a saving)`
+            : ''
+          // Quote staleness (2026-11-29): one fold inside a single turn paid 51,102t
+          // against a range-table row that advertised 6,608t for the SAME span, because
+          // every tool call the model made after the table was rendered sits PAST the
+          // rewrite point it folded. Both figures come from the same pricing
+          // implementation, so this is not a unit split — the table was a stale snapshot
+          // presented as a current cost, and the engine knew better at write time.
+          // Naming both is a correction of information, not a gate: nothing here refuses
+          // or re-prices, and the an earlier pass verdict already ruled that a payback-shaped
+          // threshold is a mis-scaled proxy (off by 50–500x), so a stale quote must not
+          // smuggle a new decision rule in. Smallest printed quote first, so the line
+          // reports the most inflated drift rather than the least.
+          const stalenessCopy = printedQuotes
+            .slice()
+            .sort((a, b) => a.foldCostTokens - b.foldCostTokens)
+            .map((quote) => quoteStalenessNote(quote, billed(batch.foldCostTokens), billed))
+            .find((line): line is string => line !== null) ?? ''
+          return `\n  Fold cost: ~${billed(batch.foldCostTokens)}t re-prefilled ONCE — an UPPER bound, measured from the EARLIEST rewrite point (one rewrite re-reads everything after it exactly once, so the later ranges of this call sit inside that stretch; the per-block numbers above are per-block views and add up to MORE than this call pays). A warm cache bills below this bound, sometimes nothing.${reinjectCopy} Payback = this divided by the NET reclaimed tokens above; ranges you would fold anyway belong in ONE call, because splitting them across calls pays one re-prefill each.${observed}${stalenessCopy}`
+        })()
       : '')
   // Batch note dedup (B 方案) report line: what the dedup saved, so a live
   // verification can reconcile the resident-token account against the block
@@ -1167,7 +1285,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   let dedupLine = ''
   if (dedupPointerBlocks > 0) {
     dedupLine = `  note dedup: full note in block ${([...groupFirstCompactionId.values()].find((id) => id !== undefined) ?? '').slice(0, 8)}`
-      + `, ${dedupPointerBlocks} pointer block(s) reference it instead of storing the note (~${dedupSavedTokens} tokens saved resident); recall({ blockId }) on the 8-char id in the line above reads the full note.`
+      + `, ${dedupPointerBlocks} pointer block(s) reference it instead of storing the note (~${billed(dedupSavedTokens)} tokens saved resident); recall({ blockId }) on the 8-char id in the line above reads the full note.`
   }
   // Models routinely reconstruct their own history wrongly AFTER a fold: the
   // compress call is itself shadowed into the block it created, so next turn the
@@ -1193,7 +1311,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   // provider a live session reported 88,775,441 uncached input tokens against 0 cache
   // read and 0 cache write (2026-11-24), so how much the host reuses is not something
   // this plugin can claim. Adding the paired request overhead here double-counted
-  // that head (round-10 review B1); the overhead belongs only to the emergency
+  // that head (a review pass B1); the overhead belongs only to the emergency
   // projection in src/index.ts.
   const condenseLine = condensePick === undefined || applied.result.blocksCreated === 0
     ? ''
@@ -1211,12 +1329,15 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
             // batches (a live tier-2 batch showed `one re-prefill of ~0t`). The pick value is
             // the pre-fold suffix, which IS the bill the next request pays.
             const foldCost = condensePick.foldCostTokens
-            // The host re-injects a baseline instruction copy and the skill catalog
-            // when the fold removed the row it treats as current (see
-            // `reinjectAllowanceOf` in src/region.ts). Name it: a cost that exceeds
+            // Same discipline as the plain path: print the bound, remember it, and let the
+            // provider's next usage row say what it was really worth.
+            recordPendingFoldQuote(session, foldCost)
+            // The host re-injects one copy per IDENTITY (a baseline scope, the skill
+            // catalog) when the fold removed the copy it treats as current (see
+            // `reinjectForSpans` in src/region.ts). Name it: a cost that exceeds
             // the un-folded tail otherwise reads as a broken number.
             const reinjectCopy = condensePick.reinjectTokens > 0
-              ? ` (incl. ~${condensePick.reinjectTokens}t the host re-injects after the fold — instruction baseline and/or skill catalog, so that part is NOT a saving)`
+              ? ` (incl. ~${billed(condensePick.reinjectTokens)}t the host re-injects after the fold — instruction baseline and/or skill catalog, so that part is NOT a saving)`
               : ''
             // TIER 2 must never fold silently: distilling carriers replaces the originals
             // behind them with ONE summary — the originals leave the VISIBLE surface,
@@ -1230,15 +1351,19 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
               const lands = condensePick.spans
                 .map((span) => span.endBlock)
                 .find((block) => block !== null) ?? 'b?'
-              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lands} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${foldCost}t${reinjectCopy}; the same call also folded ~${condensePick.tokens}t of gap prose that was under the ~${MIN_CONDENSE_SPAN_TOKENS}t a normal fold needs.`
+              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lands} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}; the same call also folded ~${billed(condensePick.tokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs. Figures in ${caliber}.`
             }
             const digest = condensePick.carrierCount > 0
               ? `, distilling ${condensePick.carrierCount} block(s)`
               : ''
             const paybackCopy = foldCost === 0
-              ? 'pays back immediately (nothing sits after the rewrite point)'
-              : `pays back in ${formatPayback(foldCost, condensePick.tokens)}`
-            return `  condense folds ${condensePick.tokens}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? ' in ' + condensePick.spans.length + ' ranges' : ''})${digest}, re-prefills ${foldCost}t once${reinjectCopy} — ${paybackCopy} (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price) — and the note (~${noteTok} tokens) stays resident after it, saving ~${netSaving} per request thereafter.\n  Batching spans into ONE call pays a single re-prefill, measured from the EARLIEST rewrite point of that batch; splitting them across calls pays one re-prefill each, so batch only what you would fold anyway.`
+              ? 'costs nothing to rewrite (nothing sits after the rewrite point)'
+              : `pays back in ${formatPayback(foldCost, netSaving)} at that bound`
+            return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? ' in ' + condensePick.spans.length + ' ranges' : ''})${digest}, re-prefills ~${billed(foldCost)}t once${reinjectCopy} — an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session)}${
+              // Same correction as the plain path: the row the model read was priced at
+              // turn start, the fold pays against the surface as it is now.
+              quoteStalenessNote(quoteForFold(session, firstSpan.start, lastSpan.end), billed(foldCost), billed) ?? ''
+            }\n  Batching spans into ONE call pays a single re-prefill, measured from the EARLIEST rewrite point of that batch; splitting them across calls pays one re-prefill each, so batch only what you would fold anyway.`
           })()
   // A-2（2026-11-23）：折完立刻回报「还剩多少可折」。
   // 用户实测炸会话的直接形态：第 81 turn 压掉 51996 tokens 后连续 6 个 turn 无任何
@@ -1274,7 +1399,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     // pinned by tests on describePrefixSpans). When the value order disagrees with
     // the position order, print each span separately and say so.
     const prefixDesc = describePrefixSpans(next.spans)
-    return `  Still foldable: ${next.eligibleRangeCount} range(s) remain — the foldable prefix is ${prefixDesc} (~${next.tokens} tokens${digest}). Fold it in a LATER turn: each call pays its own re-prefill and leaves its own barrier, so stacking folds inside one turn is the expensive way.`
+    return `  Still foldable: ${next.eligibleRangeCount} range(s) remain — the foldable prefix is ${prefixDesc} (~${billed(next.tokens)} tokens${digest}). Fold it in a LATER turn: each call pays its own re-prefill and leaves its own barrier, so stacking folds inside one turn is the expensive way.`
   })()
   const totalSkipped = skippedRanges + alreadyCompressedNotes.length + duplicateRangeNotes.length + rejectedNotes.length
   const failedLines = applied.result.errors.map((error) => `  ${error}`)
@@ -1298,7 +1423,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     ...(splitBlocks === 0
       ? []
       : [dedupPointerBlocks > 0
-          ? `  ${splitBlocks} block(s) came from ${splitRangeCount} range(s) cut around ${splitProtectedRows} protected line(s): the FIRST block stores the model's WHOLE-SPAN note and each later block carries its own [split i/N …] coverage line plus a pointer to that block (${dedupPointerBlocks} pointer block(s), ~${dedupSavedTokens} tokens saved resident) — nothing was lost, and no bytes moved between blocks.`
+          ? `  ${splitBlocks} block(s) came from ${splitRangeCount} range(s) cut around ${splitProtectedRows} protected line(s): the FIRST block stores the model's WHOLE-SPAN note and each later block carries its own [split i/N …] coverage line plus a pointer to that block (${dedupPointerBlocks} pointer block(s), ~${billed(dedupSavedTokens)} tokens saved resident) — nothing was lost, and no bytes moved between blocks.`
           : `  ${splitBlocks} block(s) came from ${splitRangeCount} range(s) cut around ${splitProtectedRows} protected line(s): each cut block carries the model's WHOLE-SPAN note plus its own [split i/N …] coverage line, so the note is resident once per block (~${splitExtraTokens} extra tokens in total) — nothing was lost, and no bytes moved between blocks.`]),
     ...freeWarnings.map((warning) => `  ${warning}`),
     ...failedLines,

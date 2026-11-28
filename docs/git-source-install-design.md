@@ -34,5 +34,5 @@
 
 - **永远不要给这个包加 `prepare`/`preinstall`/`install`/`postinstall` 脚本**——见上表第三行;`tests/package-artifacts.test.ts` 守护这条契约。
 - **CI 定期校验 `dist/` 与源码一致**(`.github/workflows/ci.yml` 的 "Check committed dist matches the source" 步骤,`git status --porcelain -- dist`;每日定时 + 维护者直接推 main 后运行,PR 构建不再执行该检查)——防止入库产物过期,git 安装装到旧代码。
-- **[2026-11-30 起已过时] `dist/` 已从 git 剥离**——2026-11-30 决定改为 git 源安装需先本地构建(README 安装节已同步);本节以下描述的是剥离前的方案,保留作历史记录。剥离时的备份分支:`backup-pre-dist-strip-20261130`。原方案要点:`dist/` 随发布提交一起进 main(0.2.29/0.2.30/0.2.32 都是这个形状),日常改动若只走 PR,main 上的 dist 会滞后,由 CI 每日定时检查报红提醒维护者补一次 `npm run build` 提交。
+**[2026-11-30 起已过时] `dist/` 已从 git 剥离**——2026-11-30 决定改为 git 源安装需先本地构建(README 安装节已同步);本节以下描述的是剥离前的方案,保留作历史记录。剥离时的备份分支:`backup-pre-dist-strip-20261130`。原方案要点:`dist/` 随发布提交一起进 main(0.2.29/0.2.30/0.2.32 都是这个形状),日常改动若只走 PR,main 上的 dist 会滞后,由 CI 每日定时检查报红提醒维护者补一次 `npm run build` 提交。
 - 建议用户安装时带 `#<tag>`;不带 ref 则装默认分支的最新构建(可能与最近一次发布有少量滞后)。

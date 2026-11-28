@@ -1,67 +1,34 @@
-/** Shared tool plumbing: ToolEnvironment, output wrapper, edge-ref helpers, guard/split helpers. */
-
 /**
- * M3 — the three model tools: compress / recall / acp_status, registered
- * through `ctx.tools` (defineTool).
+ * The contracts the split tool modules share: `ToolEnvironment`, the output
+ * wrapper, edge-ref helpers and the guarded-row overlap probe.
  *
- * compress is the heart of ACP: the model writes the summary and the tool
- * lands it as a durable surface replacement (no second LLM summarization
- * call). recall is the ONE way back into the log — either a SEARCH over the
- * block summaries, the shadowed originals and the still-visible surface
- * (`query`), or a READ of original bytes (`blockId` / `seq`); the two forms
- * are mutually exclusive, so the model face carries one schema instead of two.
- * acp_status reports the block ledger and pressure.
- * @module billion-context-dsh/tools
+ * These live here because tools.ts, recall.ts, condense-*.ts and commands.ts all
+ * need them, and importing them from any one of those would make a tool module
+ * the owner of plumbing the others depend on.
  */
 
-import { defineTool, ToolArgsError, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { buildStatusReport, defaultCountTokens, searchBlocks, type CompressionCore, type MessageRole, type SearchDoc } from './kernel/index.ts'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { type CompressionCore } from './kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { AcpStateStore } from './state.ts'
-import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
-import { resolveTokenCount } from './nudge.ts'
-import { routeFor, type AcpWindow } from './window.ts'
-import {
-  AlreadyCompressedRangeError,
-  buildCompressibleSeqRanges,
-  blockIdOfKernelRef,
-  blockRefForSummarySeq,
-  belowWorkingSetFloor,
-  MIN_CONDENSE_SPAN_TOKENS,
-  blockRegistry,
-  compactionIdsOfKernelBlocks,
-  expandShadowedSeqs,
-  guardedSurfaceSeqsOf,
-  type KernelRangeView,
-  type SeqCompressibleRange,
-  isExactSurfaceSpan,
-  rebuildBlockLedger,
-  resolveSurfaceRange,
-  runCompactionTransaction,
-  liveCheckpointCarriersInSpan,
-  shadowedSeqsOf,
-  stripOrphanedSurfaceToolMessages,
-  summarySeqOfKernelBlock,
-  openToolCallIds,
-  protectedSurfaceSeqs,
-  sliceDecompressPage,
-  surfaceSuffixTokens,
-  surfaceSummary,
-  DEFAULT_DECOMPRESS_PAGE,
-  DEFAULT_DECOMPRESS_PAGE_CHARS,
-  foldSpanPricing,
-  type FoldPricing,
-  type ResolvedSurfaceRange,
-} from './region.ts'
-import { allLogMessages, attachmentsOfEvent, buildToolCallIndex, classifySurfaceEvent, eventsToCoreMessages, extractEventText, isAgentInstructionsRow, isCheckpointNode, isRealUserTurn, isSkillCatalogRow, surfaceEventsOf, toolCallsOf, withSummaryFramePrefix } from './messages.ts'
-import { shadowedTokensViaMeter } from './host-tokens.ts'
-import { lastRequestInput, peakRequestInput, providerUsage, recordCompressCost, totalRequestInput } from './usage.ts'
-import { eventAtOf, sessionEventsOf } from './session-events.ts'
-import { DEFAULT_PROMPTS, DEFAULT_RESOLVED, DEFAULT_TOOL_PARAM_TEXTS, type ResolvedPrompts } from './prompts.ts'
-import { callHint, type ResolvedCallStyle } from './ptc.ts'
+import { type KernelConfigInput } from './config.ts'
+
+import { type AcpWindow } from './window.ts'
+import { isAgentInstructionsRow, isRealUserTurn, isSkillCatalogRow, toolCallsOf } from './messages.ts'
+
+import { eventAtOf } from './session-events.ts'
+import type { ResolvedPrompts } from './prompts.ts'
+import { type ResolvedCallStyle } from './ptc.ts'
 import type { SettingsCommandSurface } from './settings.ts'
 import type { PresetName } from './presets.ts'
+
+/** The registered name of the fold tool. Every reader that must recognise a
+ *  `compress` row on the durable surface takes it from here: the call row is
+ *  matched by NAME (see `hideCompressToolPair`), so a rename that misses one
+ *  reader silently stops that reader — exactly the class AGENTS §4b calls the
+ *  "rename surface". */
+export const COMPRESS_TOOL_NAME = 'compress' as const
 
 export interface ToolEnvironment extends KernelConfigInput {
   readonly kernel: CompressionCore
@@ -145,8 +112,8 @@ export async function resolveEffectiveWindow(env: ToolEnvironment, agent: Agent)
  * compression is safe and self-healing. The owner reversed that during PR1
  * review: compressing a CURRENT row has NO legitimate outcome — the host
  * re-injects the newest AGENTS.md copy unconditionally the moment it leaves
- * the surface (presence gate, deepseek-harness
- * packages/context/agent-instructions/src/index.ts:137/:163), so the tokens
+ * the surface (the presence gate in `@deepseek-ai/dsh-agent-instructions`,
+ * keyed on presence + identity rather than payload, so the tokens
  * come straight back and the call is pure waste — and a hard reject keeps the
  * manual path consistent with the system-side GC's iron rule (PR2: never
  * clear a group's newest row). STALE copies stay compressible: removing them

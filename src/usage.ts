@@ -95,7 +95,7 @@ export function lastRequestInput(session: Session): number {
  * The newest billed row AND the surface seq it was appended at. A calibration pair is only
  * sound when the billed request happened AFTER the anchor was set: after a restart the log
  * still carries the pre-restart billed number while the anchor is the post-restart surface,
- * and pairing them forges a tokenizer ratio the engine never observed (round-12 review Q2).
+ * and pairing them forges a tokenizer ratio the engine never observed (a review pass).
  */
 export function lastRequestUsage(session: Session): { tokens: number; seq: number } | undefined {
   // Scan only SURFACE-visible assistant events, newest first. A full-log scan
@@ -160,7 +160,7 @@ export const DEFAULT_OVERFLOW_INFLATION = 1.15
  * The surface estimate taken at the PREVIOUS `agent/pre-step`, i.e. the moment
  * BEFORE the request whose usage row is the newest one on the log.
  *
- * Round-10 review S2: pairing the newest billed request with the surface of the
+ * a review pass S2: pairing the newest billed request with the surface of the
  * CURRENT step compares two different moments — the surface already carries the
  * previous step's assistant text and tool results, so `billed` is a snapshot of
  * a smaller prompt. Both derived quantities then move the WRONG way for the fit
@@ -168,14 +168,32 @@ export const DEFAULT_OVERFLOW_INFLATION = 1.15
  * zero), which under-quotes a fold that still overflows — the expensive failure.
  * Carrying the previous step's surface makes the pair describe ONE request.
  */
-const surfaceAtPrevStep = new WeakMap<Session, { tokens: number; seq: number }>()
+export interface CalibrationAnchor {
+  /** The surface the NEXT request will pair against. */
+  readonly tokens: number
+  readonly seq: number
+}
+
+/**
+ * The surface estimate taken at the PREVIOUS `agent/pre-step`, i.e. the moment
+ * BEFORE the request whose usage row is the newest one on the log.
+ *
+ * a review pass S2: pairing the newest billed request with the surface of the
+ * CURRENT step compares two different moments — the surface already carries the
+ * previous step's assistant text and tool results, so `billed` is a snapshot of
+ * a smaller prompt. Both derived quantities then move the WRONG way for the fit
+ * check: the ratio drifts toward 1 and `billed - surface` shrinks (or clamps to
+ * zero), which under-quotes a fold that still overflows — the expensive failure.
+ * Carrying the previous step's surface makes the pair describe ONE request.
+ */
+const surfaceAtPrevStep = new WeakMap<Session, CalibrationAnchor>()
 
 /** The (billed, anchor-seq) pair already recorded. A request that never produced a usage row
  *  (abort, rate limit, provider rejection) leaves the newest billed row unchanged, so pairing
  *  that stale number with THIS step's anchor compares a request against a surface it never
- *  sent (round-11 Q4) — a repeat records nothing. But a genuinely new request whose total
+ *  sent (a review pass) — a repeat records nothing. But a genuinely new request whose total
  *  happens to equal the previous one IS a fresh sample, so the guard requires BOTH components
- *  to repeat, not just the billed number (round-12 Q2). */
+ *  to repeat, not just the billed number (a review pass). */
 const lastPaired = new WeakMap<Session, { billed: number; anchorSeq: number }>()
 
 /**
@@ -185,7 +203,7 @@ const lastPaired = new WeakMap<Session, { billed: number; anchorSeq: number }>()
  * billed row can be an `assistant/attempt`, which is never a surface node at all. Taking the
  * surface tail alone let a pre-fold `attempt` whose seq sits BELOW the fold’s in-place checkpoint
  * seq look NEWER than that anchor, pairing the two again — exactly the forgery
- * this dating exists to stop (round-13 review Q1/Q4, both halves).
+ * this dating exists to stop (a review pass, both halves).
  */
 function lastRecordedSeq(session: Session): number {
   const nodes = session.surface.nodes
@@ -211,24 +229,42 @@ export function calibrateRequestPair(session: Session, billed: number, billedSeq
       lastPaired.set(session, { billed, anchorSeq: previous.seq })
     }
   }
-  if (surfaceNow > 0) surfaceAtPrevStep.set(session, { tokens: surfaceNow, seq: lastRecordedSeq(session) })
+  if (surfaceNow > 0) {
+    surfaceAtPrevStep.set(session, { tokens: surfaceNow, seq: lastRecordedSeq(session) })
+  }
 }
 
 /**
  * Point the anchor at a surface the engine itself just rewrote. The overflow path folds the
  * surface and RETRIES the same request, so the billed number of that retry belongs to the
  * FOLDED surface, while the carried anchor still holds the pre-fold one — pairing them reads a
- * tokenizer inflation of ~2× on an engine that changed nothing (round-11 Q4).
+ * tokenizer inflation of ~2× on an engine that changed nothing (a review pass).
  */
 export function setCalibrationAnchor(session: Session, surface: number): void {
-  if (surface > 0) surfaceAtPrevStep.set(session, { tokens: surface, seq: lastRecordedSeq(session) })
+  if (surface <= 0) return
+  // The engine just rewrote the surface. Re-pointing the anchor means the NEXT bill pairs
+  // against the folded surface instead of the pre-fold one — without this, an overflow retry
+  // bills the folded prompt against a pre-fold anchor and reads a phantom ~2x inflation
+  // (a review pass). It deliberately does NOT touch the pressure figure: that is the newest
+  // bill, verbatim, and a fold changes nothing the provider has already billed.
+  surfaceAtPrevStep.set(session, { tokens: surface, seq: lastRecordedSeq(session) })
+}
+/**
+ * The local surface estimate of the step that PRODUCED the newest billed request — the
+ * caliber baseline `providerAnchoredTokens` needs to project the billed number forward onto
+ * what the NEXT request will carry. `undefined` before the first calibration pair exists
+ * (fresh session, or a restart that kept nothing in memory), and dropped by
+ * `setCalibrationRoute` on a route change.
+ */
+export function calibrationAnchorOf(session: Session): CalibrationAnchor | undefined {
+  return surfaceAtPrevStep.get(session)
 }
 /**
  * The route the calibration samples belong to. A provider/model switch changes BOTH derived
  * quantities at once — the tokenizer ratio and the fixed request overhead were measured on the
  * PREVIOUS route — so a stale pair can read a huge `requestOverhead` on a smaller-window route
  * and trip `requestOverhead >= window.limit`, stopping emergency recovery after one pass
- * (round-14 review Q8a, rank 1). A route change drops the samples: the fallback
+ * (a review passa, rank 1). A route change drops the samples: the fallback
  * (`DEFAULT_OVERFLOW_INFLATION`, overhead 0) is the conservative reading, and one completed turn
  * on the new route pairs honestly again. First call records the route without dropping anything.
  */
@@ -239,9 +275,21 @@ export function setCalibrationRoute(session: Session, routeKey: string): void {
   if (previous === routeKey) return
   calibrationRoute.set(session, routeKey)
   if (previous === undefined) return
+  // Every calibration SAMPLE is route-scoped and goes: the old fit describes the old route.
+  // The pressure FIGURE does not change with it — it is the newest bill, verbatim, and a bill
+  // the old route paid is still the newest request the provider answered. A fold does not
+  // re-point the anchor through here either: the next pre-step re-anchors against whatever
+  // surface then exists, and the pairing gate (billedSeq > anchor.seq) refuses any bill a
+  // fold has shadowed from pairing with the folded surface — measured 2026-12-01: the
+  // freeze-window pairing attempt records nothing.
   requestPairs.delete(session)
   surfaceAtPrevStep.delete(session)
   lastPaired.delete(session)
+  // The fold-quote calibration is route-scoped too: the prefix-cache behavior that decides
+  // a fold's real bill belongs to the provider, so samples from the previous route must not
+  // calibrate this one's column.
+  lastFoldBill.delete(session)
+  pendingFoldQuote.delete(session)
 }
 
 /** Record the newest billed request against the surface estimate of that same moment. */
@@ -255,6 +303,128 @@ export function pairedInflation(session: Session): number | undefined {
   const pair = requestPairs.get(session)
   if (pair === undefined) return undefined
   return Math.min(MAX_TOKENIZER_INFLATION, Math.max(MIN_TOKENIZER_INFLATION, pair.billed / pair.surface))
+}
+
+/**
+ * A fold quote waiting for its bill (A review passb), kept deliberately dumb.
+ *
+ * The engine quotes a fold from surface geometry, and live measurement says that quote
+ * barely predicts the bill (12 fold/bill pairs: billed/quote spread 0.01–4.99, three of
+ * them billed ≈0, five of them quoted MORE than the whole post-fold prompt — which a
+ * marginal re-prefill cannot be). So the quote is kept as exactly what it can honestly
+ * be, an UPPER bound, and the calibration side stores nothing but the raw pair: the quote
+ * we printed and the uncached the next request actually billed. No ratio, no median, no
+ * clobber heuristic — a formula here would be a second number to get wrong, and a model
+ * can check two plain figures but not a derived one.
+ */
+type PendingFoldQuote = { quote: number; foldSeq: number }
+const pendingFoldQuote = new WeakMap<Session, PendingFoldQuote>()
+
+export type FoldBill = { quote: number; billed: number; cached: number; prompt: number }
+const lastFoldBill = new WeakMap<Session, FoldBill>()
+
+/** Stamp the quote of a fold that just landed, dated by the newest seq on the session. */
+export function recordPendingFoldQuote(session: Session, quote: number): void {
+  if (quote <= 0) return
+  pendingFoldQuote.set(session, { quote, foldSeq: lastRecordedSeq(session) })
+}
+
+/**
+ * The uncached / cache-hit split of the newest surface-visible billed row.
+ * `lastRequestUsage` deliberately sums all three components into a whole-prompt figure
+ * for the live/peak display; a fold bill needs the split, because `inputTokens` is the
+ * re-prefill the provider actually charged for this request.
+ */
+export function lastRequestBreakdown(session: Session):
+  { uncached: number; cached: number; prompt: number; seq: number } | undefined {
+  const events = surfaceEventsOf(session) as readonly SessionEvent[]
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!
+    if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
+    const usage = (event.data as { usage?: { inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } }).usage
+    if (usage === undefined) continue
+    const uncached = usage.inputTokens ?? 0
+    const cached = (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+    return { uncached, cached, prompt: uncached + cached, seq: event.seq }
+  }
+  return undefined
+}
+
+/**
+ * One fold, one bill: the first billed row after the fold's seq answers the pending quote
+ * and consumes it, so two folds before any request cannot stack onto one bill. A row at or
+ * before the fold belongs to an earlier request (the an earlier pass/13 forgery class) and is
+ * ignored. What is stored is the pair as observed — both numbers are directly readable in
+ * the usage panel, so a wrong reading is visible rather than buried in a derived factor.
+ */
+export function recordFoldOutcome(session: Session, billedSeq: number, breakdown: { uncached: number; cached: number; prompt: number }): void {
+  const pending = pendingFoldQuote.get(session)
+  if (pending === undefined || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return
+  pendingFoldQuote.delete(session)
+  lastFoldBill.set(session, { quote: pending.quote, billed: breakdown.uncached, cached: breakdown.cached, prompt: breakdown.prompt })
+}
+
+/**
+ * One plain sentence about the last fold bill, shared by every place that prints it so the
+ * copies cannot drift apart, and carrying no derived quantity. A bill with NOTHING reused
+ * is stated as a fact rather than filtered out: that request re-read its whole prompt,
+ * which is the signature of the request head changing (a system-prompt or registry edit),
+ * and the number then belongs to the host rather than to the fold. The reader sees that
+ * instead of being handed an excluded sample.
+ */
+export function foldBillPhrase(session: Session): string {
+  const bill = lastFoldBill.get(session)
+  if (bill === undefined) return ''
+  const shown = (n: number) => n.toLocaleString('en-US')
+  return ` The previous fold was quoted ~${shown(bill.quote)}t and its next request billed ~${shown(bill.billed)}t`
+    + (bill.cached === 0
+      ? ` with NOTHING reused — that request re-read its whole prompt, so its bill is not the fold's.`
+      : ` (its request reused ~${shown(bill.cached)}t).`)
+}
+
+/**
+ * The last fold whose bill the provider has answered, plus how many such pairs this process
+ * has seen. `undefined` before the first answered fold — callers print nothing rather than
+ * inventing a coefficient.
+ */
+export function lastFoldBillOf(session: Session): FoldBill | undefined {
+  return lastFoldBill.get(session)
+}
+
+/**
+ * The factor that turns ONE of our local token estimates into what the provider
+ * actually bills for it. `pairedInflation` is exactly that ratio (billed ÷ the
+ * surface estimate measured with `defaultCountTokens`, the same caliber every
+ * pricing column uses), so a display layer that multiplies by it reports numbers the
+ * model can put into the same arithmetic as `live` / `peak` / `window` — which is what
+ * the fold columns need (an earlier pass P3/P6: a table row priced locally and a live figure
+ * billed by the provider are two different "tokens" in one sentence, and one fold was
+ * showing two different "saved" numbers).
+ *
+ * With no paired sample the factor is `1`: an UNCALIBRATED figure is our own count,
+ * not a guessed 15% haircut. The first completed turn on the route calibrates it.
+ */
+export function billedRatioOf(session: Session): number {
+  return pairedInflation(session) ?? 1
+}
+
+/**
+ * The CALIBER label every printed token figure must carry (an earlier pass G9).
+ *
+ * A `local-est` figure is our own `defaultCountTokens` count with no paired
+ * provider sample — the model must not put it in the same arithmetic as a
+ * billed number. Once a pair exists the figure is the provider-billed count, and
+ * the printed factor says exactly which conversion produced it. Never a guessed
+ * haircut: an uncalibrated label says "estimate", it does not silently inflate.
+ */
+export function caliberLabelOf(session: Session): string {
+  const ratio = pairedInflation(session)
+  return ratio === undefined ? 'local-est' : `provider-est (x${ratio.toFixed(2)})`
+}
+
+/** Convert ONE local estimate into the printed billed count (an earlier pass P3). */
+export function billedTokens(tokens: number, ratio: number): number {
+  return Math.round(tokens * ratio)
 }
 
 /**

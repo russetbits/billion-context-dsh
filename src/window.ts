@@ -17,7 +17,7 @@
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 
-/** Fallback window when auto-detection is unavailable. Same default as acp-kernel's `defaultConfig`. */
+/** Fallback window when auto-detection is unavailable. Same default as the kernel's `defaultConfig`. */
 export const DEFAULT_CONTEXT_WINDOW = 128000
 
 /** The effective context window plus where it came from. */
@@ -57,6 +57,35 @@ export interface AcpWindow {
    * when the host discloses it and it is smaller than the raw window.
    */
   readonly outputReserved?: number
+  /**
+   * Tokens the HOST backend reserves for its own summary round on top of the
+   * output reservation, and the window fraction it triggers at. Set only when a
+   * host pressure ceiling was applied (see `src/host-pressure.ts`); together
+   * with `rawLimit` they spell the arithmetic that produced `limit`, so
+   * `/acp-prune status` can show why the denominator is what it is.
+   */
+  readonly hostHeadroom?: number
+  readonly hostThresholdRatio?: number
+  /**
+   * `'provider'` = read off the mounted host backend (exact); `'mirror'` = the
+   * host's own defaults, because nothing readable was mounted. A `'mirror'`
+   * ceiling is an assumption, and the status line says so.
+   */
+  readonly hostPressureSource?: 'provider' | 'mirror'
+  /**
+   * True when the ceiling came from the host's `thresholdRatio` rather than
+   * from the headroom arithmetic — the display distinction that tells an
+   * operator whether lowering their output cap or the host's headroom is the
+   * lever that moves this number.
+   */
+  readonly hostCeilingByRatio?: boolean
+  /**
+   * Why there is (or is not) a host ceiling — one sentence naming the provider
+   * object the lookup found. Only the status panel reads it; it exists because a
+   * silent fallback left no way to tell "ACP answers 'compaction' on this plane"
+   * apart from "the host backend is in a realm we cannot see".
+   */
+  readonly hostPressureDiag?: string
 }
 
 /** Human label for an AcpWindow's source (used by /acp-prune status). */
@@ -149,7 +178,7 @@ export function liveRoute(agent: Agent): { provider: string; model: string } | n
 export function routeFor(agent: Agent): { provider: string; model: string } {
   const live = liveRoute(agent)
   // `options` optional-chained: `routeFor` now runs inside `agent/pre-step` (the calibration
-  // route key, round-14 review Q8a) where this function's contract is that it never throws, and a
+  // route key, a review passa) where this function's contract is that it never throws, and a
   // detached or host-lite agent without an options snapshot must degrade to the empty route
   // instead of crashing the step.
   return {

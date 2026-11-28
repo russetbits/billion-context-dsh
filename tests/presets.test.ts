@@ -14,16 +14,17 @@ import { appendTurn, appendUser } from './helpers.ts'
 
 // --- Table integrity -------------------------------------------------------
 
-test('presets: every tier obeys the kernel invariant min <= max <= emergency, within (0,1)', () => {
+test('presets: every tier obeys the surviving kernel invariant max <= emergency, within (0,1)', () => {
   for (const name of PRESET_NAMES) {
     const p = PRESETS[name]
-    assert.ok(p.nudgeMinContextLimitPct > 0 && p.nudgeMinContextLimitPct < 1, `${name}: min in (0,1)`)
+    // The change floor is a MOVEMENT fraction, not a level: it has no ordering to
+    // assert against the other two, but it must still be a usable fraction.
+    assert.ok(p.nudgeChangeFloorPct > 0 && p.nudgeChangeFloorPct <= 1, `${name}: change floor in (0,1]`)
     assert.ok(p.nudgeMaxContextLimitPct > 0 && p.nudgeMaxContextLimitPct < 1, `${name}: max in (0,1)`)
     assert.ok(p.nudgeEmergencyThresholdPct > 0 && p.nudgeEmergencyThresholdPct < 1, `${name}: emergency in (0,1)`)
     // The kernel only *warns* about a reversed window (`validateConfig` never rejects a
     // config), so a preset must never ship an invalid row AND the engine's own merge
     // must not be able to produce one.
-    assert.ok(p.nudgeMinContextLimitPct <= p.nudgeMaxContextLimitPct, `${name}: min <= max`)
     assert.ok(p.nudgeMaxContextLimitPct <= p.nudgeEmergencyThresholdPct, `${name}: max <= emergency`)
   }
 })
@@ -34,7 +35,7 @@ test('presets: tiers form a monotonic spectrum (each step toward "aggressive" lo
   for (let i = 1; i < PRESET_NAMES.length; i += 1) {
     const earlier = PRESETS[PRESET_NAMES[i - 1]!]
     const later = PRESETS[PRESET_NAMES[i]!]
-    assert.ok(later.nudgeMinContextLimitPct < earlier.nudgeMinContextLimitPct, `min drops ${PRESET_NAMES[i - 1]} -> ${PRESET_NAMES[i]}`)
+    assert.ok(later.nudgeChangeFloorPct < earlier.nudgeChangeFloorPct, `change floor drops ${PRESET_NAMES[i - 1]} -> ${PRESET_NAMES[i]}`)
     assert.ok(later.nudgeMaxContextLimitPct < earlier.nudgeMaxContextLimitPct, `max drops ${PRESET_NAMES[i - 1]} -> ${PRESET_NAMES[i]}`)
     assert.ok(later.nudgeEmergencyThresholdPct < earlier.nudgeEmergencyThresholdPct, `emergency drops ${PRESET_NAMES[i - 1]} -> ${PRESET_NAMES[i]}`)
   }
@@ -45,13 +46,13 @@ test('presets: every tier pins its exact three thresholds (the README table is a
   // (e.g. aggressive.min 0.30 -> 0.35), yet the README documents these numbers as
   // the feature's contract for users tuning a deployment. Pin all fifteen literally.
   assert.deepEqual(
-    PRESET_NAMES.map((name) => [name, PRESETS[name].nudgeMinContextLimitPct, PRESETS[name].nudgeMaxContextLimitPct, PRESETS[name].nudgeEmergencyThresholdPct]),
+    PRESET_NAMES.map((name) => [name, PRESETS[name].nudgeChangeFloorPct, PRESETS[name].nudgeMaxContextLimitPct, PRESETS[name].nudgeEmergencyThresholdPct]),
     [
-      ['preserve', 0.55, 0.78, 0.93],
-      ['relaxed', 0.5, 0.75, 0.9],
-      ['balanced', 0.45, 0.7, 0.85],
-      ['efficient', 0.4, 0.6, 0.78],
-      ['aggressive', 0.3, 0.5, 0.7],
+      ['preserve', 0.2, 0.78, 0.93],
+      ['relaxed', 0.15, 0.75, 0.9],
+      ['balanced', 0.1, 0.7, 0.85],
+      ['efficient', 0.08, 0.6, 0.78],
+      ['aggressive', 0.05, 0.5, 0.7],
     ],
   )
 })
@@ -64,14 +65,14 @@ test('presets: PRESET_NAMES covers exactly the five PRESETS keys, in documented 
 
 test('presets: balanced reproduces the current out-of-the-box engine defaults exactly', () => {
   // Choosing "balanced" must be a no-op relative to today's defaults: kernel
-  // min 0.45, engine max 0.70, engine emergency 0.85.
-  assert.equal(PRESETS.balanced.nudgeMinContextLimitPct, 0.45)
+  // change floor 0.10, engine max 0.70, engine emergency 0.85.
+  assert.equal(PRESETS.balanced.nudgeChangeFloorPct, 0.1)
   assert.equal(PRESETS.balanced.nudgeMaxContextLimitPct, 0.7)
   assert.equal(PRESETS.balanced.nudgeEmergencyThresholdPct, 0.85)
   const defaults = resolveAcpConfig({})
   assert.equal(defaults.nudgeMaxContextLimitPct, 0.7)
   assert.equal(defaults.nudgeEmergencyThresholdPct, 0.85)
-  assert.equal(defaults.nudgeMinContextLimitPct, undefined) // kernel 0.45 applies downstream
+  assert.equal(defaults.nudgeChangeFloorPct, undefined) // kernel 0.10 applies downstream
 })
 
 // --- Name guard + resolver -------------------------------------------------
@@ -108,7 +109,7 @@ test('presets: resolvePreset returns the matching tier and throws on unknown nam
 test('config: a preset fills all three nudge thresholds when none are set explicitly', () => {
   const resolved = resolveAcpConfig({ preset: 'aggressive' })
   const p = PRESETS.aggressive
-  assert.equal(resolved.nudgeMinContextLimitPct, p.nudgeMinContextLimitPct)
+  assert.equal(resolved.nudgeChangeFloorPct, p.nudgeChangeFloorPct)
   assert.equal(resolved.nudgeMaxContextLimitPct, p.nudgeMaxContextLimitPct)
   assert.equal(resolved.nudgeEmergencyThresholdPct, p.nudgeEmergencyThresholdPct)
   // Non-threshold knobs are untouched by a preset.
@@ -120,14 +121,14 @@ test('config: explicit threshold wins over the preset (precedence explicit > pre
   const resolved = resolveAcpConfig({ preset: 'aggressive', nudgeMaxContextLimitPct: 0.6 })
   assert.equal(resolved.nudgeMaxContextLimitPct, 0.6, 'explicit max overrides the preset')
   // The other two still come from the preset.
-  assert.equal(resolved.nudgeMinContextLimitPct, PRESETS.aggressive.nudgeMinContextLimitPct)
+  assert.equal(resolved.nudgeChangeFloorPct, PRESETS.aggressive.nudgeChangeFloorPct)
   assert.equal(resolved.nudgeEmergencyThresholdPct, PRESETS.aggressive.nudgeEmergencyThresholdPct)
 })
 
 test('config: a partial override on top of a preset keeps the rest of the preset', () => {
   const resolved = resolveAcpConfig({ preset: 'efficient', nudgeEmergencyThresholdPct: 0.95 })
   assert.equal(resolved.nudgeEmergencyThresholdPct, 0.95)
-  assert.equal(resolved.nudgeMinContextLimitPct, PRESETS.efficient.nudgeMinContextLimitPct)
+  assert.equal(resolved.nudgeChangeFloorPct, PRESETS.efficient.nudgeChangeFloorPct)
   assert.equal(resolved.nudgeMaxContextLimitPct, PRESETS.efficient.nudgeMaxContextLimitPct)
 })
 
@@ -150,12 +151,18 @@ test('config: an unknown preset fails engine CONSTRUCTION, not the first turn', 
 
 test('config: an explicit override that inverts a preset window fails at construction', () => {
   // The kernel tolerates this: validateConfig only console.warns ("Thresholds may
-  // not fire correctly"). Left alone, `preset: 'preserve'` (min 0.55) + max 0.5
-  // ships a window whose over-limit line sits under the emergency line, so the
-  // emergency path fires first and the tier does not mean what it says.
+  // not fire correctly"). Left alone, `preset: 'preserve'` (emergency 0.93) + max 0.95
+  // ships a window whose over-limit line sits ABOVE the emergency line, so the emergency
+  // copy lands before the tier's own line and the tier does not mean what it says.
   assert.throws(
-    () => resolveAcpConfig({ preset: 'preserve', nudgeMaxContextLimitPct: 0.5 }),
-    /nudge thresholds are inverted \(min 0\.55 \/ max 0\.5 \/ emergency 0\.93\) — nudgeMinContextLimitPct must be <= nudgeMaxContextLimitPct/,
+    () => resolveAcpConfig({ preset: 'preserve', nudgeMaxContextLimitPct: 0.95 }),
+    /nudge thresholds are inverted \(changeFloor 0\.2 \/ max 0\.95 \/ emergency 0\.93\) — nudgeMaxContextLimitPct must be <= nudgeEmergencyThresholdPct/,
+  )
+  // The change floor has no ordering partner, but a non-fraction is still a typo worth
+  // failing loudly on — 0 would make every step a nudge, a negative one nothing.
+  assert.throws(
+    () => resolveAcpConfig({ preset: 'preserve', nudgeChangeFloorPct: 0 }),
+    /nudge thresholds are invalid \(changeFloor 0 \/ max 0\.78 \/ emergency 0\.93\) — nudgeChangeFloorPct must be a fraction in \(0, 1\]/,
   )
   // The same override at or above min still resolves (a preset is a starting point).
   assert.equal(resolveAcpConfig({ preset: 'preserve', nudgeMaxContextLimitPct: 0.6 }).nudgeMaxContextLimitPct, 0.6)
@@ -166,7 +173,7 @@ test('config: omitting the preset leaves today\'s behavior byte-for-byte intact'
   assert.equal(plain.preset, undefined)
   assert.equal(plain.nudgeMaxContextLimitPct, 0.7)
   assert.equal(plain.nudgeEmergencyThresholdPct, 0.85)
-  assert.equal(plain.nudgeMinContextLimitPct, undefined)
+  assert.equal(plain.nudgeChangeFloorPct, undefined)
   // Explicit thresholds with no preset are unaffected by the preset machinery.
   const explicit = resolveAcpConfig({ nudgeMaxContextLimitPct: 0.55, nudgeEmergencyThresholdPct: 0.8 })
   assert.equal(explicit.nudgeMaxContextLimitPct, 0.55)
@@ -180,15 +187,15 @@ test('config: the preset-resolved thresholds reach kernelConfigFor unchanged', (
   const resolved = resolveAcpConfig({ preset: 'efficient', modelContextLimit: 128000 })
   const kernelConfig = kernelConfigFor({
     modelContextLimit: 128000,
-    nudgeMinContextLimitPct: resolved.nudgeMinContextLimitPct,
+    nudgeChangeFloorPct: resolved.nudgeChangeFloorPct,
     nudgeMaxContextLimitPct: resolved.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: resolved.nudgeEmergencyThresholdPct,
   })
-  assert.equal(kernelConfig.nudge.minContextLimitPct, PRESETS.efficient.nudgeMinContextLimitPct)
+  assert.equal(kernelConfig.nudge.changeFloorPct, PRESETS.efficient.nudgeChangeFloorPct)
   assert.equal(kernelConfig.nudge.maxContextLimitPct, PRESETS.efficient.nudgeMaxContextLimitPct)
   assert.equal(kernelConfig.nudge.emergencyThresholdPct, PRESETS.efficient.nudgeEmergencyThresholdPct)
   // Unrelated kernel knobs keep their defaults (a preset touches only the three pcts).
-  assert.equal(kernelConfig.nudge.growthRatio, defaultConfig(128000).nudge.growthRatio)
+  assert.equal(kernelConfig.compress.minCompressRange, defaultConfig(128000).compress.minCompressRange)
 })
 
 test('config: a same-name key in coreOverrides.nudge outranks the preset (documented last merge)', () => {
@@ -224,12 +231,12 @@ test('config: a composed preset fills the LIVE settings snapshot, not just this.
   for (const name of PRESET_NAMES) {
     const engine = new AcpCompactionEngine(new Context(), { preset: name })
     const p = PRESETS[name]
-    assert.equal(engine.config.nudgeMinContextLimitPct, p.nudgeMinContextLimitPct, `${name}: config min`)
-    assert.equal(engine.env.nudgeMinContextLimitPct, p.nudgeMinContextLimitPct, `${name}: env min`)
+    assert.equal(engine.config.nudgeChangeFloorPct, p.nudgeChangeFloorPct, `${name}: config min`)
+    assert.equal(engine.env.nudgeChangeFloorPct, p.nudgeChangeFloorPct, `${name}: env min`)
     assert.equal(engine.env.nudgeMaxContextLimitPct, p.nudgeMaxContextLimitPct, `${name}: env max`)
     assert.equal(engine.env.nudgeEmergencyThresholdPct, p.nudgeEmergencyThresholdPct, `${name}: env emergency`)
     const nudge = kernelConfigFor(engine.env).nudge
-    assert.equal(nudge.minContextLimitPct, p.nudgeMinContextLimitPct, `${name}: kernel min`)
+    assert.equal(nudge.changeFloorPct, p.nudgeChangeFloorPct, `${name}: kernel change floor`)
     assert.equal(nudge.maxContextLimitPct, p.nudgeMaxContextLimitPct, `${name}: kernel max`)
     assert.equal(nudge.emergencyThresholdPct, p.nudgeEmergencyThresholdPct, `${name}: kernel emergency`)
   }
@@ -244,13 +251,13 @@ test('config: an explicit threshold on top of a preset wins in the LIVE snapshot
   // The two keys the operator did NOT write still come from the preset — under
   // the regression they fell through to the engine defaults instead (min
   // undefined→kernel 0.45, emergency 0.85).
-  assert.equal(engine.env.nudgeMinContextLimitPct, PRESETS.aggressive.nudgeMinContextLimitPct)
+  assert.equal(engine.env.nudgeChangeFloorPct, PRESETS.aggressive.nudgeChangeFloorPct)
   assert.equal(engine.env.nudgeEmergencyThresholdPct, PRESETS.aggressive.nudgeEmergencyThresholdPct)
 })
 
 test('config: without a preset the live snapshot keeps today defaults exactly (no behavior drift)', () => {
   const engine = new AcpCompactionEngine(new Context(), {})
-  assert.equal(engine.env.nudgeMinContextLimitPct, undefined)
+  assert.equal(engine.env.nudgeChangeFloorPct, undefined)
   assert.equal(engine.env.nudgeMaxContextLimitPct, 0.7)
   assert.equal(engine.env.nudgeEmergencyThresholdPct, 0.85)
   const nudge = kernelConfigFor(engine.env).nudge
@@ -280,34 +287,31 @@ function nudgeEnvFor(preset?: PresetName) {
     kernel: createCore({}) as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 300000,
-    nudgeMinContextLimitPct: resolved.nudgeMinContextLimitPct,
+    nudgeChangeFloorPct: resolved.nudgeChangeFloorPct,
     nudgeMaxContextLimitPct: resolved.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: resolved.nudgeEmergencyThresholdPct,
     preset,
   }
 }
 
-test('config: a lower tier lowers the over-limit line — efficient fires where balanced stays quiet', () => {
-  // At ~61% usage: below the balanced max 0.70 line but above the efficient max
-  // 0.60 line — that gap is the difference this test isolates.
-  //
-  // A FRESH nudge state cannot observe the line at all: since kernel 0.0.54 a
-  // first-sight mass-ready state (never shown, no baseline) fires immediately
-  // whenever usage >= minContextLimitPct, and 61% clears every tier's min
-  // (balanced 0.45, efficient 0.40). So each env is warmed with one call whose
-  // result is discarded; the over-limit line decides the call after it.
-  const balancedEnv = nudgeEnvFor('balanced')
-  const balancedAgent = fakeAgent(midSession())
-  buildNudge(balancedAgent, balancedEnv, new Map<string, number>(), new Map())
-  const quiet = buildNudge(balancedAgent, balancedEnv, new Map<string, number>(), new Map())
-  assert.equal(quiet, null, 'balanced (max 0.70) does not fire at ~61% usage')
-
-  const efficientEnv = nudgeEnvFor('efficient')
-  const efficientAgent = fakeAgent(midSession())
-  buildNudge(efficientAgent, efficientEnv, new Map<string, number>(), new Map())
-  const loud = buildNudge(efficientAgent, efficientEnv, new Map<string, number>(), new Map())
-  assert.ok(loud !== null, 'efficient (max 0.60) fires the over-limit nudge at ~61% usage')
-  assert.equal(loud!.emergency, false, '61% is above max but below the emergency line')
+test('config: a lower tier lowers the movement line — efficient fires where balanced stays quiet', () => {
+  // The one need signal is movement: the nudge fires when |billed − record| reaches
+  // `modelContextLimit × changeFloorPct`, so the tiers differ ONLY in that fraction
+  // (300000 window: efficient 0.08 → 24000t, balanced 0.10 → 30000t). A fresh state has
+  // record 0, so the first call always injects and stamps the record; the second call on
+  // an unchanged surface must stay silent; then one insert of 24100 tokens crosses
+  // efficient's floor and nothing more.
+  const steps = (env: ReturnType<typeof nudgeEnvFor>) => {
+    const agent = fakeAgent(midSession())
+    const first = buildNudge(agent, env, new Map<string, number>(), new Map())
+    assert.ok(first !== null, 'a session with no record yet always gets told its size')
+    const stillQuiet = buildNudge(agent, env, new Map<string, number>(), new Map())
+    assert.equal(stillQuiet, null, 'nothing moved since the nudge — stay silent')
+    appendUser(agent.session, 'x'.repeat(4 * 24100))
+    return buildNudge(agent, env, new Map<string, number>(), new Map())
+  }
+  assert.ok(steps(nudgeEnvFor('efficient')) !== null, '24100t of movement crosses efficient\'s 24000t floor')
+  assert.equal(steps(nudgeEnvFor('balanced')), null, 'the same movement stays under balanced\'s 30000t floor')
 })
 
 // --- Display: /acp-prune status names the tier ------------------------------------
@@ -329,7 +333,7 @@ test('config: /acp-prune status names the preset with the thresholds it resolved
   // kernelConfigFor anyway.
   assert.match(
     text,
-    /\n {2}preset: efficient \(trim more often — favors low token usage over keeping full history\) \[min 40% · max 60% · emergency 78%\]/,
+    /\n {2}preset: efficient \(trim more often — favors low token usage over keeping full history\) \[move 8% · max 60% · emergency 78%]/,
   )
 })
 
@@ -354,6 +358,6 @@ test('config: /acp-prune status preset line mirrors a same-name key in coreOverr
   const text = (result as { text: string }).text
   assert.match(
     text,
-    /\n {2}preset: efficient \(trim more often — favors low token usage over keeping full history\) \[min 40% · max 95% · emergency 78%\]/,
+    /\n {2}preset: efficient \(trim more often — favors low token usage over keeping full history\) \[move 8% · max 95% · emergency 78%]/,
   )
 })

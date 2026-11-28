@@ -35,12 +35,29 @@ export interface NudgePrompts {
   tier: string
   /** 上下文分解。占位符:{system} {tool} {summaries} {code} {text} */
   breakdown: string
-  /** 增长行。占位符:{growth} */
-  growth: string
+  /** 变化行（带符号，正=变长，负=折叠后变短）。占位符:{change} */
+  change: string
   /** 溢出提示。无占位符 */
   tip: string
   /** 压缩后的前缀重读代价。占位符:{uncached} {count} */
   cacheCost: string
+  /**
+   * 宿主剪枝触发线一行。占位符:{ceiling} {raw} {room} {linePct} {leftPct}。
+   * 百分比只有一个口径 = 窗口:`{linePct}` = 触发线 ÷ 窗口,`{leftPct}` = 距触发线还剩的窗口比例。
+   * `{ceiling}` `{raw}` `{room}` 是绝对 token 数,自定义要写数值就取它们——不给出「÷触发线」
+   * 的百分比占位符,因为同句混两种分母会被读成算错(实测「58%(占可用预算)」对界面 31%)。
+  */
+  hostPressure: string
+  /**
+   * 当前上下文长度行(唯一权威值 = 上一步 provider 计费返回的 prompt 长度)。
+   * 占位符:{tokens} {windowPct} {raw}
+  */
+  caliber: string
+  /**
+   * 快照说明行:注入出去的 nudge 是 durable 行,里面的数字**不会**随后续请求刷新。
+   * 不写这句,「58%」看着就像坏了的实时仪表。占位符:{seq}
+   */
+  snapshot: string
 }
 
 export interface RangeTablePrompts {
@@ -111,14 +128,17 @@ export interface ResolvedPrompts {
 
 /** 每槽允许的占位符名集合(构建期校验用)。 */
 const NUDGE_ALLOWED: { [K in keyof NudgePrompts]: ReadonlySet<string> } = {
-  normal: new Set(['pct', 'philosophy']),
-  emergency: new Set(['pct', 'philosophy']),
+  normal: new Set(['pct', 'philosophy', 'tokens', 'windowPct', 'ceiling', 'raw', 'room', 'change', 'linePct', 'leftPct']),
+  emergency: new Set(['pct', 'philosophy', 'tokens', 'windowPct', 'ceiling', 'raw', 'room', 'change', 'linePct', 'leftPct']),
   guidance: new Set(),
   tier: new Set(['tier', 'count', 'prevTier', 'tokens', 'seqs', 'firstSeq', 'lastSeq']),
   breakdown: new Set(['system', 'tool', 'summaries', 'code', 'text']),
-  growth: new Set(['growth']),
+  change: new Set(['change']),
   tip: new Set(),
   cacheCost: new Set(['uncached', 'count']),
+  hostPressure: new Set(['ceiling', 'raw', 'room', 'linePct', 'leftPct']),
+  caliber: new Set(['tokens', 'windowPct', 'raw']),
+  snapshot: new Set(['seq']),
 }
 const RANGE_TABLE_ALLOWED: { [K in keyof RangeTablePrompts]: ReadonlySet<string> } = {
   header: new Set(['surface']),
@@ -242,8 +262,8 @@ export function renderSystemPrompt(prompts: ResolvedPrompts): string {
  */
 export const DEFAULT_TOOL_PARAM_TEXTS: Readonly<Record<string, string>> = {
   'compress.arguments': "Tolerated wrapped-arguments form (model-generated); unwrapped in handleCompress. Prefer passing content directly.",
-  'compress.topic': "Fallback topic for entries without their own.",
-  'compress.content': "One or more ranges to compress, each with startSeq/endSeq boundaries (surface seqs) and a dense summary. Required — pass it directly, not wrapped in an arguments key.",
+  'compress.topic': "Fallback topic for entries without their own. When neither the entry nor this names one, the engine labels the block from the summary's first meaningful line, so `acp_status` never fills up with `(no topic)` rows.",
+  'compress.content': "One or more ranges to compress, each with startSeq/endSeq boundaries (surface seqs) and a dense summary — the explicit alternative to `condense`; exactly one of the two must be present at the TOP level, and a wrapped `{ arguments }` payload is unwrapped for you.",
   'compress.startSeq': "First surface seq of the range.",
   'compress.startSeq.text': "Seq as text; a trailing #callId fragment is ignored. A drilldown mN ref (\"m00306\") or a kernel block id (\"b1\", as acp_status lists) is also accepted — a block id resolves to that block's checkpoint seq, which makes the fold a tier 2/3 distillation.",
   'compress.endSeq': "Inclusive last surface seq of the range.",
@@ -252,6 +272,30 @@ export const DEFAULT_TOOL_PARAM_TEXTS: Readonly<Record<string, string>> = {
   'compress.item.topic': "Short label (3-5 words) for this range.",
   'compress.verifiedReadings': "The moment a verification comes back green AND a later step will depend on that result, pass the readings here (e.g. \"closedloop 414/414\", \"t4-write-epoch 6/6\"). They are stored structurally on the block and shown by acp_status and recall({blockId}), so a resumed session does not re-run the suite. Do not pass readings you have not actually run.",
   'compress.force': "Override the working-set floor guard on BOTH paths — an explicit content range whose fold leaves less than foldFloorPct of the window visible, and a condense election. Legitimate only for imminent overflow: a shallow working set is where open-weight accuracy collapses (arXiv 2611.05306 Appendix D).",
+  /**
+   * The condense NOTE body. It used to be absent from this catalogue even though
+   * the schema carried 1800 characters of model-visible instructions — which is
+   * what an operator hit live: they tried `tool.param.compress.condense` and
+   * `…condenseSummary` and both were reported as unknown ids, because the slot
+   * simply did not exist. This is the single most instruction-dense parameter in
+   * the tool, so it must be addressable.
+   */
+  'compress.condense.summary': `The handoff note replacing the elected stretch. The only hard floor is a NON-EMPTY note — there is no length minimum or skeleton gate; the real limit is its WEIGHT (≤35% of the folded span), and a note far above that is truncated to its head. Fill in this skeleton — replace every <…>, do NOT paste the placeholders:
+## Task
+<verbatim or near-verbatim copy of the task this stretch served — the user's own wording, not a retelling>
+## Now
+<what you are doing right now, why, and the immediate next step>; done when <concrete criterion>
+## Plan
+- <the decomposition of that task, and what counts as complete — when it is bigger than one step>
+## Pointers
+- <file:line / seq / blockId / path + the one fact a resumed session must not re-derive>
+  - ALSO carry VERBATIM any user-supplied value a later step must use as-is (credentials, ids, addresses, keys): none can be reconstructed, and dropping one forces the user to repeat it.
+## Verification
+- <what you ran, what passed, what failed + the workaround>
+## Dead ends
+- <tried X, failed because Y — so nobody retries it>
+This is a BRIEF FOR THE WORK AHEAD, not a narrative of what happened: pick the facts a resumed session would otherwise re-derive and drop the running commentary.
+Information beats brevity: preserve exact file paths, commands, error strings, identifiers, numeric values and decisions WITH their rationale — the host's own auto-compaction ships with no size budget at all. ## Task and ## Now are required in practice; Pointers, Verification and Dead ends are the fields a resumed session re-derives most expensively — write them even when short. A note far over the typical size is truncated to its head (skeleton headings survive); a missing heading is only named in the result — the fold LANDS anyway, so a note never needs rewriting.`,
   'compress.condense.topic': "Short label (3-5 words) for the folded block.",
   'compress.condense.force': "Fold even though it leaves less than the working-set floor visible (foldFloorPct of the window). Only for imminent overflow: a shallow working set is where open-weight models lose accuracy.",
   'compress.condense.verifiedReadings': "Readings that came back green and a later step will rely on (e.g. \"closedloop 414/414\"). Stored on the block so a resumed session does not re-run them.",
@@ -286,17 +330,36 @@ export const DEFAULT_PROMPTS: ResolvedPrompts = {
     emergency: '⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.',
     guidance: HOW_TO_COMPRESS_RULES,
     tier: 'Tier {tier}: {count} tier-{prevTier} block(s) distillable ({tokens} tokens) — distill them by compressing their checkpoint seq(s) [seqs {seqs}] as one range: compress({ content: [{ startSeq: {firstSeq}, endSeq: {lastSeq}, summary }] }).',
-    breakdown: 'Context breakdown: {system}K system | {tool}K tool | {summaries}K summaries | {code}K code | {text}K text',
-    growth: '+{growth}K since last nudge',
-    tip: '💡 One call is enough: compress({ condense: { summary } }) lets the engine pick the span (folds the OLDEST consumed PREFIX — one block per span: the first carries the full note, later blocks carry a pointer), and compress({ content: [{ startSeq, endSeq, summary }, …] }) batches explicit ranges — content must be an ARRAY (a plain-string content is rejected).',
-    cacheCost: 'Since last compress: +{uncached} uncached input tokens billed ({count} compress(es) so far) — a replace re-prefills everything the prompt carries AFTER the rewrite point ONCE, so fold rarely, in bulk, and no earlier than the consumed span forces.',
+    breakdown: 'Context breakdown (estimate, ≠ billed prompt): {system}K system | {tool}K tool | {summaries}K summaries | {code}K code | {text}K text',
+    // The ±Δ is the pacing GATE, not copy the model acts on: the number it names is
+    // invisible to the model anyway (it is measured against the value stamped at the last
+    // injection, which never appears on the surface), so printing it made the model
+    // reason about a quantity it cannot verify. Kept as an empty slot so a host override
+    // can re-add it by name.
+    change: '',
+    tip: '💡 Default: compress({ condense: { summary } }) — lets the engine pick the span (the oldest eligible prefix). An exact span: compress({ content: [{ startSeq, endSeq, summary }] }); pass a LIST of them to batch several spans in one call.',
+    cacheCost: 'Since last compress: +{uncached} uncached input tokens billed ({count} compress(es) so far) — a replace re-reads everything AFTER the rewrite point, AT MOST once (a warm cache bills less), so fold rarely, in bulk, and no earlier than the consumed span forces.',
+    /**
+     * The host's trigger line, printed alongside the usage percentage. Without
+     * it, aligning the percentage to the host's UI (raw window as denominator)
+     * would hide the one number that decides whether this session gets folded by
+     * the host backend instead of by the model.
+     */
+    hostPressure: 'Host pruning line: {linePct}% of the window, {leftPct}% of the window left to it.',
+    /**
+     * The same token count on both denominators, spelled out: the host UI divides
+     * by the raw window, the engine divides by the trigger line. Printing only
+     * one of them is what made a live session read its own pressure as a bug.
+     */
+    caliber: 'Context: {tokens}t ({windowPct}% of the {raw}t window).',
+    snapshot: 'Figures are the billed prompt at injection time; they do not refresh in place.',
   },
   rangeTable: {
     header: 'Surface: {surface}',
-    title: 'Ranges ({count}, cheapest rewrite point first — condense always folds the OLDEST eligible prefix, so write your note for that stretch):',
-    line: '  - seq {start}..{end} \u00b7 {count}msg ~{tokens}t tool{toolPct}%{media} \u00b7 fold ~{foldCost} \u00b7 payback {payback}{tools}',
-    plan: 'Best batch here: {rows} row(s) in ONE call → ~{reclaim}t less on every later request, one re-prefill of ~{fold}t — pays back in {payback} req. The fold column prices each row ALONE; the batch pays one re-prefill for all of them.',
-    footer: 'fold = re-prefilling every token AFTER the rewrite point, paid ONCE; batch rows into ONE call. A fold that removes an injected instruction copy or the skill catalog pays the host\'s RE-INJECTED copy too — it lands after the rewrite point, so that part is not a saving (a condense naming such a span reports it). DEFAULT MOVE: compress({ condense: { summary } }) — the engine folds the oldest eligible prefix (one block per span — the first carries the full note, later blocks carry a pointer), so you never hand-assemble boundaries.\nUse compress({ content: [{ startSeq, endSeq, summary }] }) only for an exact span or several disjoint ones; stale seqs mean re-run acp_status. A row marked N spilled has its bytes on a FILE — folding it loses nothing; a row marked below floor strands the working set — fold a row that STILL LEAVES the floor. Only fold spans you have fully consumed: carry their open TODOs and artifact paths into the summary, or leave them live.',
+    title: 'Ranges ({count}, latest rewrite point first — folding a later row re-reads less; condense folds the OLDEST eligible prefix):',
+    line: '  - seq {start}..{end} \u00b7 {count}msg ~{tokens}t tool{toolPct}%{media}{tools}',
+    plan: 'Best batch here: {rows} row(s) in ONE call → ~{reclaim}t less on every later request; one fold pays the re-prefill once for the whole batch.',
+    footer: 'A fold re-prefills every token AFTER its rewrite point, once — priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed — carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor — a "below floor" row strands the working set. Folding late is worse: at the host\'s 0.8× line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.',
   },
   tools: {
     compress: 'Replace older conversation ranges with dense summaries you write. Seqs are SURFACE references (the acp_status "Surface:" row or the nudge table); a drilldown row ref (mN) is auto-mapped, and a block ref (bN) used as a boundary DISTILLS that block (tier 2/3).\n'
@@ -310,14 +373,14 @@ export const DEFAULT_PROMPTS: ResolvedPrompts = {
       + 'dead-end: turn dead-end exploration into a conclusion (what was tried, why it failed, the next step) — not a blow-by-blow\n'
       + 'only-record: keep the summary the ONLY record: self-contained, so a later reader (or you, after a recall) can continue without the original\n'
       + 'verifiedReadings: readings that came back green and a later step depends on (e.g. ["closedloop 414/414"]) — stored on the block, so a resumed session does not re-run the suite\n'
-      + 'cost: a fold re-prefills every token AFTER its rewrite point ONCE, so fold the LATEST consumed stretch and batch spans you would fold anyway — folding small spans one at a time pays one re-prefill each. Never fold what the current step still uses or will need to cite verbatim.\n'
+      + 'cost: a fold re-reads every token AFTER its rewrite point at most once, so fold the LATEST consumed stretch and batch spans you would fold anyway — folding small spans one at a time pays one re-prefill each. Never fold what the current step still uses or will need to cite verbatim.\n'
       + 'Nothing is compressed automatically: this call is the only way a range leaves the surface. A rejected call names exactly what to change — read it instead of guessing.',
     recall: 'Recall content the visible context no longer carries — ONE tool, two mutually exclusive forms. '
       + 'SEARCH: recall({ query: "CONTEXT_WINDOW_EXCEEDED" }) scores the compressed-block summaries, the folded originals AND the still-visible surface, and prints one ref per hit (block bN, a still-visible seq, or the block that owns a folded seq) — when a summary lacks a detail you need (exact values, error strings, decisions, verbatim code), SEARCH the compressed blocks FIRST — never guess or reconstruct from memory, then read only that block to recover the original. '
       + 'READ: recall({ blockId: "b1" }) dumps a block\'s original messages read-only (the bN ref acp_status lists, or a compaction id / prefix from a search hit; large blocks page — pass offset/pageLimit and follow the continue hint, and locate the page you need with a query first), and recall({ seq: 42 }) returns ONE event\'s original text (pass chars to read past the 20000-char cut; works after a fold because the log keeps the bytes). '
       + 'One call is one form: query + blockId/seq in the same call is refused. Examples: recall({ query: "AUTH_TOKEN_TTL" }) · recall({ blockId: "b1", offset: 0, pageLimit: 50 }).',
     acpStatus: 'Context status: overview of the current context — CONTEXT BREAKDOWN (tool/text/summaries token shares of the visible total), COMPRESSED BLOCKS ledger, and the nudge decision. No args = overview. Percentages are shares of the visible content, not the context window. Note: the block refs in COMPRESSED BLOCKS (bN, e.g. b1) work in BOTH tools — recall({ blockId: "bN" }) reads the block, and compress accepts bN as a boundary to DISTILL that block (tier 2/3); plain spans use the Surface: seq range. Drilldown: detail:"compressed" for the per-block list, detail:"visible" for the merged foldable ranges, detail:"messages" for every visible message; no detail = overview. tool narrows to one tool name (detail:"messages" only), sort reorders (size/time/tool; age for compressed), limit caps rows (default 30). Drilldown row refs are kernel ids (mN) — feed them straight to compress as startSeq/endSeq (auto-mapped to the live surface seq); bN also works as a compress boundary (it distills that block), Surface: seqs cover plain spans.',
-    condense: 'Engine-picked fold, mutually exclusive with content. The engine walks EVERY foldable shape of the CURRENT surface (the prefix, an inward cut of the prefix\'s first range, a single range, a multi-span batch folding one wall-free run) and elects the cheapest whose span can carry a note and whose remainder stays above the working-set floor. Walls it never crosses: the newest injected instruction copy of every scope, the newest skill catalog, the active user turn.\n'
+    condense: 'Engine-picked fold, mutually exclusive with content. Write an OBJECT: compress({ condense: { summary } }). A JSON-string payload or leaked `<parameter=…>` markup is read back into these fields, so a malformed envelope costs nothing; a bare `true` is refused, because an election with no note is not a fold. The engine walks EVERY foldable shape of the CURRENT surface (the prefix, an inward cut of the prefix\'s first range, a single range, a multi-span batch folding one wall-free run) and elects the cheapest whose span can carry a note and whose remainder stays above the working-set floor. Walls it never crosses: the newest injected instruction copy of every scope, the newest skill catalog, the active user turn.\n'
       + 'Write a BRIEF FOR THE WORK AHEAD, not a narrative of what happened. "## Task" (the task this stretch served, near-verbatim) and "## Now" (what you are doing right now, why, and the immediate next step) are load-bearing: a note without them turns one fold into a re-run of the work it replaced. "## Plan", "## Pointers", "## Verification" and "## Dead ends" are advisory but cheap — information beats brevity: carry file paths, commands, error strings, identifiers and exact values VERBATIM and drop the running commentary (a lost fact costs a full re-derivation, far more than the tokens it saves).\n'
       + 'The reader is you after the fold, with zero prior memory: write so that reader can act. Before sending, reread the note as if you had amnesia — if the next step cannot continue from it alone, fill the gap now (one rewrite is cheaper than a post-hoc recall).\n'
       + 'Fold at a phase close (conclusion settled, artifacts on disk, open TODOs explicit). If window pressure forces a fold mid-work, dump the unfinished work to a file first and point at it in the note. Mark uncertain items unverified: a note is carried forward by later distills as FACT, so an error amplifies every tier.\n'
@@ -384,8 +447,9 @@ artifacts on disk, TODOs explicit); folding mid-work is sometimes forced by wind
 pressure — then dump unfinished work to workspace files FIRST and point the note at
 them (what each file covers, what is missing). Mark uncertain items unverified: later
 distills carry the note forward as fact, and errors amplify through distillation.
-Price: the next request re-prefills every token AFTER the
-rewrite point ONCE, so WHERE the rewrite lands is the lever — a fold near the tail
+Price: the next request re-reads every token AFTER the
+rewrite point AT MOST once — a printed fold figure is an UPPER bound (a warm cache
+bills less, sometimes nothing), so WHERE the rewrite lands is the lever — a fold near the tail
 barely re-reads anything, one near the head re-reads almost everything, and three
 small folds pay that re-prefill three times. Prefer the LATEST consumed stretch, fold
 in bulk, and not at all when nothing consumed is worth reclaiming.

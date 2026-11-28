@@ -69,7 +69,7 @@ test('the sweep is idempotent and leaves real turns alone', () => {
 test('a nudge between a tool call and its result no longer deletes the pair', () => {
   // Rule 8 used to treat any row between the call and its result as a broken pair
   // and prune BOTH ends. A nudge we injected there is our own garbage: the sweep
-  // must drop the nudge and keep the real tool result (round-8 Q3, ship-blocking).
+  // must drop the nudge and keep the real tool result (a review pass, ship-blocking).
   const session = buildShortTextSession(4)
   appendToolCall(session, 'do the thing', 'c1', 2, 1)
   appendNudge(session, longText('pressure table injected mid-step', 10))
@@ -112,7 +112,7 @@ test('a foreign result between a call and its result is still detected', () => {
   // The adjacency loop must check EVERY node between a call and its result. Stepping
   // over the node after a nudge stopped the scan at the nudge, so a foreign result in the
   // middle went unchecked, the pair read as adjacent, and the unserialisable shape
-  // stayed on the surface (round-9 review, Gemini finding 1).
+  // stayed on the surface (a review pass, Gemini finding 1).
   const session = Session.create('nudge-foreign-result')
   const last = (): number => session.surface.nodes[session.surface.nodes.length - 1]!
   appendTurn(session, 1)

@@ -312,7 +312,7 @@ test('M6: filterSettingsEntry keeps only the six settings keys', () => {
   const entry = {
     modelContextLimit: 200000,
     autoModelContextLimit: false,
-    nudgeMinContextLimitPct: 0.5,
+    nudgeChangeFloorPct: 0.5,
     nudgeMaxContextLimitPct: 0.72,
     nudgeEmergencyThresholdPct: 0.9,
     autoNudge: false,
@@ -326,7 +326,7 @@ test('M6: filterSettingsEntry keeps only the six settings keys', () => {
   assert.deepEqual(filterSettingsEntry(entry), {
     modelContextLimit: 200000,
     autoModelContextLimit: false,
-    nudgeMinContextLimitPct: 0.5,
+    nudgeChangeFloorPct: 0.5,
     nudgeMaxContextLimitPct: 0.72,
     nudgeEmergencyThresholdPct: 0.9,
     autoNudge: false,
@@ -340,7 +340,7 @@ test('M6: engine defaults mirror SETTING_DEFAULTS (untouched settings reproduce 
   assert.equal(defaults.nudgeMaxContextLimitPct, SETTING_DEFAULTS.nudgeMaxContextLimitPct)
   assert.equal(defaults.nudgeEmergencyThresholdPct, SETTING_DEFAULTS.nudgeEmergencyThresholdPct)
   assert.equal(defaults.modelContextLimit, undefined)
-  assert.equal(defaults.nudgeMinContextLimitPct, undefined)
+  assert.equal(defaults.nudgeChangeFloorPct, undefined)
 })
 
 test('M6: schema defaults equal engine defaults at runtime', () => {
@@ -348,7 +348,7 @@ test('M6: schema defaults equal engine defaults at runtime', () => {
   // no own property for them), so compare per key instead of whole objects.
   const viaSchema = AcpSettingsSchema({})
   const viaEngine = resolveAcpSettings({})
-  for (const key of ['modelContextLimit', 'autoModelContextLimit', 'nudgeMinContextLimitPct', 'nudgeMaxContextLimitPct', 'nudgeEmergencyThresholdPct', 'autoNudge'] as const) {
+  for (const key of ['modelContextLimit', 'autoModelContextLimit', 'nudgeChangeFloorPct', 'nudgeMaxContextLimitPct', 'nudgeEmergencyThresholdPct', 'autoNudge'] as const) {
     assert.equal(viaSchema[key], viaEngine[key], `key ${key} resolves identically`)
   }
 })
@@ -395,9 +395,11 @@ test('M6: describeSettingsChange flags window cache, nudge dedup, and order warn
   assert.equal(describeSettingsChange(off, base).clearNudgeDedup, true)
   assert.equal(describeSettingsChange(base, off).clearNudgeDedup, false)
   // Order anomalies warn (accept, never reject).
-  effect = describeSettingsChange(base, { ...base, nudgeMinContextLimitPct: 0.8, nudgeMaxContextLimitPct: 0.7 })
+  // The movement floor is meaningless outside a fraction; there is no min/max ordering
+  // left to invert now that the occupancy floor is gone.
+  effect = describeSettingsChange(base, { ...base, nudgeChangeFloorPct: 0 })
   assert.equal(effect.warnings.length, 1)
-  assert.match(effect.warnings[0]!, /lower bound never engages/)
+  assert.match(effect.warnings[0]!, /nudgeChangeFloorPct \(0\) is not a fraction/)
   effect = describeSettingsChange(base, { ...base, nudgeMaxContextLimitPct: 0.9 })
   assert.equal(effect.warnings.length, 1)
   assert.match(effect.warnings[0]!, /emergency tier loses its headroom/)
@@ -719,7 +721,7 @@ test('M6: static Config schema exposes exactly the six knobs, all volatile, no d
   assert.deepEqual(Object.keys(AcpPluginConfigSchema.dict), [
     'modelContextLimit',
     'autoModelContextLimit',
-    'nudgeMinContextLimitPct',
+    'nudgeChangeFloorPct',
     'nudgeMaxContextLimitPct',
     'nudgeEmergencyThresholdPct',
     'autoNudge',
@@ -749,14 +751,14 @@ test('M6: static Config schema exposes exactly the six knobs, all volatile, no d
 test('M6: forms host — a SettingsForms write commits into the volatile refs and hot-applies on the next read (issue #193)', async () => {
   const minRef = makeVolatileRef(0.5)
   const maxRef = makeVolatileRef(0.7)
-  const knobs = { nudgeMinContextLimitPct: minRef, nudgeMaxContextLimitPct: maxRef }
+  const knobs = { nudgeChangeFloorPct: minRef, nudgeMaxContextLimitPct: maxRef }
   const root = new Context()
   await root.plugin(FormsSettingsService, knobs)
   const forms = root.get('settings') as FormsSettingsService
   assert.ok(!('installSection' in forms), 'fixture mirrors the forms line: no installSection method')
   const logs: Message[] = []
   const { fiber, engine } = await mountEngine(root, {
-    nudgeMinContextLimitPct: minRef,
+    nudgeChangeFloorPct: minRef,
     nudgeMaxContextLimitPct: maxRef,
     autoNudge: false,
   }, (ctx) => {
@@ -764,7 +766,7 @@ test('M6: forms host — a SettingsForms write commits into the volatile refs an
   })
   try {
     // The constructor unwrapped the refs for the one-shot config snapshot...
-    assert.equal(engine.config.nudgeMinContextLimitPct, 0.5)
+    assert.equal(engine.config.nudgeChangeFloorPct, 0.5)
     assert.equal(engine.config.nudgeMaxContextLimitPct, 0.7)
     // ...and the command surface captured the forms service (not degraded).
     assert.equal(engine.env.settingsCommand?.available, true)
@@ -776,7 +778,7 @@ test('M6: forms host — a SettingsForms write commits into the volatile refs an
     await forms.update(ACP_SETTINGS_NAMESPACE, { nudgeMaxContextLimitPct: 0.62 })
     assert.equal(maxRef.get(), 0.62, 'the write landed in the shared ref cell')
     assert.equal(engine.env.nudgeMaxContextLimitPct, 0.62, 'a forms write must hot-apply through the refs')
-    assert.equal(engine.env.nudgeMinContextLimitPct, 0.5, 'untouched knobs keep their composed values')
+    assert.equal(engine.env.nudgeChangeFloorPct, 0.5, 'untouched knobs keep their composed values')
     // A step still runs the resync driver over an in-order change: it must be
     // silent (no spurious warn) and leave the values untouched.
     await root.waterfall(
@@ -797,14 +799,14 @@ test('M6: forms host — /acp-prune config round-trips with revision tracking (i
   const minRef = makeVolatileRef(undefined)
   const maxRef = makeVolatileRef(0.5)
   const root = new Context()
-  await root.plugin(FormsSettingsService, { nudgeMinContextLimitPct: minRef, nudgeMaxContextLimitPct: maxRef })
+  await root.plugin(FormsSettingsService, { nudgeChangeFloorPct: minRef, nudgeMaxContextLimitPct: maxRef })
   const { fiber, engine } = await mountEngine(root, {
-    nudgeMinContextLimitPct: minRef,
+    nudgeChangeFloorPct: minRef,
     nudgeMaxContextLimitPct: maxRef,
     autoNudge: false,
   })
   try {
-    const setResult = await runAcp(engine.env, 'config set nudgeMinContextLimitPct 0.3')
+    const setResult = await runAcp(engine.env, 'config set nudgeChangeFloorPct 0.3')
     assert.equal(minRef.get(), 0.3, 'the write landed in the shared ref cell')
     assert.match(setResult, /✓/)
     const descriptor = engine.env.settingsCommand?.describe()
@@ -816,10 +818,10 @@ test('M6: forms host — /acp-prune config round-trips with revision tracking (i
       { agent: fakeAgent(buildTextSession(2)) } as never,
       async () => ({ kind: 'enter', messages: [] }) as never,
     )
-    assert.equal(engine.env.nudgeMinContextLimitPct, 0.3)
+    assert.equal(engine.env.nudgeChangeFloorPct, 0.3)
     const listText = await runAcp(engine.env, 'config')
-    assert.match(listText, /nudgeMinContextLimitPct\s+0\.3\s+user/)
-    const resetResult = await runAcp(engine.env, 'config reset nudgeMinContextLimitPct')
+    assert.match(listText, /nudgeChangeFloorPct\s+0\.3\s+user/)
+    const resetResult = await runAcp(engine.env, 'config reset nudgeChangeFloorPct')
     assert.match(resetResult, /✓/)
     assert.equal(minRef.get(), undefined, 'reset drops back to the engine default')
   } finally {
@@ -831,27 +833,27 @@ test('M6: forms host — a stale revision raises SettingsConflictError (issue #1
   const minRef = makeVolatileRef(0.4)
   const maxRef = makeVolatileRef(0.6)
   const root = new Context()
-  await root.plugin(FormsSettingsService, { nudgeMinContextLimitPct: minRef, nudgeMaxContextLimitPct: maxRef })
+  await root.plugin(FormsSettingsService, { nudgeChangeFloorPct: minRef, nudgeMaxContextLimitPct: maxRef })
   const { fiber } = await mountEngine(root, {
-    nudgeMinContextLimitPct: minRef,
+    nudgeChangeFloorPct: minRef,
     nudgeMaxContextLimitPct: maxRef,
     autoNudge: false,
   })
   try {
     const forms = root.get('settings') as FormsSettingsService
     // Two writers race: the first write wins and bumps the revision...
-    await forms.update(ACP_SETTINGS_NAMESPACE, { nudgeMinContextLimitPct: 0.45 })
+    await forms.update(ACP_SETTINGS_NAMESPACE, { nudgeChangeFloorPct: 0.45 })
     // ...so a second writer holding the OLD token is rejected before any byte
     // lands. (The engine's own command surface refreshes its token before each
     // write, so single-writer flows never hit this — only an external stale
     // token does; the surface maps the error to guidance text.)
     await assert.rejects(
-      forms.update(ACP_SETTINGS_NAMESPACE, { nudgeMinContextLimitPct: 0.42 }, 0),
+      forms.update(ACP_SETTINGS_NAMESPACE, { nudgeChangeFloorPct: 0.42 }, 0),
       (error: unknown) => error instanceof SettingsConflictError && error.code === 'SETTINGS_CONFLICT',
     )
     assert.equal(minRef.get(), 0.45, 'the losing writer did not clobber the value')
     // A fresh token succeeds.
-    await forms.update(ACP_SETTINGS_NAMESPACE, { nudgeMinContextLimitPct: 0.42 }, 1)
+    await forms.update(ACP_SETTINGS_NAMESPACE, { nudgeChangeFloorPct: 0.42 }, 1)
     assert.equal(minRef.get(), 0.42)
   } finally {
     await fiber.dispose()
@@ -862,21 +864,22 @@ test('M6: forms host — an out-of-order pair still warns exactly once via the p
   const minRef = makeVolatileRef(0.5)
   const maxRef = makeVolatileRef(0.7)
   const root = new Context()
-  await root.plugin(FormsSettingsService, { nudgeMinContextLimitPct: minRef, nudgeMaxContextLimitPct: maxRef })
+  await root.plugin(FormsSettingsService, { nudgeChangeFloorPct: minRef, nudgeMaxContextLimitPct: maxRef })
   const logs: Message[] = []
   const { fiber, engine } = await mountEngine(root, {
-    nudgeMinContextLimitPct: minRef,
+    nudgeChangeFloorPct: minRef,
     nudgeMaxContextLimitPct: maxRef,
     autoNudge: false,
   }, (ctx) => {
     ctx.logger.exporter({ levels: { default: 3 }, export: (message) => { logs.push(message) } })
   })
   try {
-    // Commit an out-of-order pair through the forms seam: each value passes
-    // the schema (both inside [0,1]) but describeSettingsChange flags the ordering.
+    // Commit an invalid pair through the forms seam: the schema accepts 0 (a number in
+    // [0,1]), but the movement floor must be a fraction in (0,1] — describeSettingsChange
+    // flags it, and the engine accepts the write rather than rejecting it.
     await (root.get('settings') as FormsSettingsService).update(
       ACP_SETTINGS_NAMESPACE,
-      { nudgeMinContextLimitPct: 0.9, nudgeMaxContextLimitPct: 0.4 },
+      { nudgeChangeFloorPct: 0, nudgeMaxContextLimitPct: 0.4 },
     )
     // A forms write commits into the volatile refs and emits NO event this
     // engine receives, so nothing re-reads it until a step runs: no change
@@ -891,9 +894,9 @@ test('M6: forms host — an out-of-order pair still warns exactly once via the p
     )
     const warns = logs.filter((m) => m.type === 'warn')
     assert.equal(warns.length, 1, 'the order-anomaly warning fired exactly once, via the pre-step driver')
-    assert.match(String(warns[0]!.args[0]), /nudgeMinContextLimitPct \(0\.9\) >= nudgeMaxContextLimitPct \(0\.4\)/)
+    assert.match(String(warns[0]!.args[0]), /nudgeChangeFloorPct \(0\) is not a fraction in \(0, 1\]/)
     // The committed values are visible on the live surface for the rest of the session.
-    assert.equal(engine.env.nudgeMinContextLimitPct, 0.9)
+    assert.equal(engine.env.nudgeChangeFloorPct, 0)
     assert.equal(engine.env.nudgeMaxContextLimitPct, 0.4)
   } finally {
     await fiber.dispose()
@@ -915,12 +918,12 @@ test('M6: a composed preset seeds the base layer AND the live reads (issue #176)
     // snapshot (that would over-attribute untouched keys as composed) and not
     // the empty raw-row subset (the bug: schema defaults won over the preset).
     assert.deepEqual(engine.env.settingsCommand?.describe()?.base, {
-      nudgeMinContextLimitPct: 0.3,
+      nudgeChangeFloorPct: 0.3,
       nudgeMaxContextLimitPct: 0.5,
       nudgeEmergencyThresholdPct: 0.7,
     })
     // And every kernel-facing read sees them — env getters and kernelConfigFor.
-    assert.equal(engine.env.nudgeMinContextLimitPct, 0.3)
+    assert.equal(engine.env.nudgeChangeFloorPct, 0.3)
     assert.equal(engine.env.nudgeMaxContextLimitPct, 0.5)
     assert.equal(engine.env.nudgeEmergencyThresholdPct, 0.7)
     assert.equal(kernelConfigFor(engine.env).nudge.maxContextLimitPct, 0.5)
@@ -930,7 +933,7 @@ test('M6: a composed preset seeds the base layer AND the live reads (issue #176)
     await flushRounds()
     assert.equal(engine.env.nudgeMaxContextLimitPct, 0.55)
     // ...and the other two keys stay at their preset values.
-    assert.equal(engine.env.nudgeMinContextLimitPct, 0.3)
+    assert.equal(engine.env.nudgeChangeFloorPct, 0.3)
     assert.equal(engine.env.nudgeEmergencyThresholdPct, 0.7)
   } finally {
     await fiber.dispose()
@@ -949,7 +952,7 @@ test('M6: an explicit composition value beats the composed preset', async () => 
   try {
     assert.equal(engine.env.nudgeMaxContextLimitPct, 0.55)
     // The other two threshold keys stay at their preset values.
-    assert.equal(engine.env.nudgeMinContextLimitPct, 0.3)
+    assert.equal(engine.env.nudgeChangeFloorPct, 0.05)
     assert.equal(engine.env.nudgeEmergencyThresholdPct, 0.7)
   } finally {
     await fiber.dispose()

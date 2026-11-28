@@ -623,7 +623,7 @@ test('M5: hideCompressToolPair removes the compress call/result from the invalid
   const session = Session.create('compress-pair')
   appendTurn(session, 1)
   appendUser(session, longText('old', 0))                       // seq 1
-  appendToolCall(session, 'compressing history', 'call-acp')    // seq 2 (the compress tool call)
+  appendToolCall(session, 'compressing history', 'call-acp', 1, 1, 'compress') // seq 2 (the compress tool call)
   // The compress tool runs mid-turn: its durable summary node is inserted
   // before the current tool/result, producing [summary, compress-call, result].
   runCompactionTransaction(session, {
@@ -715,7 +715,7 @@ test('M5: deferCompressPairHide lands the hide on the microtask queue', async ()
   const session = Session.create('deferred-hide')
   appendTurn(session, 1)
   appendUser(session, longText('old', 0))                    // seq 1
-  appendToolCall(session, 'compressing history', 'call-acp') // seq 2
+  appendToolCall(session, 'compressing history', 'call-acp', 1, 1, 'compress') // seq 2
   // The compress tool runs mid-turn: its durable summary node is inserted
   // before the current tool/result, producing [summary, compress-call, result].
   runCompactionTransaction(session, {

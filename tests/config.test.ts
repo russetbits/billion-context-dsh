@@ -11,16 +11,16 @@ import { AcpStateStore } from '../src/state.ts'
 import { resolveAcpConfig } from '../src/index.ts'
 import { buildTextSession, appendTurn, appendUser } from './helpers.ts'
 
-test('config: defaults equal the kernel (and billion-context-pi) defaults', () => {
-  const input: KernelConfigInput = { modelContextLimit: 128000 }
-  const config = kernelConfigFor(input)
+test('config: defaults equal the kernel defaults', () => {
+  const config = kernelConfigFor({ modelContextLimit: 128000 } as KernelConfigInput)
   const kernel = defaultConfig(128000)
-  assert.equal(config.nudge.minContextLimitPct, kernel.nudge.minContextLimitPct)
+  assert.equal(config.nudge.changeFloorPct, kernel.nudge.changeFloorPct)
   assert.equal(config.nudge.maxContextLimitPct, kernel.nudge.maxContextLimitPct)
   assert.equal(config.nudge.emergencyThresholdPct, kernel.nudge.emergencyThresholdPct)
-  assert.equal(config.nudge.growthRatio, kernel.nudge.growthRatio)
-  // These are the values billion-context-pi ships (kernel defaults, unmodified).
-  assert.equal(config.nudge.minContextLimitPct, 0.45)
+  // The kernel line this fork ships: one movement floor as a fraction of the window,
+  // the over-limit label, and the emergency line. There is no occupancy FLOOR any more —
+  // `minContextLimitPct` was deleted, because a percentage is not a need signal.
+  assert.equal(config.nudge.changeFloorPct, 0.1)
   assert.equal(config.nudge.maxContextLimitPct, 0.75)
   assert.equal(config.nudge.emergencyThresholdPct, 0.95)
 })
@@ -28,14 +28,13 @@ test('config: defaults equal the kernel (and billion-context-pi) defaults', () =
 test('config: explicit nudge thresholds override without dropping other defaults', () => {
   const config = kernelConfigFor({
     modelContextLimit: 128000,
-    nudgeMinContextLimitPct: 0.2,
+    nudgeChangeFloorPct: 0.2,
     nudgeEmergencyThresholdPct: 0.6,
-  })
-  assert.equal(config.nudge.minContextLimitPct, 0.2)
+  } as never)
+  assert.equal(config.nudge.changeFloorPct, 0.2)
   assert.equal(config.nudge.emergencyThresholdPct, 0.6)
   // Unspecified knobs keep their kernel defaults (merged, not replaced).
   assert.equal(config.nudge.maxContextLimitPct, 0.75)
-  assert.equal(config.nudge.growthRatio, 0.05)
   assert.equal(config.nudge.frequency, 5)
 })
 

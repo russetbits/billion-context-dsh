@@ -20,8 +20,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
+import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
+import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { allLogMessages } from '../src/messages.ts'
@@ -39,8 +42,6 @@ function makeEnv(): ToolEnvironment {
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
-    maxPaybackRequests: null,
-    maxFoldCostTokens: null,
     compressCallIdsToHide: new Set(),
   }
 }
@@ -85,6 +86,39 @@ function segment(session: Session, label: string, seed: number, rows: number, sc
   }
   const nodes = session.surface.nodes.slice(before)
   return { start: nodes[0]!, end: nodes[nodes.length - 1]! }
+}
+
+/**
+ * A host-carried `compaction/summary` exactly as `compaction-basic` leaves it: no
+ * embedded ACP ledger, so the block registry sees an active carrier whose
+ * `kernelBlockId` is absent. Live 2026-11-29: the nudge range table used the oldest
+ * carrier's block id unguarded, so with such a carrier first the line printed
+ * `startSeq: 'null'` — a token the model could not execute.
+ */
+function appendForeignCompaction(session: Session, range: { start: number; end: number }, turn = 1): void {
+  const compactionId = randomUUID()
+  const summary: ContentBlock[] = [{ type: 'text', text: 'Foreign summary of the first stretch (host-written, no block ledger).' }]
+  const shadowed = session.surface.nodes.slice(
+    session.surface.nodes.indexOf(range.start as never),
+    session.surface.nodes.indexOf(range.end as never) + 1,
+  ) as never[]
+  session.append('compaction/start', { compactionId, turn })
+  session.append('compaction/summary', {
+    compactionId,
+    summary,
+    shadowedRange: { start: range.start, end: range.end },
+    shadowedSeqs: shadowed,
+    shadowedTokenCount: 500,
+    provider: 'p',
+    model: 'm',
+    llmStreamCall: { model: 'basic-model' },
+    usage: { inputTokens: 1000, outputTokens: 8 },
+  })
+  session.append('user/message', createUserMessage({ content: summary, source: compactCheckpointSource(compactionId) }), {
+    surfaceOp: { op: 'replace', startSeq: range.start as never, endSeq: range.end as never },
+    sourceEventSeqs: shadowed,
+  })
+  session.append('compaction/end', { compactionId, turn })
 }
 
 async function fold(session: Session, env: ToolEnvironment, range: { start: number; end: number }, callId: string): Promise<string> {
@@ -175,5 +209,104 @@ test('A-4: the distill line rides the FRAGMENTED table (every plain row below th
   const table = rangeTable(session, wholeSurfaceRangeView(session) as never, undefined)
   assert.match(table, /distill: b1\.\./, 'the distill line is present on the fragmented table: ' + table)
   assert.match(table, /compress\(\{ content: \[\{ startSeq: 'b1', endSeq: 'b8'/, 'executable call shape')
+  void env
+})
+
+// ---------------------------------------------------------------- A-5
+test('A-5 (2026-11-29): the distill line never prints a null startSeq when the oldest carrier lacks a block id', async () => {
+  // A host-carried checkpoint is the OLDEST carrier here and has no ACP block
+  // ledger, so its `kernelBlockId` is absent. The old code used that field
+  // unguarded, so the table shipped `startSeq: 'null'` — an unexecutable token
+  // pointing at a span the model never named. The distill line must skip such
+  // carriers and name only blocks that can actually resolve their edges.
+  const session = Session.create('align-null')
+  const env = makeEnv()
+  appendTurn(session, 1)
+  // Append EVERYTHING first, then fold (same rule as blocksPlusTail): folding
+  // mid-build puts the newest rows inside the protected window.
+  const pre = segment(session, 'pre', 100, 2)
+  const works = [segment(session, 'w', 200, 2), segment(session, 'w', 210, 2), segment(session, 'w', 220, 2), segment(session, 'w', 230, 2)]
+  segment(session, 'tail', 300, 3)
+  appendForeignCompaction(session, pre)
+  for (const [index, work] of works.entries()) await fold(session, env, work, 'b' + (index + 1))
+  const foreign = activeCarriers(session).find((entry) => typeof entry.kernelBlockId !== 'string')
+  assert.ok(foreign !== undefined, 'the fixture really has a carrier without a block id')
+  assert.equal(activeCarriers(session)[0]?.summarySeq, foreign?.summarySeq, 'the id-less carrier really is the OLDEST one')
+  const table = rangeTable(session, wholeSurfaceRangeView(session) as never, undefined)
+  assert.doesNotMatch(table, /distill: null\.\./, 'no null leaks into the distill range: ' + table)
+  assert.doesNotMatch(table, /startSeq: 'null'/, 'no unexecutable startSeq token: ' + table)
+  assert.match(table, /distill: b\d+\.\.b\d+/, 'the line still advertises a resolvable distill: ' + table)
+})
+
+// ---------------------------------------------------------------- A-6
+test('A-6 (2026-11-29): the distill endpoints are positional and the checkpoint seqs print ascending', async () => {
+  // One compress call with several ranges applies them back-to-front, so the EARLIER
+  // stretch receives the LATER summary seq: its carrier sits at an earlier surface
+  // position while carrying the higher number. That is exactly what live printed as
+  // `distill: b210..b209 (checkpoint seqs 55538..55534, 3 blocks)` — an executable span
+  // (`resolveSurfaceRange` judges a span by POSITION only) presented as an inverted seq
+  // range. A model reading that will "fix" the inversion by swapping the two ids, and a
+  // positionally reversed span is a throw. The endpoints stay positional; the seq pair
+  // prints ascending and the copy forbids the swap.
+  const session = Session.create('align-pos')
+  const env = makeEnv()
+  appendTurn(session, 1)
+  const front = segment(session, 'front', 100, 2)
+  segment(session, 'gap', 150, 2)
+  const back = segment(session, 'back', 200, 2)
+  // Six tail rows: `back` is the LATER fold, so it must stay clear of the last-5
+  // protected window (the earlier folds of this suite all sit further back already).
+  segment(session, 'tail', 300, 6)
+  // Fold the LATER stretch first so the earlier carrier ends up with the HIGHER seq.
+  await fold(session, env, back, 'align-pos-back')
+  await fold(session, env, front, 'align-pos-front')
+  const nodes = session.surface.nodes as unknown as number[]
+  const carriers = activeCarriers(session)
+    .filter((entry) => typeof entry.kernelBlockId === 'string')
+    .map((entry) => ({
+      id: entry.kernelBlockId as string,
+      seq: entry.summarySeq as number,
+      index: nodes.indexOf(entry.summarySeq as number),
+    }))
+  assert.equal(carriers.length, 2, 'both folds leave a carrier on the surface')
+  assert.ok(
+    carriers.some((a) => carriers.some((b) => a.index < b.index && a.seq > b.seq)),
+    'the fixture really puts a higher seq at an earlier position: ' + JSON.stringify(carriers),
+  )
+  const table = rangeTable(session, wholeSurfaceRangeView(session) as never, undefined)
+  const printed = table.match(/distill: (b\d+)\.\.(b\d+)/)
+  assert.ok(printed, 'the distill line is present: ' + table)
+  const indexById = new Map(carriers.map((carrier) => [carrier.id, carrier.index]))
+  assert.ok(
+    indexById.get(printed[1] as string)! < indexById.get(printed[2] as string)!,
+    `the advertised endpoints are positionally ascending (executable): ${table}`,
+  )
+  const seqPair = table.match(/checkpoint seqs (\d+)\.\.(\d+)/)
+  assert.ok(seqPair, 'the line names the checkpoint seq pair: ' + table)
+  assert.ok(
+    Number(seqPair[1]) < Number(seqPair[2]),
+    `the seq pair never reads as an inverted range: ${table}`,
+  )
+  assert.match(table, /never swap them by seq/, 'the copy forbids the seq-instinct swap: ' + table)
+})
+
+// ---------------------------------------------------------------- A-7
+test('A-7 (2026-11-29): carriers that left the surface are neither barriers nor distill edges', async () => {
+  // A block stays ACTIVE in the ledger while its checkpoint node is off the visible
+  // surface — the host's own backend folding over it, or a pruned row, removes the node
+  // without ever referencing the block as a parent. The old code gated the distill line on
+  // that ledger count, so a surface whose only block-id carriers had all drifted off the
+  // surface selected an empty list and indexed carriers[0] — a TypeError inside the nudge.
+  // The barrier figure had the same flaw: live showed 186 barriers on a 3-carrier surface.
+  const { session, env } = await blocksPlusTail('align-offsurface', 3)
+  const before = activeCarriers(session)
+  assert.equal(before.length, 3, 'the fixture really leaves three carriers on the surface')
+  appendForeignCompaction(session, { start: before[0]!.summarySeq as number, end: before[2]!.summarySeq as number })
+  const nodes = session.surface.nodes as unknown as number[]
+  const stillVisible = before.filter((entry) => nodes.includes(entry.summarySeq as number))
+  assert.equal(stillVisible.length, 0, 'the foreign fold really took every carrier off the surface')
+  const table = rangeTable(session, wholeSurfaceRangeView(session) as never, undefined)
+  assert.doesNotMatch(table, /distill:/, 'no distill span is advertised from off-surface carriers: ' + table)
+  assert.doesNotMatch(table, /obstacle: barriers/, 'the barrier count names only carriers the model can see: ' + table)
   void env
 })

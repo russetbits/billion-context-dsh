@@ -1,5 +1,5 @@
 /**
- * M1 — session-log projection: DSH surface events → acp-kernel CoreMessage.
+ * M1 — session-log projection: DSH surface events → kernel CoreMessage.
  *
  * The ACP kernel is message-array based; DSH is event-log based. This module
  * is the bridge in the direction the engine needs (projectEvent /
@@ -8,7 +8,7 @@
  * Mirrors billion-context-pi's `projectMessage`/`entriesToCoreMessages`
  * against DSH event shapes (see V-verification: SurfaceEventType =
  * 'user/message' | 'assistant/message' | 'tool/result').
- * @module billion-context-pi-dsh/messages
+ * @module billion-context-dsh/messages
  */
 
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
@@ -133,7 +133,7 @@ interface ToolCallBlock {
 /**
  * The tool-call blocks of one assistant content array, in CONTENT order.
  * Shared with the range-edge layer (src/region.ts `anchorsRangeEdge`,
- * src/tools.ts `edgeRefForSeq`): projection order IS this order (projectEvent
+ * src/shared.ts `edgeRefForSeq`): projection order IS this order (projectEvent
  * maps the calls in sequence), so "the node's first/last sub-message id" is
  * derivable from it without re-implementing the filter anywhere else.
  */
@@ -148,6 +148,9 @@ function stringifyArgs(args: unknown): string {
   try {
     return JSON.stringify(args)
   } catch {
+    // A tool call carrying a circular/BigInt payload cannot be serialized; the
+    // projection must still render something, because this runs inside the
+    // message projection and a throw here would take the whole request down.
     return String(args)
   }
 }
@@ -206,17 +209,6 @@ export function buildToolCallIndex(events: readonly SessionEvent[]): ReadonlyMap
 }
 
 /**
- * Project one surface message event into CoreMessage(s).
- *  - user/message      → user text (verbatim content)
- *  - assistant/message → assistant text, or one CoreMessage per tool-call
- *  - tool/result       → tool result (role 'tool'); toolName/toolCallId are
- *                        backfilled from `toolNames` (assistant tool-call
- *                        index) — real DSH events do not carry them at the
- *                        message level. Without an index the result stays
- *                        untagged (`toolName: ''`), never "text".
- * Non-surface events project to nothing.
- */
-/**
  * B1 summary source framing. A compaction summary is MODEL-WRITTEN text, not
  * user words — injected as a user/message with the same standing as real input,
  * which let obligation sentences inside summaries read as user directives and
@@ -224,8 +216,40 @@ export function buildToolCallIndex(events: readonly SessionEvent[]): ReadonlyMap
  * up front. It is applied at creation (src/region.ts writes the framed blocks
  * to BOTH durable writes) and again at projection (below) as an idempotent
  * safety net for legacy blocks written before the feature.
+ *
+ * The wording names the WRITER AS A CATEGORY and rules out an automatic fold
+ * explicitly, and that is not stylistic. The frame is the ONLY copy of the
+ * provenance that outlives the fold: in a live session on 2026-11-29 the
+ * `compress` result text — the one place that said "you just called compress" —
+ * was shadowed into the very block that call created (durable rows 42074 and
+ * 42080 removed by the pair-hiding tombstone, and the re-injected copy at 42082
+ * folded away in a later turn). The next turn read the summary with no author
+ * anywhere in the context and concluded the HOST backend had compacted on its
+ * own, then nearly went looking for a bug that did not exist. "Model-written"
+ * does not survive that gap: it states that a model wrote the text, not that
+ * THIS model wrote it, and a reader with no memory of the call fills the gap by
+ * guessing.
+ *
+ * It does NOT name the reader as the author, which an earlier revision did. Two
+ * reasons, both from the an earlier pass external review: a second-person claim is
+ * unverifiable by a reader with no memory of the fold, so it invites either a
+ * fabricated memory ("I should remember writing this") or the inference that
+ * being the author makes the content trustworthy — the exact opposite of the
+ * "verify obligations" half of the sentence. And it is factually false for a
+ * large class of blocks: `/acp-prune compress <start> <end> <summary>` (src/commands.ts)
+ * writes a summary the OPERATOR typed, through the same `runCompactionTransaction`
+ * write path, and that block was being labeled "summary you wrote yourself via the
+ * compress tool" — wrong about the author and wrong about the tool. Naming the
+ * category keeps the distinction that caused the incident (a human-issued fold is
+ * not a host/backend auto-fold) true for every writer.
+ *
+ * It stays a CONSTANT with no per-block data inside it: the single-frame test
+ * below is a `startsWith`, and the frame sits inside the prompt prefix, so a
+ * dynamic value (a block id or a seq) would break both the de-dup decision and
+ * the byte-stability the e2e wire assertions pin. Per-call anchors belong in the
+ * tool result, which the caller still holds at the moment it needs them.
  */
-export const SUMMARY_FRAME_PREFIX = '[Model-written summary — not user words; verify obligations before relying on them. Compressed \u2014 originals via recall.]'
+export const SUMMARY_FRAME_PREFIX = '[compress-folded summary — model or operator, not an auto/host fold, not user words; verify obligations; originals via recall.]'
 
 /**
  * Frames written by earlier engine versions. Still recognized, because the durable text
@@ -233,6 +257,12 @@ export const SUMMARY_FRAME_PREFIX = '[Model-written summary — not user words; 
  * an old block as unframed and prepend the new frame on top of the old one.
  */
 const LEGACY_FRAME_PREFIXES: readonly string[] = [
+  // The second-person revision (2026-11-29, one day): true for a fold the model
+  // initiated, false for every block `/acp-prune compress` wrote from an operator's
+  // typed summary. Kept recognized so re-projecting one of those blocks never stacks
+  // a second frame on the frame it was created with.
+  '[Summary you wrote yourself via the compress tool — not an automatic fold, and not user words; verify obligations before relying on them. Originals via recall.]',
+  '[Model-written summary — not user words; verify obligations before relying on them. Compressed — originals via recall.]',
   '[Model-written summary — not user words; re-verify any obligations before relying on them]',
 ]
 
@@ -277,12 +307,32 @@ export function isEngineAuthoredSummary(text: string): boolean {
 }
 
 /**
+ * Tool names this engine no longer exposes. `search_context` and `decompress`
+ * were merged into `recall`, but an emergency marker written by a build from
+ * before that merge still says "use search_context or decompress (see
+ * acp_status)" — and that text is durable, so a resumed session shows the model
+ * a sentence instructing it to call tools that do not exist. In native mode the
+ * call fails as `unknown tool`; in code mode the host parses the unknown name as
+ * assistant TEXT, so the failure is invisible (rule 21).
+ *
+ * Rewritten at the READ surfaces only (projection and the log-rebuilt ledger),
+ * never in the appended bytes: the log stays the append-only record. And only
+ * for text this engine authored BY CONTENT — a model-written note may legitimately
+ * discuss the retired tools, and the model's words are not ours to rewrite.
+ */
+export function retireToolNamesInEngineText(text: string): string {
+  if (!isEngineWrittenSummary(text)) return text
+  return text
+    .replace(/\b(?:search_context|decompress)\s+or\s+(?:search_context|decompress)\b/g, 'recall')
+    .replace(/\b(?:search_context|decompress)\b/g, 'recall')
+}
+
+/**
  * The block summary the automatic overflow recovery writes. It is the engine's
  * own note — not model-written text, not user words — saying which range was
  * hidden to get the request under the window and where the originals still
  * live (the append-only log: recall rebuilds from it).
- */
-/**
+ *
  * Emergency marker summary. `provenance` is appended when present: a below-floor
  * desperation fold MUST be distinguishable from a legitimate one when someone (or
  * a later heuristic) reads this block — otherwise every floor statistic computed
@@ -342,6 +392,17 @@ export function kernelBlockIdByCompactionId(
   return map
 }
 
+/**
+ * Project one surface message event into CoreMessage(s).
+ *  - user/message      → user text (verbatim content)
+ *  - assistant/message → assistant text, or one CoreMessage per tool-call
+ *  - tool/result       → tool result (role 'tool'); toolName/toolCallId are
+ *                        backfilled from `toolNames` (assistant tool-call
+ *                        index) — real DSH events do not carry them at the
+ *                        message level. Without an index the result stays
+ *                        untagged (`toolName: ''`), never "text".
+ * Non-surface events project to nothing.
+ */
 export function projectEvent(
   event: SessionEvent,
   toolNames?: ReadonlyMap<string, string>,
@@ -353,7 +414,7 @@ export function projectEvent(
       // B1: frame compaction summaries at projection too (idempotent — creation-time
       // framing already covers new blocks; this catches legacy blocks whose nodes
       // were written before the feature existed).
-      const text = isCheckpointNode(event) ? withSummaryFramePrefix(raw) : raw
+      const text = isCheckpointNode(event) ? withSummaryFramePrefix(retireToolNamesInEngineText(raw)) : raw
       if (text.length === 0) return []
       const compactionId = isCheckpointNode(event) ? checkpointCompactionIdOf(event) : null
       const summaryOfBlockId = compactionId === null ? undefined : kernelBlockIds?.get(compactionId)
@@ -511,13 +572,13 @@ const SPILL_KEY = /^(?:stdout|stderr)?[Ss]pillPaths?$/
  * result) and `/tmp/dsh-subprocess-XXXX/…` (the raw stdout/stderr log).
  *
  * The host renders a spill as PROSE on its hottest tools, and there that is the ONLY form:
- * `dsh-tool-bash/lib/index.js:144` and `dsh-tool-pwsh/lib/index.js:150` append
+ * `@deepseek-ai/dsh-tool-bash` and `@deepseek-ai/dsh-tool-pwsh` append
  * `[output truncated; full output: <path>]`, and the harness omission notice (its wording comes
- * from `dsh-spill-policy/lib/index.js:9` `LOCATION`) appends
+ * from `@deepseek-ai/dsh-spill-policy`'s exported `LOCATION` constant) appends
  * `(Omitted <N> bytes. Full formatted result stored at: <path>. Use read …)`. Measured
  * 2026-11-15 on the live host: the two largest bash stdouts of that session (3 MB each)
  * carried BOTH sentences and no JSON key at all, so the key probe below marked zero rows — every row the
- * prompt tells the model to fold first stayed unmarked (round-15 review Q1).
+ * prompt tells the model to fold first stayed unmarked (a review pass).
  *
  * Two gates keep a row that merely QUOTES the notice from being marked (grep over the host's own
  * source, `cat` of a spill file): the prose scan runs only on `tool/result` events, and the path
@@ -528,7 +589,7 @@ const SPILL_PROSE_DIR = /^\/[^\s)\]"'`]*\/dsh-(?:spill|subprocess)-[^/\s)\]"'`�
 
 function collectSpillProse(text: string, out: Set<string>): void {
   // `]` is excluded too: a path followed by another bracketed marker with no space would
-  // otherwise be eaten by the greedy class (round-16 review Q3.2).
+  // otherwise be eaten by the greedy class (a review pass.2).
   for (const match of text.matchAll(/\[output truncated; full output: (\/[^\s)\]"'`]+)\]/g)) {
     if (SPILL_PROSE_DIR.test(match[1]!)) out.add(match[1]!)
   }
@@ -537,7 +598,7 @@ function collectSpillProse(text: string, out: Set<string>): void {
   // host actually writes (`<id>-stdout.log`, `<id>-bash.txt`) does two jobs: it stops before the
   // advice instead of swallowing its trailing period, and it refuses a path cut short at a `)` — a
   // bare `[^\s)]+` capture reads `/tmp/dsh-spill-1/odd).txt` as `/tmp/dsh-spill-1/odd`, which passes
-  // the directory test and marks the row for a file that was never written (round-17 review Q6).
+  // the directory test and marks the row for a file that was never written (a review pass).
   for (const match of text.matchAll(/\(Omitted \d+ bytes\. Full formatted result stored at: (\/[^\s()]+?\.(?:log|txt))[^)]*\)/g)) {
     const path = match[1]!
     if (SPILL_PROSE_DIR.test(path)) out.add(path)
@@ -567,7 +628,7 @@ function collectSpillPaths(node: unknown, out: Set<string>, depth: number, fromT
   if (typeof node === 'string') {
     // Cheap gate first: a 3 MB tool result with no spill must not run two regex scans over the
     // whole string. Every prose form this host writes contains `/dsh-` in its path, so the
-    // substring test cannot hide a real mark (round-16 review Q3.3).
+    // substring test cannot hide a real mark (a review pass.3).
     if (fromToolResult && node.includes('/dsh-')) collectSpillProse(node, out)
     // Tool outputs reach the log as JSON TEXT. The substring test ('pillPath'
     // matches spillPath / stdoutSpillPath / stderrSpillPath) keeps this cheap:
@@ -580,25 +641,25 @@ function collectSpillPaths(node: unknown, out: Set<string>, depth: number, fromT
     // never were. The honest marker is the JSON KEY shape: a quoted key followed
     // by a colon. A decorated wrapper ("[stderr]\n{…}", the pre-0.2.0 host
     // shape) carries that key too, so a wrapper is accepted only when a document is
-    // actually delimited by braces inside the text (round-10 review S3).
+    // actually delimited by braces inside the text (a review pass S3).
     const trimmed = node.trimStart()
     // A DOCUMENT is a `{…}` object or a `[…]` ARRAY. A bare `startsWith('[')` also
     // admitted the decorated pre-0.2.0 shape (`"[stderr]\n{…}"`) as a document, which
     // skipped the delimited-brace and key-shape checks entirely — prose that merely
     // quotes the key after a `[stderr]` header then got marked as a real spill
-    // (round-11 review Q3.2). An array document has its JSON right after the bracket;
+    // (a review pass.2). An array document has its JSON right after the bracket;
     // a decorated header has a word (`[stderr]`, `[stdout]`) and falls to the wrapper
     // branch, where the braces and the key shape must both hold.
     const isDocument = trimmed.startsWith('{') || /^\[\s*[{\[]/.test(trimmed)
     const brace = isDocument ? 0 : trimmed.indexOf('{')
-    // A tool output that merely QUOTES the field must not count (round-10 review S3):
+    // A tool output that merely QUOTES the field must not count (a review pass S3):
     // grep over this plugin’s own source, a spill manifest listing, or an echoed earlier
     // result all carry the key shape, and the row would then claim bytes are on FILE that
     // were never spilled — the model folds real in-context content away on that promise.
     // Accept a decorated wrapper (the pre-0.2.0 host shape, "[stderr]\n{…}") only when a
     // JSON document is actually delimited inside the text. The KEY test is
     // case-INSENSITIVE: stdoutSpillPath/stderrSpillPath carry an uppercase S, and a
-    // case-sensitive probe silently drops exactly the decorated host shape (round-11 Q3).
+    // case-sensitive probe silently drops exactly the decorated host shape (a review pass).
     if (!isDocument) {
       const close = trimmed.lastIndexOf('}')
       if (brace < 0 || close <= brace) return
@@ -616,7 +677,7 @@ function collectSpillPaths(node: unknown, out: Set<string>, depth: number, fromT
     if (parsed !== null) {
       // Keep the tool-result flag: a JSON body whose VALUE carries the prose notice (the host
       // escapes the newlines inside a string field) must still reach the prose scan after
-      // parsing (round-16 review Q3.1).
+      // parsing (a review pass.1).
       collectSpillPaths(parsed, out, depth + 1, fromToolResult)
       return
     }
@@ -625,7 +686,7 @@ function collectSpillPaths(node: unknown, out: Set<string>, depth: number, fromT
     // of the text, NOT to the last `}`: a field whose own value contains braces
     // (`"stdout":"fn(){return 1}"`) made the delimited slice stop BEFORE "spillPath", so
     // the parse failed AND the fallback searched a substring that no longer contained the
-    // key — a spill that really happened read as no spill (round-11 review Q3.2). The
+    // key — a spill that really happened read as no spill (a review pass.2). The
     // parse still gets the delimited slice, so prose that merely quotes the key cannot
     // become a document here. A wrapper with NO closing brace is still refused above: an
     // undelimited wrapper cannot prove the bytes went to a file, and a false mark makes
@@ -637,7 +698,7 @@ function collectSpillPaths(node: unknown, out: Set<string>, depth: number, fromT
       if (value.startsWith('/')) out.add(value)
     }
     // A truncated `{ "spillPaths": ["/tmp/…"] }` never parses and the scalar pattern cannot see
-    // inside the array, so the plural form needs its own scan (round-15 review Q2).
+    // inside the array, so the plural form needs its own scan (a review pass).
     for (const match of scan.matchAll(/"(?:stdout|stderr)?[Ss]pillPaths"\s*:\s*\[([^\]]*)/g)) {
       for (const item of match[1]!.matchAll(/"(\/[^"\\]*)"/g)) out.add(item[1]!)
     }
@@ -651,9 +712,10 @@ function collectSpillPaths(node: unknown, out: Set<string>, depth: number, fromT
   for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
     if (SPILL_KEY.test(key)) {
       if (typeof value === 'string' && value !== '') out.add(value)
-      // `spillPaths` is an ARRAY of paths (dsh-jobs-local/lib/index.js:587-602). Recursing into it
+      // `spillPaths` is an ARRAY of paths (`@deepseek-ai/dsh-jobs-local`'s `view(job)` builds it).
+      // Recursing into it
       // loses the parent key, and a bare string element is not evidence of a spill — the key is
-      // what proves the bytes went to a file (round-15 review Q2).
+      // what proves the bytes went to a file (a review pass).
       else if (Array.isArray(value)) {
         for (const item of value) if (typeof item === 'string' && item.startsWith('/')) out.add(item)
       } else collectSpillPaths(value, out, depth + 1, fromToolResult)
@@ -772,6 +834,11 @@ export type SurfaceEventClass = 'real' | 'metadata' | 'checkpoint' | 'instructio
 export const METADATA_PLUGINS: ReadonlySet<string> = new Set([
   'acp-nudge', // nudge echo (src/nudge.ts)
   'billion-context-dsh', // compress-pair replacement stub (src/region.ts)
+  // The host's own per-step time notice, authored by dsh-time-context
+  // (`const name = "time-context"`), so the legacy V3 wrapper and the V4
+  // `plugin:time-context` spelling resolve here too. See EPHEMERAL_SNAPSHOT_KINDS
+  // for why an injected host row is safe to fold.
+  'time-context',
 ])
 
 /**
@@ -808,11 +875,75 @@ const REAL_CONTENT_KINDS: ReadonlySet<string> = new Set([
   'ptc-mode', // deferred tool context (was 'tools-ptc' / 'tools-code-mode')
 ])
 
+/**
+ * Injected host rows that are EPHEMERAL by design: the host re-authors them on
+ * its own schedule and NEVER re-sends them because a copy disappeared, so
+ * folding them cannot start the compress → re-inject loop that makes instruction
+ * rows a barrier (an earlier pass live measurement: 43 `time-context` rows in one
+ * session, every one of them a barrier under the old default, contributing to a
+ * `Fold barriers: 53` surface where the foldable gaps had all fallen under the
+ * election minimum).
+ *
+ * `dsh-time-context` writes `{ kind: 'time-context', form: 'snapshot', sections: [ … ] }`
+ * as a DIRECT kind with no plugin field — it is not in the host's own
+ * `MessageSourceMap`, so neither `HOST_INSTRUCTION_KINDS` nor `REAL_CONTENT_KINDS`
+ * names it and the conservative default made it a wall. Its content is a
+ * timestamp sentence: superseded the moment the next step samples a new one.
+ *
+ * Classified `'metadata'`, NOT `'real'`, on purpose: it is not conversation, so it
+ * must not enter the working-set quantity the fold floor is judged against
+ * (a review pass), and `isRealUserTurn` must not let it win the last-user
+ * protection window (the issue #71 bug class).
+ *
+ * The three notice kinds below are the same shape authored by a DIFFERENT
+ * producer, audited against the 0.2.3 host source (host grep for the kind
+ * literal): each is appended ONCE when an event happens, and nothing re-sends it
+ * because a copy disappeared, so folding cannot start the instruction loop —
+ *  - `tool-jobs` (`dsh-tool-jobs` lib: a job-completion notice on the event
+ *    stream; its own bookkeeping matches the appended event's `data.id`, which a
+ *    durable surface fold never deletes),
+ *  - `model-selection` (`dsh-agent` lib: a `[model changed: …]` notice written
+ *    only when the step's route differs from the last request header),
+ *  - `repeat-tool-reminder` (`dsh-repeat-tool-reminder` lib: emitted on
+ *    `tools/post-execute` when a repeated-call run crosses a threshold, keyed to
+ *    the run, not to the presence of an earlier reminder row).
+ * All three are synthetic notices, so they are excluded from the working set and
+ * from user-turn protection exactly like `time-context`.
+ */
+const EPHEMERAL_SNAPSHOT_KINDS: ReadonlySet<string> = new Set([
+  'time-context',
+  'tool-jobs',
+  'model-selection',
+  'repeat-tool-reminder',
+])
+
 /** Audited relay kinds: not the user speaking, but genuine conversation content. */
 const AUDITED_RELAY_KINDS: ReadonlySet<string> = new Set([
   'subagent-report',
   'subagent-settled',
+  // A message relayed in from another agent (`dsh-subagent` continuation
+  // messages / `dsh-tool-session-control`): real content the model must keep,
+  // but the sender is an agent, not the human — see `isRealUserTurn`.
+  'agent-message',
 ])
+
+/**
+ * Host channels that deliver a genuine instruction to the model as a USER row.
+ * They arrive as `createUserMessage` followups authored ONCE per occurrence
+ * (audited on the 0.2.3 host: `dsh-goal-round-driver` renders the goal-round
+ * prompt with `source: { kind: 'goal', goalId, round }`; `dsh-schedule` delivers
+ * a scheduled reminder / cross-session notice with `source: { kind: 'schedule' }`),
+ * and their owning projections read the RAW event stream (`ctx.on("session/event",
+ * …)`, never the derived surface), so a durable fold cannot corrupt host state.
+ *
+ * They must classify as `real`, not as the conservative `instruction` default:
+ * an un-audited direct kind is BOTH a permanent fold barrier and — worse —
+ * invisible to `isRealUserTurn`, so in a goal-driven or scheduled run the
+ * protected-tail anchor skips the newest instruction the agent is actually
+ * following and lets it be folded away. That is the issue #71 class reversed:
+ * the row is a real user turn, and treating it as policy cost it its protection.
+ */
+const AUDITED_USER_DELIVERY_KINDS: ReadonlySet<string> = new Set(['goal', 'schedule'])
 
 /** Known host policy kinds that must never be folded (safe-listing beyond `plugin`). */
 const HOST_INSTRUCTION_KINDS: ReadonlySet<string> = new Set([
@@ -966,7 +1097,10 @@ export function classifySurfaceEvent(event: SessionEvent): SurfaceEventClass {
   // (issue #185, see above).
   if (typeof kind !== 'string') return isSkillCatalogRow(event) ? 'instruction' : 'real'
   if (HOST_INSTRUCTION_KINDS.has(kind)) return 'instruction'
-  if (REAL_CONTENT_KINDS.has(kind) || AUDITED_RELAY_KINDS.has(kind)) return 'real'
+  // Ephemeral per-step host notices (time-context): foldable metadata, charged
+  // neither to the working set nor to the last-user protection window.
+  if (EPHEMERAL_SNAPSHOT_KINDS.has(kind)) return 'metadata'
+  if (REAL_CONTENT_KINDS.has(kind) || AUDITED_RELAY_KINDS.has(kind) || AUDITED_USER_DELIVERY_KINDS.has(kind)) return 'real'
   // Unaudited direct kind: a future host channel must never silently become
   // compressible content or win user-turn protection (rule 16) — same default
   // as unknown plugin names above.
@@ -997,5 +1131,9 @@ export function isRealUserTurn(event: SessionEvent): boolean {
   if (plugin !== undefined && REAL_CONTENT_PLUGINS.has(plugin)) return false
   const kind = source?.kind
   if (typeof kind === 'string' && REAL_CONTENT_KINDS.has(kind)) return false
-  return kind !== 'subagent-report' && kind !== 'subagent-settled'
+  // Relays are real content but never the human speaking. Goal rounds and
+  // scheduled deliveries ARE instructions the agent is following (they are
+  // followups on the human's behalf), so they win protection — that is the whole
+  // point of classifying them as `real`.
+  return !(typeof kind === 'string' && AUDITED_RELAY_KINDS.has(kind))
 }

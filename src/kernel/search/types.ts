@@ -5,7 +5,7 @@
  *  - Compressed blocks (summary text; ref = "b{id}")
  *  - Historical messages (original text from the append-only session log;
  *    ref = "m{NNNNN}"). These let the model locate detail that compression
- *    turned into a short summary — search to pinpoint, then decompress the
+ *    turned into a short summary — search to pinpoint, then read back the
  *    owning block for the full content.
  *
  * A SearchAlgorithm is a stateless scorer over a unified SearchDoc[]. Roles
@@ -20,7 +20,7 @@ export type MessageRole = "user" | "assistant" | "tool";
 /** A unified searchable document — either a block summary or a message. */
 export interface SearchDoc {
   kind: SearchDocKind;
-  /** Stable ref for decompress: "b3" for a block, "m00350" for a message. */
+  /** Stable ref for the log-read tool: "b3" for a block, "m00350" for a message. */
   ref: string;
   /** Text this doc is scored against (topic+summary for blocks; content for messages). */
   text: string;
@@ -29,7 +29,7 @@ export interface SearchDoc {
   /** Message role (messages only); undefined for blocks. Drives role weighting. */
   role?: MessageRole;
   /** Block owning this doc. For blocks: the block itself. For messages: the block
-   *  that compressed it (so the model knows which block to decompress for detail). */
+   *  that compressed it (so the model knows which block to read back for detail). */
   blockId?: string;
   /** Tier of the owning block (display + grouping). */
   tier?: number;
@@ -74,7 +74,7 @@ export type AnySearchAlgorithm = SearchAlgorithm | AsyncSearchAlgorithm;
 export interface SearchResult {
   /** "block" or "message". */
   kind: SearchDocKind;
-  /** Ref to pass to decompress: "b3" or "m00350". */
+  /** Ref to pass to the log-read tool: "b3" or "m00350". */
   ref: string;
   /** Owning block id (for messages: the block that compressed it). */
   blockId?: string;

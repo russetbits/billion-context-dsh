@@ -1,14 +1,13 @@
 import { searchBlocks, defaultCountTokens, type MessageRole, type SearchDoc } from './kernel/index.ts'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { ToolArgsError, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { unwrapEnvelope } from './compress-args.ts'
 import { ToolEnvironment, TextOutput, requireAgent } from './shared.ts'
-import { DEFAULT_TOOL_PARAM_TEXTS, type ResolvedPrompts } from './prompts.ts'
-import { callHint, type ResolvedCallStyle } from './ptc.ts'
-import { sliceDecompressPage, DEFAULT_DECOMPRESS_PAGE, DEFAULT_DECOMPRESS_PAGE_CHARS, blockIdOfKernelRef, rebuildBlockLedger, expandShadowedSeqs, summarySeqOfKernelBlock, blockRefForSummarySeq, compactionIdsOfKernelBlocks } from './region.ts'
+import { DEFAULT_TOOL_PARAM_TEXTS } from './prompts.ts'
+import { callHint } from './ptc.ts'
+import { sliceDecompressPage, DEFAULT_DECOMPRESS_PAGE, DEFAULT_DECOMPRESS_PAGE_CHARS, blockIdOfKernelRef, rebuildBlockLedger, expandShadowedSeqs } from './region.ts'
 import { eventAtOf, sessionEventsOf } from './session-events.ts'
-import { classifySurfaceEvent, extractEventText, isCheckpointNode, isSkillCatalogRow, toolCallsOf } from './messages.ts'
-import { condenseNoCandidateReason } from './condense-note.ts'
+import { classifySurfaceEvent, extractEventText, isCheckpointNode, isSkillCatalogRow } from './messages.ts'
 
 /**
  * `recall` merges the two ways back into the append-only log into ONE tool:
@@ -75,7 +74,7 @@ function resolveBlockId(session: Session, arg: string): string | null {
   // A canonical `bN` form is NEVER read as a compaction-id prefix. `blockIdOfKernelRef` already
   // refused it (no active block carries that ref), and compaction ids are UUIDs whose leading
   // chars are hex — `b01` is itself a valid UUID prefix, so falling through to the prefix scan
-  // resolved a malformed ref to a real block with probability 1/16^len (round-14 review Q6: the
+  // resolved a malformed ref to a real block with probability 1/16^len (a review pass: the
   // one-off `M3` flake, unreproducible by construction).
   if (/^b\d+$/.test(arg)) return null
   const ledger = rebuildBlockLedger(sessionEventsOf(session))

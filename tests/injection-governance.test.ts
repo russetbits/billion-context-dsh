@@ -17,6 +17,7 @@ import {
   SUMMARY_FRAME_PREFIX,
   extractText,
   isCheckpointNode,
+  isEngineAuthoredSummary,
   projectEvent,
   withSummaryFramePrefix,
 } from '../src/messages.ts'
@@ -37,8 +38,31 @@ const ACP_EXTENSION_FIELDS = [
 test('B1-1 prefix constant and idempotency', () => {
   // Assert the CONTRACT, not the wording: a test that pins the full sentence has to be
   // edited every time the frame is reworded, which pushes maintainers to skip the edit.
-  assert.ok(SUMMARY_FRAME_PREFIX.startsWith('[Model-written summary — not user words'))
+  // What the contract actually requires is that a reader with NO memory of the fold can
+  // still tell a human-issued fold from a host-backend auto-fold — live session
+  // 2026-11-29, where a frame that only said "model-written summary" was read as the
+  // host backend having compacted on its own.
+  assert.ok(SUMMARY_FRAME_PREFIX.startsWith('['), 'the frame is a bracketed header line')
+  assert.ok(
+    /auto|automatic/i.test(SUMMARY_FRAME_PREFIX),
+    'the frame must say the fold was NOT automatic — that is the guess that went wrong',
+  )
+  assert.ok(SUMMARY_FRAME_PREFIX.toLowerCase().includes('not user words'), 'it must deny user provenance')
+  assert.ok(/obligations/i.test(SUMMARY_FRAME_PREFIX), 'obligation-like sentences must be flagged for verification')
   assert.ok(SUMMARY_FRAME_PREFIX.includes('recall'), 'the frame must say the originals survive')
+  // A second-person author claim is banned outright, not merely discouraged. Two
+  // independent reasons from the a review pass: a reader with no memory cannot verify
+  // "you wrote this" and fills the gap with a fabricated memory or with trust in the
+  // content (the opposite of the "verify obligations" clause), and the claim is FALSE for
+  // every block `/acp-prune compress` wrote — those summaries are typed by the operator
+  // and go through the same write path.
+  assert.doesNotMatch(
+    SUMMARY_FRAME_PREFIX,
+    /you wrote yourself|you compressed this|your own compress|wrote this yourself/i,
+    'the frame must not assert the reader wrote it — false for operator-issued folds, unverifiable for everyone',
+  )
+  assert.ok(/model or operator|model, operator|by a model|by the operator/i.test(SUMMARY_FRAME_PREFIX),
+    'it must name the writer as a category that covers both writers')
   const once = withSummaryFramePrefix('## User goal (verbatim)…')
   assert.ok(once.startsWith(SUMMARY_FRAME_PREFIX))
   assert.ok(once.includes('## User goal'))
@@ -95,4 +119,32 @@ test('B1-4 real user frames are never framed', () => {
   const human = [...sessionEventsOf(session)].reverse().find((e) => e.type === 'user/message' && (e.data as { source?: { kind?: string } }).source?.kind === 'user')!
   assert.equal(isCheckpointNode(human), false)
   assert.equal(projectEvent(human)[0]!.text, 'This is the user speaking verbatim', 'user words stay verbatim')
+})
+
+test('B1-5 rewording the frame must not stack a second header onto an old block', () => {
+  // Rewording SUMMARY_FRAME_PREFIX is a DURABLE-FORMAT change: blocks already on disk
+  // keep whatever frame they were created with. If the superseded wording is not still
+  // recognized, the projection net treats such a block as UNFRAMED and prepends the new
+  // header on top of the old one — the stored-vs-projected split rule 18 forbids, and the
+  // reader would see two provenance claims naming two different authors. Every frame this
+  // engine has ever emitted is listed here, so a future reword that forgets the legacy
+  // list turns red instead of quietly re-framing live sessions.
+  const superseded = [
+    '[Model-written summary — not user words; verify obligations before relying on them. Compressed \u2014 originals via recall.]\n## Task\na block written under that frame',
+    '[Model-written summary \u2014 not user words; re-verify any obligations before relying on them]\n## Task\nan even older block',
+  ]
+  for (const stored of superseded) {
+    assert.equal(
+      withSummaryFramePrefix(stored),
+      stored,
+      'a block created under an older frame must project byte-identical, not re-framed',
+    )
+    // The block ledger keys its `bN` namespace on this predicate; an old block that stops
+    // being recognized as ours would fall out of the namespace and be treated as a
+    // foreign backend's summary.
+    assert.ok(
+      isEngineAuthoredSummary(stored),
+      'superseded frames must still count as engine-authored so their blocks keep their bN ids',
+    )
+  }
 })

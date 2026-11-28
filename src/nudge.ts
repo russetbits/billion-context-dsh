@@ -12,6 +12,7 @@ import {
   TIER2_DISTILL_RULES,
   TIER3_CONDENSE_RULES,
   defaultCountTokens,
+  defaultPrompts,
   renderNudgeText,
   type CompressionCore,
   type CompressionState,
@@ -21,12 +22,13 @@ import {
 } from './kernel/index.ts'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from './state.ts'
 import { allLogMessages, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from './messages.ts'
 import {
   MIN_CONDENSE_SPAN_TOKENS,
-  belowWorkingSetFloor,
-  blockRegistry,
+  belowSurfaceFloor,
+  surfaceCarrierEntries,
   buildCompressibleSeqRanges,
   findOpenTurn,
   summarySeqOfKernelBlock,
@@ -37,23 +39,23 @@ import {
   type SeqCompressibleRange,
 } from './region.ts'
 import { mediaPriceViaMeter } from './host-tokens.ts'
-import { costSinceLastCompress, providerUsage, requestOverhead, type ProviderUsage } from './usage.ts'
+import type { HostPressureFacts } from './host-pressure.ts'
+import { billedRatioOf, costSinceLastCompress, lastRequestUsage, providerUsage, type ProviderUsage } from './usage.ts'
+import { rememberRangeQuotes } from './range-quote.ts'
 import { sessionEventsOf } from './session-events.ts'
 import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
 import { DEFAULT_RESOLVED, renderTemplate, type ResolvedPrompts } from './prompts.ts'
 import { PTC_LEAK_CORRECTION, ptcText, type ResolvedCallStyle } from './ptc.ts'
 
 /**
- * B6 nudge 瘦身（2026-09-08 方案 §4 B6）：哲学段与压缩规则段**移出 nudge**——
+ * B6 nudge 瘦身（2026-09-08 方案 §4 B6）：哲学段与压缩规则段**不进 nudge**——
  * 它们已经住在系统提示与工具描述里（各注一次），每拍复读=同一份文本反复计费
  * （本会话实测：nudge 正文 6.1 KB/次 × 3 = 18.4 KB）。nudge 只留「该压缩了 + 压缩哪些」。
  *
- * STOPGAP: this is a labeled host-side workaround (AGENTS.md rule 11), not a
- * long-term design. The four texts below are imported from acp-kernel and are
- * removed from already-rendered nudge text, so the clean fix belongs upstream:
- * an acp-kernel option that renders the nudge without the guidance blocks.
- * Drop stripNudgeGuidance and use that option once it exists. Tracked in
- * docs/dsh-porting-verification.md.
+ * kernel 侧的开关 `renderNudgeText(…, { omitGuidance: true })`（src/kernel/nudge-text.ts）
+ * 让默认路径根本不再拼这些段。这里只守**模板路径**：宿主一旦覆盖任一 `prompts.nudge`
+ * 槽位，整份模板就是我们自己的拼装，其中 `{philosophy}` 之类的占位符仍然被校验器接受
+ * （兼容既有覆盖），所以必须剥掉落进正文的指引段，否则 B6 破功。
  */
 const GUIDANCE_BLOCKS = [COMPRESS_PHILOSOPHY, HOW_TO_COMPRESS_RULES, TIER2_DISTILL_RULES, TIER3_CONDENSE_RULES] as const
 
@@ -90,6 +92,13 @@ export interface NudgeEnvironment extends KernelConfigInput {
   readonly toolCallStyle?: ResolvedCallStyle
   /** Append the one-shot direct-call correction (a leaked XML call was seen). */
   readonly ptcLeakNote?: boolean
+  /**
+   * Where the HOST backend triggers on this session (src/host-pressure.ts). When
+   * present the nudge prints one line naming that ceiling — the usage percentage
+   * is printed against the host's own denominator (the raw window), which alone
+   * would no longer tell the model who folds the session.
+   */
+  readonly hostPressure?: HostPressureFacts
 }
 
 export interface NudgeOutcome {
@@ -101,31 +110,62 @@ export interface NudgeOutcome {
  * Resolve the best available token count for ACP pressure decisions.
  *
  * Priority chain:
- * 1. `sessionProjections.contextPressure.projectedTokens` — matches the UI's
+ * 1. Provider-real prompt length: the newest billed request's
+ *    `inputTokens + cacheReadTokens + cacheWriteTokens` (src/usage.ts
+ *    `lastRequestUsage`), projected forward by the LOCAL movement of the surface since
+ *    the step that produced that request. The billed header is the only number that
+ *    says what the provider actually received, and the context window is measured
+ *    against exactly that — an estimator-grade pressure (any tier below) underprices
+ *    CJK-heavy text, so the |Δ| pacing gate reads roughly half the growth the session
+ *    really carries and the nudge stays silent long past the point where the UI and the
+ *    host backend both see pressure (live 2026-11-29: host UI read 81.6K/31% while the
+ *    kernel reported `|change| 16862 < floor 22500`). The forward projection is left in
+ *    OUR caliber on purpose: a shrink-then-grow surface within one turn must not be
+ *    inflated by the tokenizer ratio that was fitted to the whole prompt (system prompt,
+ *    tool registry and AGENTS.md included), or the change gate fires early.
+ * 2. `sessionProjections.contextPressure.projectedTokens` — the host's own
  *    context-occupancy display (includes fixed overhead: system prompt, tool
- *    definitions, AGENTS.md, etc.). Provider-anchored; reacts to compaction.
- * 2. `tokenMeter.measure(session).surfaceTokens` — heuristic surface-only
+ *    definitions, AGENTS.md, etc.); the fallback while no billed row exists yet.
+ * 3. `tokenMeter.measure(session).surfaceTokens` — heuristic surface-only
  *    estimate (pure conversation messages, no fixed overhead). Falls back
  *    when sessionProjections is unavailable or has no provider anchor yet.
- * 3. `defaultCountTokens` character heuristic — last resort for tests and
+ * 4. `defaultCountTokens` character heuristic — last resort for tests and
  *    minimal hosts that lack the token-meter service.
  */
 export function resolveTokenCount(agent: Agent, coreMessages: CoreMessage[]): number {
-  // 1. Prefer sessionProjections.contextPressure.projectedTokens (matches UI).
+  // 1. Provider-anchored: what the last request really billed, plus our own delta since.
+  const session = agent.session as Session | undefined
+  if (session !== undefined) {
+    const billed = lastRequestUsage(session)
+    if (billed !== undefined && billed.tokens > 0) {
+      // The ONLY pressure figure the nudge ever prints once a bill exists: the provider's own
+      // number, verbatim (rule 2, tightened 2026-12-01). Every mixed figure we tried — bill
+      // plus a locally measured surface movement, bill re-based through a fold marker, the
+      // movement measured from a re-pointed anchor — was a place for the two calibers to
+      // disagree, and each disagreement shipped as a visible lie: a fold that ADDED tokens
+      // (session e5e60ad5, 2026-11-30), a total smaller than its own breakdown (92,656t
+      // against parts summing to 112.8K). The bill is one step behind the current turn by
+      // construction (the nudge renders in the pre-step, before the next request exists) and
+      // that lag is honest: the number IS the last request. The compress tool's own result
+      // reports the fold's effect immediately; the next bill confirms it.
+      return billed.tokens
+    }
+  }
+  // 2. Host projection (the UI number) while nothing has been billed yet.
   const projections = agent.ctx?.get?.('sessionProjections') as
     | { snapshot?: (session: unknown) => { values?: { contextPressure?: { projectedTokens?: number } } } }
     | undefined
   const projected = projections?.snapshot?.(agent.session)?.values?.contextPressure?.projectedTokens
   if (typeof projected === 'number' && projected > 0) return projected
 
-  // 2. Fallback to tokenMeter surfaceTokens (heuristic, no fixed overhead).
+  // 3. Fallback to tokenMeter surfaceTokens (heuristic, no fixed overhead).
   const meter = agent.ctx?.get?.('tokenMeter') as
     | { measure?: (session: unknown) => { surfaceTokens?: number } }
     | undefined
   const surface = meter?.measure?.(agent.session)?.surfaceTokens
   if (typeof surface === 'number' && surface > 0) return surface
 
-  // 3. Last resort: character heuristic.
+  // 4. Last resort: character heuristic.
   return coreMessages.reduce((sum, message) => sum + defaultCountTokens(message.text ?? ''), 0)
 }
 
@@ -142,11 +182,6 @@ function kernelRangeViewOf(nudge: NudgeDecision, state: CompressionState): Kerne
 }
 
 /**
- * Range-row suffix naming the image/file blocks a span carries, so the model
- * does not read "~0 tokens" as "nothing to reclaim" for a picture-heavy span
- * (issue #117). Counts, not prices: the price sits in the token column.
- */
-/**
  * A-3：工具名指纹，渲染成 ` · tools: bash×12, read×5`；没有任何工具调用时返回
  * 空串，整段不进行（`{tools}` 占位符落在行尾，空串即行尾无残留）。
  */
@@ -156,6 +191,11 @@ function toolsSuffixOf(range: SeqCompressibleRange): string {
   return ` \u00b7 tools: ${list}`
 }
 
+/**
+ * Range-row suffix naming the image/file blocks a span carries, so the model
+ * does not read "~0 tokens" as "nothing to reclaim" for a picture-heavy span
+ * (issue #117). Counts, not prices: the price sits in the token column.
+ */
 function mediaSuffixOf(range: SeqCompressibleRange): string {
   if (range.images === 0 && range.files === 0 && range.spills === 0 && !range.belowFloor) return ''
   const parts: string[] = []
@@ -167,7 +207,7 @@ function mediaSuffixOf(range: SeqCompressibleRange): string {
   if (range.spills > 0) parts.push(`${range.spills} spilled`)
   // The opposite warning: this row would leave the model with too little room to
   // work in. Fold a row that still leaves the floor — or fold nothing — rather than
-  // strand the working set; the widest row is the one that strands it (round-4 Q1).
+  // strand the working set; the widest row is the one that strands it (a review pass).
   // See DEFAULT_FOLD_FLOOR_PCT in src/region.ts.
   if (range.belowFloor) parts.push('below floor')
   // ` | ` is the separator the same row already uses for the tool/text share
@@ -239,7 +279,6 @@ export function foldPlanOf(
   const floor = pricing?.floorTokens
   let best: { payback: number; reclaim: number; cost: number; set: SeqCompressibleRange[] } | null = null
   for (let index = 0; index < ordered.length; index += 1) {
-    const head = ordered[index]!
     // 从 head 起按 seq 升序贪心取互不相交的段：同一 head 下多折一段只增
     // 收益、不增重读成本（它本来就在 suffix 里），所以取满是正确的。
     const set: SeqCompressibleRange[] = []
@@ -250,7 +289,15 @@ export function foldPlanOf(
       set.push(range)
       lastEnd = range.end
     }
-    const reclaim = set.reduce((sum, range) => sum + range.tokens, 0)
+    // The NET saving, not the folded volume: rows the host re-injects (instruction
+    // baseline, skill catalog) come straight back, so folding them saves nothing
+    // (an earlier pass P2 — the payback denominator used to be the raw folded tokens).
+    // A caller that hands us a range without the reinject column (a hand-built
+    // fixture, a partial projection) reads `net = folded`, which is the honest
+    // zero-allowance reading rather than a NaN.
+    const netOf = (range: SeqCompressibleRange): number => range.netSavingTokens
+      ?? Math.max(0, range.tokens - (range.reinjectTokens ?? 0))
+    const reclaim = set.reduce((sum, range) => sum + netOf(range), 0)
     if (reclaim <= notesTokens) continue
     // Batch merge price (measured 2026-11-27, probe-batch fixture): a multi-span
     // batch's durable replace rewrites the surface at the EARLIEST span's start
@@ -264,8 +311,17 @@ export function foldPlanOf(
     // (rule 3) and decreases as position moves later, so the LARGEST value in the
     // set is its earliest-position span. On a monotonic surface that is `set[0]`
     // and the number is unchanged.
-    const earliest = set.reduce((front, range) => (range.foldCostTokens > front.foldCostTokens ? range : front), set[0]!)
-    const suffixAtStart = earliest.tokens + earliest.foldCostTokens
+    const earliest = set.reduce(
+      (front, range) => (range.foldCostTokens - (range.reinjectTokens ?? 0)
+        > front.foldCostTokens - (front.reinjectTokens ?? 0)
+        ? range
+        : front),
+      set[0]!,
+    )
+    // `foldCostTokens` now carries the re-inject allowance too, so the pure suffix is
+    // `foldCostTokens − reinjectTokens`; the earliest span's own folded volume is
+    // `tokens` (re-injected rows are inside it).
+    const suffixAtStart = earliest.tokens + earliest.foldCostTokens - (earliest.reinjectTokens ?? 0)
     // For a single-span set this reduces to `earliest.foldCostTokens` exactly
     // (tokens + suffix-after-end = suffix at the start, for a contiguous span);
     // the H1 form read the LAST span's end instead and dropped the kept rows
@@ -275,10 +331,13 @@ export function foldPlanOf(
     // the capacity (working-set floor) gate — M-3 (2026-11-25) removed the payback /
     // cost ceilings as gates, so the recommendation here and the tool's verdict can
     // no longer disagree on them.
-    const surfaceTotal = earliest.liveAfterFoldTokens + earliest.tokens
+    // `liveAfterFoldTokens` already ADDS the re-inject allowance, so the surface total
+    // is live-after + folded − re-injected (an earlier pass P1: the row's live figure and the
+    // total must read the same quantity or the floor gate drifts).
+    const surfaceTotal = earliest.liveAfterFoldTokens + earliest.tokens - (earliest.reinjectTokens ?? 0)
     const kept = Math.max(0, surfaceTotal - reclaim - notesTokens)
     if (reclaim < MIN_CONDENSE_SPAN_TOKENS) continue
-    if (belowWorkingSetFloor(surfaceTotal, kept, floor)) continue
+    if (belowSurfaceFloor(surfaceTotal, kept, floor)) continue
     const payback = cost / reclaim
     if (best === null || payback < best.payback - 1e-9
       || (Math.abs(payback - best.payback) < 1e-9 && reclaim > best.reclaim)) {
@@ -313,15 +372,6 @@ export function meterMediaPriceResolver(
 }
 
 /**
- * Render the compressible-range table as seq refs for the model.
- *
- * The spans are the kernel's own (`compressibleRanges`, translated to surface
- * seqs) with the host guards applied on top — see buildCompressibleSeqRanges.
- * This function used to self-compute them from the surface as a labeled
- * `STOPGAP:` workaround for kernel ref-map drift; that drift is fixed in our kernel
- * (acp-kernel #207) and the workaround is gone (rule 11).
- */
-/**
  * `1.0` — the payback period in requests (`foldCost / tokens`), one decimal. `—` when the
  * row removes nothing (a ratio against zero is meaningless, not infinite on screen).
  *
@@ -337,6 +387,15 @@ function paybackTextOf(foldCostTokens: number, tokens: number): string {
   return (Math.round(value * 10) / 10).toFixed(1)
 }
 
+/**
+ * Render the compressible-range table as seq refs for the model.
+ *
+ * The spans are the kernel's own (`compressibleRanges`, translated to surface
+ * seqs) with the host guards applied on top — see buildCompressibleSeqRanges.
+ * This function used to self-compute them from the surface as a labeled
+ * `STOPGAP:` workaround for kernel ref-map drift; that drift is fixed in our kernel
+ * (acp-kernel #207) and the workaround is gone (rule 11).
+ */
 export function rangeTable(
   session: import('@deepseek-ai/dsh-session').Session,
   kernelView: KernelRangeView,
@@ -351,31 +410,64 @@ export function rangeTable(
   // them as a table choice — and rule 7 makes distillation an EXPLICIT act.
   // Advertise the oldest..newest carrier pair as a dedicated `distill` line so
   // the model can point the call itself; block refs are what acp_status's
+  // One caliber for every number this table prints: the provider-billed one, the same
+  // `live` / `peak` / `window` vocabulary acp_status reports. A row counted with
+  // `defaultCountTokens` and a live figure billed by the provider are two different
+  // units in one sentence, and the model cannot put them in the same payback arithmetic
+  // (an earlier pass P3). Gates stay on the local count — they are internal thresholds.
+  const ratio = billedRatioOf(session)
+  const billed = (tokens: number): number => Math.round(tokens * ratio)
+  // `netSavingTokens` is absent on a hand-built range (test fixture, partial
+  // projection): read it as folded-minus-no-allowance, never NaN.
+  const netOf = (range: SeqCompressibleRange): number => range.netSavingTokens
+    ?? Math.max(0, range.tokens - (range.reinjectTokens ?? 0))
   // Checkpoint seqs row shows. Computed BEFORE the early returns so an empty
   // table still carries the line (fragmented surface = the case where the
   // explicit call is the only working move). Read-only: log-derived.
-  const liveCarriers = blockRegistry(session).filter((entry) => entry.active && entry.summarySeq !== null).length
+  // A barrier is a carrier the model can still SEE. `surfaceCarrierEntries` is the single
+  // source of that predicate (src/region.ts): counting the log-derived registry instead made
+  // the obstacle line name 186 barriers on a surface holding 3 checkpoint nodes. Already in
+  // surface order, so the endpoints below are positional without a second sort.
+  const carriersOnSurface = surfaceCarrierEntries(session)
+  // Block-id-less carriers count here: the obstacle line says how many barriers the surface
+  // is chopped into, a geometry fact independent of whether a distill span can be named.
+  const liveCarriers = carriersOnSurface.length
+  // A tier-2 distill span is actionable only when BOTH edges carry the kernel block id:
+  // `startSeq` must resolve to a plain row and `endSeq` to a block ref. Blocks recovered
+  // from a legacy row with no block ledger, or a checkpoint carried by the host's own
+  // backend, have none — printing `startSeq: 'null'` handed the model a token it could not
+  // execute (live 2026-11-29, and the dead row stayed in the nudge for 13 blocks). The gate
+  // is the SELECTED pair, not the ledger count: a carrier can hold a block id and still be
+  // off the surface, and indexing an empty selection would throw here.
+  const distillable = carriersOnSurface.filter((carrier) => typeof carrier.entry.kernelBlockId === 'string')
   let distillLine: string | null = null
-  if (liveCarriers >= 2) {
-    const nodeIndexOf = new Map<number, number>()
-    const nodes = session.surface.nodes
-    for (let index = 0; index < nodes.length; index += 1) nodeIndexOf.set(nodes[index] as number, index)
-    const carriers = blockRegistry(session)
-      .filter((entry) => entry.active && entry.summarySeq !== null && nodeIndexOf.has(entry.summarySeq))
-      .map((entry) => ({ entry, index: nodeIndexOf.get(entry.summarySeq as number) as number }))
-      .sort((a, b) => a.index - b.index)
-    const oldest = carriers[0]!
-    const newest = carriers[carriers.length - 1]!
-    if (oldest.entry.kernelBlockId !== newest.entry.kernelBlockId) {
-      distillLine = 'distill: ' + oldest.entry.kernelBlockId + '..' + newest.entry.kernelBlockId
-        + ' (checkpoint seqs ' + (oldest.entry.summarySeq as number) + '..' + (newest.entry.summarySeq as number) + ', ' + carriers.length + ' blocks)'
-        + ' — explicit tier-2 distill: compress({ content: [{ startSeq: \'' + oldest.entry.kernelBlockId + '\', endSeq: \'' + newest.entry.kernelBlockId + '\', summary: \'<note>\' }] }) — the originals behind those blocks stop being readable at message level; acp_status shows every block\'s Checkpoint seq.'
+  if (distillable.length >= 2) {
+    const head = distillable[0]!
+    const tail = distillable[distillable.length - 1]!
+    if (head.entry.kernelBlockId !== tail.entry.kernelBlockId) {
+      // The endpoints are SURFACE POSITIONS, and a checkpoint node carries a HIGHER seq
+      // than the neighbours it was replaced into — so a positionally ascending span can
+      // read `start > end` in values (live 2026-11-25/26, and again 2026-11-29 with three
+      // carriers printed as `b210..b209`). `resolveSurfaceRange` judges a span by position
+      // only, so this pair is executable as printed. A model following its seq instinct and
+      // swapping the ids does NOT throw — `applyCompression` detects the reversal, swaps the
+      // edges back and reports it (`seqs … were reversed — swapped`, src/condense-apply.ts)
+      // — but the repaired span is not the span the model meant to shadow. So print the
+      // checkpoint seqs ascending (they are a location, not a boundary) and say plainly that
+      // the two ids must be copied verbatim.
+      const seqs = distillable.map((carrier) => carrier.entry.summarySeq as number).sort((a, b) => a - b)
+      const ids = distillable.map((carrier) => carrier.entry.kernelBlockId as string)
+      const listed = ids.length <= 10 ? ids.join(', ') : ids.slice(0, 10).join(', ') + ', …'
+      distillLine = 'distill: ' + head.entry.kernelBlockId + '..' + tail.entry.kernelBlockId
+        + ` — ${distillable.length} active blocks (${listed}, checkpoint seqs ${seqs[0]!}..${seqs[seqs.length - 1]!})`
+        + ' — endpoints are surface POSITIONS, so the first id may carry a HIGHER seq than the last: copy both ids verbatim, never swap them by seq.'
+        + ' Explicit tier-2 distill: compress({ content: [{ startSeq: \'' + head.entry.kernelBlockId + '\', endSeq: \'' + tail.entry.kernelBlockId + '\', summary: \'<note>\' }] }) — the originals behind those blocks stop being readable at message level; acp_status shows every block\'s Checkpoint seq.'
     }
   }
   // Duplicate spans (the kernel's multi-call sub-id edges for ONE seq range) are removed by
   // `buildCompressibleSeqRanges` itself, so the six rows the model sees are six different
   // stretches of work AND every other caller sees the same deduped list — one source, no
-  // second filter to drift out of sync (round-16 review Q2).
+  // second filter to drift out of sync (a review pass).
   const allRanges = buildCompressibleSeqRanges(
     session,
     kernelView,
@@ -391,7 +483,7 @@ export function rangeTable(
       foldStaleInstructionRows: true,
       // A row's price is the surface suffix after its END edge. The fixed request
       // head sits BEFORE every rewrite point, so it is outside this price; adding
-      // the paired overhead here double-counted it (round-10 review B1; the older
+      // the paired overhead here double-counted it (a review pass B1; the older
       // overhead-inclusive price still read ~2.8x under on a real fold).
       foldPricing,
     },
@@ -432,32 +524,53 @@ export function rangeTable(
   // 决定，与表里这 6 行不是同一个集合，所以 plan 仍然只按可见行计价——这行教的是
   // content 路径的批量承诺，不是 condense 的跨度。
   const plan = foldPlanOf(ranges, TYPICAL_NOTE_TOKENS, foldPricing)
-  // Barriers that a fragment surface strands. `blockRegistry` is log-derived (no surface
-  // write), so this stays a read-only computation.
+  // Barriers that a fragment surface strands. `surfaceCarrierEntries` rebuilds the ledger from
+  // the log and never writes the surface, so this stays a read-only computation.
   // The condition is "a plain batch cannot pass the gates", not "every row is tiny":
   // rows can be large and still unreachable (a long protected tail makes every rewrite
   // point too expensive), and in that case the cross-barrier fold is still the way out.
   const obstacleLine = liveCarriers >= 2 && plan === null
-    ? [`obstacle: barriers ${liveCarriers}, no plain fold clears the working-set gate (each foldable stretch is under the ${MIN_CONDENSE_SPAN_TOKENS}t a note-carrying fold needs) \u2014 distill explicitly instead: compress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) over the carriers (see the distill line below; block-id boundaries are the tier-2 distill path — condense itself refuses to fold across them).`]
+    ? [`obstacle: barriers ${liveCarriers}, no plain fold clears the working-set gate (each foldable stretch is under the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t a note-carrying fold needs) \u2014 distill explicitly instead: `
+      + (distillLine === null
+        // No two carriers on the surface carry a block id, so there is no distill line to
+        // point at — sending the model to look for one would be a dead reference.
+        ? `name single carriers instead: compress({ content: [{ startSeq: 'bN', summary }] }) over the checkpoint seqs acp_status lists (block-id boundaries are the tier-2 distill path — condense itself refuses to fold across them).`
+        : 'copy the endpoints from the distill line below (block-id boundaries are the tier-2 distill path — condense itself refuses to fold across them).')]
     : []
   const lines = ranges.map((range) =>
     renderTemplate(prompts.rangeTable.line, {
       start: range.start,
       end: range.end,
       count: range.count,
-      tokens: range.tokens,
+      tokens: billed(range.tokens),
       toolPct: range.toolPct,
       textPct: 100 - range.toolPct,
       media: mediaSuffixOf(range),
-      foldCost: range.foldCostTokens,
+      foldCost: billed(range.foldCostTokens),
       // Payback period in REQUESTS: the re-prefill is paid once and the saving applies
       // to every later request, so `cost / saving` is the number of requests after
       // which the fold is ahead. Printed next to the cost because on a wide surface the
       // cost column alone reads "this fold costs more than it saves" — which is exactly
       // the misreading the payback number removes (the cost is one-time, the saving is not).
-      payback: paybackTextOf(range.foldCostTokens, range.tokens),
+      payback: paybackTextOf(range.foldCostTokens, netOf(range)),
       tools: toolsSuffixOf(range),
     }),
+  )
+  // Stamp ONLY what the rows actually printed. The default template no longer carries a cost
+  // column, so on the default path nothing was ever shown to the model: remembering a quote
+  // nobody read would make the fold result compare a real cost against a phantom price, which
+  // is worse than printing nothing. Passing the empty list also CLEARS the map, so a stale
+  // quote from an earlier turn that printed a cost column cannot survive into a turn that
+  // did not print one. A custom `prompts.rangeTable.line` that keeps `{foldCost}` is the only
+  // case where the comparison means something, and it still works.
+  const printedQuotes = prompts.rangeTable.line.includes('{foldCost}')
+    ? ranges.map((range) => ({ start: range.start, end: range.end, foldCostTokens: range.foldCostTokens }))
+    : []
+  const tableNodes = session.surface.nodes
+  rememberRangeQuotes(
+    session,
+    printedQuotes,
+    (tableNodes[tableNodes.length - 1] as number) ?? 0,
   )
   return [
     // 前导空串元素产生 nudge 中范围表前的唯一空行(§4:parts 层不再加分隔)。
@@ -469,8 +582,8 @@ export function rangeTable(
       ? []
       : [renderTemplate(prompts.rangeTable.plan, {
           rows: plan.rows,
-          reclaim: plan.reclaimTokens,
-          fold: plan.foldCostTokens,
+          reclaim: billed(plan.reclaimTokens),
+          fold: billed(plan.foldCostTokens),
           payback: plan.paybackRequests.toFixed(1),
         })]),
     // The explicit DISTILL candidate (table-election alignment, 2026-11-27): a
@@ -488,20 +601,38 @@ export function rangeTable(
 }
 
 /**
- * The token count driving pressure decisions. Prefer `resolveTokenCount` which
- * uses `sessionProjections.contextPressure.projectedTokens` (matches the UI's
- * context-occupancy display, including fixed overhead). Falls back to
- * `tokenMeter.measure(session).surfaceTokens`, then `defaultCountTokens`
- * character heuristic for tests and minimal hosts.
- */
-/**
  * The token count driving pressure decisions (and, through `processTurn`, every
  * range-row size the nudge prints). G1 口径注释（M-3）：这个数与 acp_status 的
  * `Request input sizes` 行同源（同一 tokenCount 进 kernel 状态），都是估算——
  * provider 侧 window 压力可能有出入，计费请求头才是权威。
+ *
+ * 数值来源优先 `resolveTokenCount`（走 `sessionProjections.contextPressure.projectedTokens`，
+ * 与 UI 的上下文占用显示一致，含固定开销），回退 `tokenMeter.measure(session).surfaceTokens`，
+ * 再回退 `defaultCountTokens` 的字符启发式（测试与极简宿主）。
  */
 function measuredTokenCount(agent: Agent, coreMessages: CoreMessage[]): number {
   return resolveTokenCount(agent, coreMessages)
+}
+
+/**
+ * The checkpoint node's own text — the framed summary the request actually carries.
+ *
+ * Read structurally instead of through `eventsToCoreMessages`: that projector walks the whole
+ * conversation to pair tool calls with results and classify kinds, which a single `user/message`
+ * row carrying one text block does not need (and this runs on every `agent/pre-step`).
+ */
+export function checkpointNodeText(event: Parameters<typeof isCheckpointNode>[0]): string {
+  const content = (event.data as { content?: unknown }).content
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        const text = (block as { text?: unknown }).text
+        return typeof text === 'string' ? text : ''
+      })
+      .join('')
+  }
+  return ''
 }
 
 /**
@@ -520,20 +651,27 @@ function measuredTokenCount(agent: Agent, coreMessages: CoreMessage[]): number {
  *
  * Classification replicates kernel `computeContextBreakdown` (tool-call/
  * tool-result → tool, `system` role → system, `` code `` fence in text →
- * code, else text) EXCEPT summaries: kernel detects summaries by a
- * `[Compressed conversation section]` text prefix, which never matches a DSH
- * checkpoint node (our summary is the plain summary + `compactCheckpointSource`
- * source marker). We instead count active-block summaries directly from kernel
- * state (same source `buildStatusReport` uses), and the caller must exclude
- * checkpoint summary nodes from `messages` (they are not in any block's
- * `effectiveMessageIds` and would double-count — mirror of `/acp-prune` status's
- * `isCheckpointNode` exclusion).
- */
+ * code, else text). SUMMARIES are the exception, twice over:
+ *
+ * - Kernel detects them by a `[Compressed conversation section]` text prefix, which never
+ *   matches a DSH checkpoint node (ours carries `SUMMARY_FRAME_PREFIX` +
+ *   `compactCheckpointSource`), so the kernel-side count reads 0 here.
+ * - Counting them from kernel state (`state.blocks.filter(active)`) errs the other way:
+ *   a block stays `active` even after a LATER fold folds its own checkpoint node away, so
+ *   its summary is added although that text is no longer in the request at all. Live
+ *   session 2026-11-29: 252 durable compactions, 215 of their carriers folded away, and
+ *   the nudge printed `218K summaries` while the 37 carriers actually in the request were
+ *   ~108K — which is essentially the whole billed prompt — and the sections summed to 253K
+ *   against a 106K `total`.
+ *
+ * The only honest source is the checkpoint nodes the request itself carries, so the caller
+ * passes their framed text in rather than a state object.
+*/
 export function computeSurfaceBreakdown(
-  state: CompressionState,
   messages: readonly CoreMessage[],
+  checkpointSummaries: readonly string[],
   total: number,
-  growth: number,
+  change: number,
 ): ContextBreakdown {
   let system = 0
   let tool = 0
@@ -551,11 +689,10 @@ export function computeSurfaceBreakdown(
       text += tokens
     }
   }
-  let summaries = 0
-  for (const block of state.blocks) {
-    if (block.active) summaries += defaultCountTokens(block.summary)
-  }
-  return { system, tool, summaries, code, text, total, growth }
+  // One checkpoint node per block still occupying the surface: a block folded away by a later
+  // distill contributes nothing here, even while kernel state still calls it `active`.
+  const summaries = checkpointSummaries.reduce((sum, summary) => sum + defaultCountTokens(summary), 0)
+  return { system, tool, summaries, code, text, total, change }
 }
 
 /**
@@ -580,27 +717,10 @@ export const EMERGENCY_NUDGE_MAX_PER_TURN = 3
 export const EMERGENCY_ACTION_RIDER_NATIVE =
   'ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. Fold a row that STILL LEAVES the floor (a non-below-floor row in the table; if every row is below floor, pick the one the table says does not strand the working set).'
 
-/** The same instruction for a PTC / code-mode session (src/ptc.ts call shape). */
-export const EMERGENCY_ACTION_RIDER_PTC =
-  'ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call await tools.compress({ condense: { summary } }) from inside `run_code` NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. Fold a row that STILL LEAVES the floor (a non-below-floor row in the table; if every row is below floor, pick the one the table says does not strand the working set).'
+// 这里刻意没有一份手写的 PTC 孪生句。真实渲染（`buildNudgeText`）把原生文案过一遍
+// `ptcText(…, style)`，按会话约定改写调用形状；在这里再写一份字面量就是一份没人读的
+// 拷贝，针对它的测试也会在改写本身坏掉时保持绿色。
 
-export function emergencyActionRider(style: ResolvedCallStyle): string {
-  return style === 'ptc' ? EMERGENCY_ACTION_RIDER_PTC : EMERGENCY_ACTION_RIDER_NATIVE
-}
-
-/**
- * Decide and build one nudge message for the agent's next pre-step. Returns
- * null when the kernel recommends no nudge or the per-turn budget is spent:
- * normal-pressure nudges fire at most once per user turn, and emergency nudges
- * are capped at {@link EMERGENCY_NUDGE_MAX_PER_TURN} per user turn so an
- * unrelieved ≥threshold pressure cannot re-inject a durable nudge on every
- * pre-step forever (issue #108). Also advances the in-memory kernel state (ref
- * assignment) so the compress tool can resolve seq → mNNNNN refs.
- *
- * `onEmergencyCapHit` (optional) fires when the kernel still wants an
- * emergency nudge but the per-turn budget is spent — the host uses it to log
- * why the model stops receiving nudges (issue #108 review).
- */
 /**
  * Per-turn injection gate: WHICH turn the last normal nudge went out on, and at
  * what pressure tier.
@@ -616,6 +736,125 @@ export interface NudgeGate {
   readonly tier: number
 }
 
+/**
+ * The message list EVERY kernel path is fed — the one projection, shared by the nudge and
+ * the compress paths so the two can never disagree about which history exists.
+ *
+ * It is the FULL log: T2/T3 distillation must anchor every block, and our own shadowed
+ * originals stay for exactly that reason (`recall` still searches them).
+ *
+ * Rows a SECOND backend folded are NOT deleted here. Deleting them made the kernel feed
+ * diverge from the compress feed (split-brain: two histories for one session) and, worse,
+ * made `syncBlocks` see our block's messages as missing and DEACTIVATE our own block when
+ * a foreign fold swallowed the stretch we had already folded. The foreign span instead
+ * enters `state.blocks` as an OPAQUE block (src/state.ts, `native-<compactionId>`), so
+ * `coveredMessageIds` keeps those rows out of the compressible geometry without ever
+ * removing them from the feed — and `pendingByTier` refuses to recommend an opaque block,
+ * which is what killed the live `ready: T1 816957` on a 98K surface.
+ */
+export function engineLogMessages(
+  session: import('@deepseek-ai/dsh-session').Session,
+): CoreMessage[] {
+  return allLogMessages(session)
+}
+
+/**
+ * Same numbers as the frame line, exposed as template values so a host override of
+ * `prompts.nudge.normal` can state the whole pressure picture in ONE line instead of
+ * getting one percentage and guessing at the rest.
+ *
+ * ONE denominator: the raw window. `ceiling` (the host's trigger line) is offered as an
+ * absolute token count only — a percentage over it is the second denominator that made a
+ * live session read `58%（占可用预算）` against the host UI's 31% and conclude the
+ * arithmetic was broken.
+ */
+export interface PressureFrameValues {
+  readonly tokens: number
+  /** `tokens ÷ raw`, percent — the only occupancy percentage this frame prints. */
+  readonly windowPct: number
+  readonly ceiling: number
+  readonly raw: number
+  readonly room: number
+  readonly change: string
+  /** Where the host line sits in the window (`ceiling ÷ raw`), percent. */
+  readonly linePct: number
+  /** How much of the WINDOW is left before that line (`room ÷ raw`), percent. */
+  readonly leftPct: number
+}
+
+/** Build the frame values; without a host ceiling the ceiling IS the window. */
+export function pressureFrameValues(
+  facts: HostPressureFacts | undefined,
+  tokenCount: number,
+  changeK: string,
+): PressureFrameValues {
+  const raw = Math.max(1, facts?.rawLimit ?? tokenCount)
+  const ceiling = Math.max(1, facts?.ceiling ?? raw)
+  const pct = (value: number): number => Math.min(100, Math.round(value * 100))
+  const room = Math.max(0, ceiling - tokenCount)
+  return {
+    tokens: tokenCount,
+    windowPct: pct(tokenCount / raw),
+    ceiling,
+    raw: facts?.rawLimit ?? raw,
+    room,
+    change: changeK,
+    linePct: pct(ceiling / raw),
+    leftPct: pct(room / raw),
+  }
+}
+
+/**
+ * The pressure rows a nudge carries when a host ceiling is known: the billed length as a
+ * share of the window, where the host line sits, and how much window is left to it.
+ * `ceiling` still drives every DECISION; it only ever appears here as an absolute count.
+ */
+export function hostPressureLines(
+  facts: HostPressureFacts,
+  tokenCount: number,
+  prompts: ResolvedPrompts = DEFAULT_RESOLVED,
+  snapshotSeq?: number,
+): string {
+  const frame = pressureFrameValues(facts, tokenCount, '0')
+  return [
+    renderTemplate(prompts.nudge.caliber, { tokens: frame.tokens, windowPct: frame.windowPct, raw: frame.raw }),
+    renderTemplate(prompts.nudge.hostPressure, {
+      ceiling: frame.ceiling,
+      raw: frame.raw,
+      room: frame.room,
+      linePct: frame.linePct,
+      leftPct: frame.leftPct,
+    }),
+    // The row is durable: without this line a reader watches a frozen "58%" and files
+    // it as a broken gauge, when the real reading has already moved.
+    snapshotSeq === undefined ? '' : renderTemplate(prompts.nudge.snapshot, { seq: snapshotSeq }),
+  ].filter((line) => line !== '').join('\n')
+}
+
+/**
+ * Signed thousands for the change rider: `+5` grew, `-5` shrank, `0` nothing moved.
+ * A fold that dropped the surface is the same class of news as growth, so the sign
+ * carries in both directions (the old `> 0` test hid it — that is what printed
+ * `+0K since last nudge` at a host-triggering occupancy).
+ */
+export function signedK(tokens: number): string {
+  const k = Math.round(Math.abs(tokens) / 1000)
+  return `${tokens > 0 ? '+' : tokens < 0 ? '-' : ''}${k}`
+}
+
+  /**
+   * Decide and build one nudge message for the agent's next pre-step. Returns
+ * null when the kernel recommends no nudge or the per-turn budget is spent:
+ * normal-pressure nudges fire at most once per user turn, and emergency nudges
+ * are capped at {@link EMERGENCY_NUDGE_MAX_PER_TURN} per user turn so an
+ * unrelieved ≥threshold pressure cannot re-inject a durable nudge on every
+ * pre-step forever (issue #108). Also advances the in-memory kernel state (ref
+ * assignment) so the compress tool can resolve seq → mNNNNN refs.
+ *
+ * `onEmergencyCapHit` (optional) fires when the kernel still wants an
+ * emergency nudge but the per-turn budget is spent — the host uses it to log
+ * why the model stops receiving nudges (issue #108 review).
+ */
 export function buildNudge(
   agent: Agent,
   env: NudgeEnvironment,
@@ -625,37 +864,63 @@ export function buildNudge(
 ): NudgeOutcome | null {
   const session = agent.session
   const state = env.store.stateFor(session)
-  // Full log for the kernel (so block anchors survive — see handleCompress);
-  // the measured token count stays a SURFACE measurement.
-  const coreMessages = allLogMessages(session)
+  // Full log for the kernel (so block anchors survive — see handleCompress), minus the
+  // rows another backend already folded (see {@link engineLogMessages}); the measured
+  // token count stays a SURFACE measurement.
+  const coreMessages = engineLogMessages(session)
   const surfaceEvents = surfaceEventsOf(session)
   const surfaceMessages = eventsToCoreMessages(surfaceEvents)
   const tokenCount = measuredTokenCount(agent, surfaceMessages)
   const config = kernelConfigFor(env)
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount })
   env.store.set(session, turn.state)
+  // The kernel advances the pacing record (`lastNudgeShownTokens`) the moment it DECIDES
+  // to inject. Every path below that drops the nudge instead of appending it must unwind
+  // that stamp, or the next step compares against a number the model was never shown and
+  // the nudge silences itself for the rest of the turn.
+  const priorNudge = state.nudge
+  const unwindRecord = (): void => {
+    env.store.set(session, { ...turn.state, nudge: priorNudge })
+  }
 
   const nudge = turn.nudge
   if (nudge === undefined || !nudge.shouldInject) return null
+  // A bill OLDER than the anchor means an engine fold just rewrote the surface under it
+  // (setCalibrationAnchor re-points the anchor at the folded surface, past the bill's seq):
+  // the pressure figure is the PRE-fold bill, and the emergency band reading it is the
+  // figure's one stale-blind spot. A fold IS the response to that emergency — the next
+  // request bills the folded surface and the figure drops — so sounding the alarm on the
+  // pre-fold number would order exactly the compression the model just performed (and the
+  // compress tool would refuse the already-folded ranges). Skip this step's emergency; a
+  // stale bill cannot produce a NEW emergency, it can only repeat the one being handled.
+  // Measured 2026-12-01: pure-bill caliber froze the figure at the pre-fold bill across the
+  // freeze window, and the emergency band read it every step.
   // Media-bearing spans are invisible to every text estimator, so their price
   // comes from the host meter. Lazily: a media-free session never pays for a
   // measurement (meterMediaPriceResolver only measures on first lookup).
   const mediaPriceOf = meterMediaPriceResolver(agent, session)
   // The kernel computed `contextBreakdown` from the FULL log (allLogMessages),
   // so after any compression it reports HISTORICAL totals (a huge `tool` that
-  // is really the compressed-away originals). Override it with the visible
-  // surface + active-block summaries so the nudge line matches acp_status
-  // (which renders from `buildStatusReport` over the surface). Checkpoint
-  // summary nodes are excluded (they are not in any block's effectiveMessageIds
-  // and would double-count) — the same exclusion `/acp-prune` status applies. The
-  // breakdown is display-only and never drives injection, so this override is
-  // safe for the decision path.
+  // is really the compressed-away originals). Override it with the visible surface.
+  // A checkpoint node is pulled OUT of the message buckets and handed to `summaries`
+  // as its own text: that node IS the prompt's summary content, and the same exclusion
+  // `/acp-prune` status applies keeps it out of the other buckets so nothing is counted
+  // twice. Only nodes still ON the surface reach the projection at all, which is exactly
+  // why this replaces the `state.blocks` walk — a block whose carrier was folded away by a
+  // later distill is no longer billed, however `active` kernel state still calls it.
+  // The breakdown is display-only and never drives injection, so this override is safe for
+  // the decision path.
+  const checkpointNodes = surfaceEvents.filter(isCheckpointNode)
   const statusMessages = eventsToCoreMessages(
     surfaceEvents.filter((event) => isCheckpointNode(event) === false),
   )
-  nudge.contextBreakdown = computeSurfaceBreakdown(turn.state, statusMessages, tokenCount, nudge.contextBreakdown?.growth ?? 0)
+  nudge.contextBreakdown = computeSurfaceBreakdown(
+    statusMessages,
+    checkpointNodes.map(checkpointNodeText),
+    tokenCount,
+    nudge.contextBreakdown?.change ?? 0,
+  )
   const emergency = nudge.breakdown?.emergencyOverride === 1
-
   const turnNumber = findOpenTurn(sessionEventsOf(session)) ?? 0
   // Pressure tier for this nudge (B-2). `emergency` is the kernel's own override;
   // otherwise hard = at or above the max threshold, soft = anything else that
@@ -665,11 +930,18 @@ export function buildNudge(
     ? 2
     : limitTokens > 0 && tokenCount / limitTokens >= (env.nudgeMaxContextLimitPct ?? 0.7) ? 1 : 0
   if (!emergency) {
-    // Normal-pressure nudge: at most one PER TIER per user turn. An escalation
-    // (soft → hard) still lands in the same turn; a repeat does not.
+    // No per-turn throttle (2026-11-29 ruling): the kernel's single pacing record is the
+    // ONLY cadence, and it is re-measured against every request the provider bills. A
+    // long tool-running turn can take the prompt from 20% to 55% inside one user turn;
+    // swallowing every later nudge there — while the kernel had already advanced the
+    // record — is exactly the self-silencing failure (live session: +59K prompt growth
+    // across turn 57 with zero injected nudges, status reading "3552t since the last
+    // nudge" against a number the model had never seen). The map is still kept so
+    // `/acp-prune status` can name the highest pressure tier this turn reached.
     const gate = lastNudgeTurn.get(session.id)
-    if (gate !== undefined && gate.turn === turnNumber && gate.tier >= tier) return null
-    lastNudgeTurn.set(session.id, { turn: turnNumber, tier })
+    if (gate === undefined || gate.turn !== turnNumber || tier > gate.tier) {
+      lastNudgeTurn.set(session.id, { turn: turnNumber, tier })
+    }
   } else {
     // Emergency nudge: bounded per user turn. Without this cap an unrelieved
     // ≥emergencyThreshold pressure re-injects a durable nudge on EVERY pre-step
@@ -680,6 +952,7 @@ export function buildNudge(
     if (record !== undefined && record.turn === turnNumber) {
       if (record.count >= EMERGENCY_NUDGE_MAX_PER_TURN) {
         onEmergencyCapHit?.()
+        unwindRecord()
         return null
       }
       record.count += 1
@@ -692,6 +965,16 @@ export function buildNudge(
   }
 
   const style: ResolvedCallStyle = env.toolCallStyle ?? 'native'
+  // The log tail at render time — the row is appended right after, so this is the seq
+  // the numbers were true for. `change` is taken from the OVERRIDDEN breakdown (the
+  // kernel one is computed from the full log, which would name a Δ nobody can see).
+  const logEvents = sessionEventsOf(session)
+  const asOfSeq = logEvents.length > 0 ? logEvents[logEvents.length - 1]!.seq : undefined
+  const changeK = signedK(nudge.contextBreakdown?.change ?? 0)
+  const hostPressureLine = env.hostPressure === undefined
+    ? undefined
+    : hostPressureLines(env.hostPressure, tokenCount, env.prompts ?? DEFAULT_RESOLVED, asOfSeq)
+  const frameValues = pressureFrameValues(env.hostPressure, tokenCount, changeK)
   const text = buildNudgeText(
     nudge,
     emergency,
@@ -705,25 +988,38 @@ export function buildNudge(
     style === 'ptc' && env.ptcLeakNote === true,
     providerUsage(agent),
     foldPricingFor(env),
+    hostPressureLine,
+    frameValues,
   )
+  // Official machine-notice convention (dsh-time-context / dsh-tool-todo):
+  // the body already carries the <system-reminder> frame (buildNudgeText) and
+  // the source declares form 'snapshot' + sections, so the model reads the row
+  // as injected context, not user input, and other consumers can parse it
+  // structurally.
   const message = createUserMessage({
     content: [{ type: 'text', text }],
+    source: {
+      kind: 'plugin:acp-nudge',
+      form: 'snapshot',
+      sections: [{ name: 'acp-nudge', text }],
+    },
     // V4 producer kind (issue #163): DSH ≥0.1.7's V4 admission rejects the
     // legacy wrapper shape `{ kind: 'plugin', plugin: … }` outright (a wedged
     // batch fails the NEXT turn with "format v4 message requires a
     // producer-owned source kind"). `plugin:<name>` is exactly what the host's
     // own V3→V4 migration emits for unregistered plugins, and DSH 0.1.5
     // sessions accept it too (probe-verified), so no version gate is needed.
-    source: { kind: 'plugin:acp-nudge' },
   })
   return { message, emergency }
 }
 
 /**
  * Render the nudge message text. DEFAULT (no `config.prompts.nudge` override)
- * calls the kernel's own `renderNudgeText` — EFFICIENCY_NOTE/EMERGENCY_HEADER,
- * context breakdown, HOW_TO_COMPRESS_RULES, tier rules, and the batch tip all
- * come from acp-kernel verbatim (the kernel-alignment principle). Only the
+ * calls the kernel's own `renderNudgeText` with `omitGuidance: true` —
+ * EFFICIENCY_NOTE/EMERGENCY_HEADER, context breakdown, tier rules, and the batch tip all
+ * come from the kernel verbatim (the kernel-alignment principle), minus the philosophy
+ * and rule blocks the kernel would otherwise append (they live in the system prompt;
+ * see `stripNudgeGuidance` above for the template-path half of B6). Only the
  * ref-ID-oriented segments are replaced with our seq-based equivalents,
  * because DSH has no `<acp>` ref tags — see docs/dsh-porting-verification.md:
  * - `rangesStr` (mNNNNN refs) → the surface-seq range table;
@@ -741,36 +1037,72 @@ export function buildNudgeText(
   mediaPriceOf?: MediaPriceOf,
   style: ResolvedCallStyle = 'native',
   leakNote = false,
-  usage?: ProviderUsage,
-  foldPricing?: FoldPricing,
-): string {
+   usage?: ProviderUsage,
+   foldPricing?: FoldPricing,
+   /** One line naming where the HOST backend triggers (see `NudgeEnvironment.hostPressure`). */
+   hostPressureLine?: string,
+    /** Same figures the frame line may interpolate (see `PressureFrameValues`). */
+    frameValues?: PressureFrameValues,
+ ): string {
   // A host override of any nudge slot → template rendering (config.prompts
   // keeps its v0.1.9 contract: custom copy wins). Only the pristine default
   // reference reaches the kernel path.
-  const text = prompts.nudge !== DEFAULT_RESOLVED.nudge
-    ? renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts, mediaPriceOf, style, usage, foldPricing)
-    : adaptKernelNudgeToSeq(renderNudgeText(nudge).text, nudge, session, kernelView, prompts, mediaPriceOf, style, usage, foldPricing)
+  //
+  // The two paths do not render the same segments: the cache-cost line
+  // (`prompts.nudge.cacheCost`, priced by `costSinceLastCompress`) is appended by
+  // the template path only, because the kernel path's body is kernel-owned copy
+  // and we swap only the ref-shaped segments. Overriding `cacheCost` alone
+  // therefore changes nothing visible — it takes effect together with the
+  // template path it lives on. Recorded as P11 in
+  // docs/configurable-prompts-design.md.
+  const text = (prompts.nudge !== DEFAULT_RESOLVED.nudge
+    ? renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts, mediaPriceOf, style, usage, foldPricing, frameValues)
+    : adaptKernelNudgeToSeq(
+        renderNudgeText(nudge, defaultPrompts, { omitGuidance: true }).text,
+        nudge,
+        session,
+        kernelView,
+        prompts,
+        mediaPriceOf,
+        style,
+        foldPricing,
+      ))
   // A leaked direct call produced no call and no error (its markup landed as
   // assistant text), so the nudge we are already injecting is the only channel
   // that can name the failure. Gated on the mode: in native mode the direct
   // shape works, so the flag means nothing there.
-  let out = leakNote && style === 'ptc' ? `${text}\n\n${PTC_LEAK_CORRECTION}` : text
+  // The pressure block goes FIRST in the message: it is the only part that decides
+  // whether this session is folded by the model or taken by the host, and it is the
+  // part a reader scans for. A rider appended after the range table reads as trivia
+  // and a frozen percentage there looked like a broken gauge (live: "58% 为什么不变").
+  let out = hostPressureLine !== undefined && hostPressureLine !== '' ? `${hostPressureLine}\n\n${text}` : text
+  // A leaked direct call produced no call and no error (its markup landed as
+  // assistant text), so the nudge we are already injecting is the only channel
+  // that can name the failure. Gated on the mode: in native mode the direct
+  // shape works, so the flag means nothing there.
+  out = leakNote && style === 'ptc' ? `${out}\n\n${PTC_LEAK_CORRECTION}` : out
   // 方案 D layer 1: at the emergency tier the copy escalates from advice to an
   // action instruction (the passive fallback the host's compaction-basic
   // provided is gone). Rendered through ptcText so the call shape matches the
   // session's convention without a second rewrite path.
-  return emergency ? `${out}\n\n${ptcText(EMERGENCY_ACTION_RIDER_NATIVE, style)}` : out
+  const body = emergency ? `${out}\n\n${ptcText(EMERGENCY_ACTION_RIDER_NATIVE, style)}` : out
+  // Official machine-notice convention (dsh-time-context / dsh-tool-todo): the
+  // whole nudge is wrapped in a <system-reminder> frame so the model reads it as
+  // injected context, not user input. Body occurrences of the closing tag are
+  // escaped like every official producer does.
+  return `<system-reminder>\n${body.replaceAll('</system-reminder>', '<\\/system-reminder>')}\n</system-reminder>`
 }
 
 /**
  * Take the kernel-rendered nudge text and replace its ref-ID-oriented segments
  * with our surface-seq equivalents.
  *
- * The B6 slim step (`stripNudgeGuidance`) runs first: it removes the
- * philosophy, HOW_TO_COMPRESS_RULES and tier-2/3 rule blocks, because they
- * already live in the system prompt and the tool descriptions — repeating them
- * in every nudge only re-billed the same ~6 KB. What stays kernel-verbatim:
- * the frame, the context breakdown, the tier line and the batch tip.
+ * The kernel was asked for `omitGuidance: true` on the way in, so the philosophy,
+ * HOW_TO_COMPRESS_RULES and tier-2/3 rule blocks were never appended — there is
+ * nothing to strip here (they live in the system prompt and the tool descriptions,
+ * and re-billing ~6 KB of them on every nudge is what B6 exists to stop). What
+ * stays kernel-verbatim: the frame, the context breakdown, the tier line and the
+ * batch tip.
  *
  * Only the ref-ID-oriented segments are replaced with our seq-based
  * equivalents, because DSH has no `<acp>` ref tags — see
@@ -784,14 +1116,17 @@ function adaptKernelNudgeToSeq(
   prompts: ResolvedPrompts,
   mediaPriceOf?: MediaPriceOf,
   style: ResolvedCallStyle = 'native',
-  usage?: ProviderUsage,
   foldPricing?: FoldPricing,
 ): string {
-  // B6：先摘掉哲学/规则段（它们住在系统提示与工具描述里），再做 seq 适配
-  let out = stripNudgeGuidance(text)
+  // B6 lives on the kernel side now (`omitGuidance`), so the incoming text
+  // already carries no philosophy / rule blocks — only the seq adaptation below.
+  let out = text
   // Tier nudges: replace the kernel trigger block (block ids bN) with our tier
-  // line carrying surface seqs. The kernel's TIER2/3 rule blocks were already
-  // removed by stripNudgeGuidance above — those rules live in the system prompt.
+  // line carrying surface seqs. The kernel never appended its TIER2/3 rule blocks
+  // here (`omitGuidance`), so the only thing in this stretch is the bN example —
+  // which DSH cannot act on, and swallowing it to the end of the text is exactly
+  // what we want, because our own tier line ships ready-made `startSeq/endSeq`
+  // parameters instead.
   if ((nudge.tier === 2 || nudge.tier === 3) && (nudge.tierTargetBlocks?.length ?? 0) > 0) {
     out = replaceTierTrigger(out, nudge, session, prompts)
   } else if (out.includes('"startId"')) {
@@ -853,6 +1188,27 @@ function replaceKernelTip(text: string, tip: string): string {
   return text.slice(0, at) + '\n\n' + tip
 }
 
+/**
+ * The checkpoint seqs a tier line is allowed to name.
+ *
+ * `NudgeDecision.tierTargetBlocks` comes from kernel state, which keeps a block `active` after a
+ * later fold folds away that block's OWN carrier node (the same split the summary figure hit). A
+ * target whose carrier left the surface cannot be distilled: the seq printed here would be one the
+ * model cannot address, and following it costs a rejected compress call. So the tier line reads the
+ * surface, not the ledger.
+ */
+function liveTierSeqs(
+  session: import('@deepseek-ai/dsh-session').Session,
+  targets: readonly { blockId: string }[],
+): number[] {
+  const onSurface = new Set<number>()
+  for (const node of session.surface.nodes) onSurface.add(node as number)
+  return targets
+    .map((block) => summarySeqOfKernelBlock(session, block.blockId))
+    .filter((seq): seq is number => seq !== null && onSurface.has(seq))
+    .sort((a, b) => a - b)
+}
+
 /** Replace the kernel tier trigger segment (`[TIER n …TRIGGER]…Example: compress(…)`) with our tier line. */
 function replaceTierTrigger(
   text: string,
@@ -865,17 +1221,18 @@ function replaceTierTrigger(
   const rest = text.slice(start + 2)
   const next = rest.match(/\n\nHOW TO COMPRESS/)
   const end = next !== null ? start + 2 + next.index! : text.length
-  const targets = nudge.tierTargetBlocks!
-  const summarySeqs = targets
-    .map((block) => summarySeqOfKernelBlock(session, block.blockId))
-    .filter((seq): seq is number => seq != null)
-    .sort((a, b) => a - b)
+  const summarySeqs = liveTierSeqs(session, nudge.tierTargetBlocks!)
+  // No target has a carrier the request still carries: swallow the kernel block instead of
+  // replacing it. Its copy offers `startId`/`endId` with block ids (a shape DSH cannot act on) and
+  // names checkpoint seqs the model cannot address — leaving it in place would both fork the
+  // seq dialect and burn a rejected compress call.
+  if (summarySeqs.length === 0) return text.slice(0, start) + text.slice(end)
   const pending = nudge.tier === 2 ? nudge.breakdown?.pendingT2 : nudge.breakdown?.pendingT3
   const tokens = typeof pending === 'number' ? pending : 0
   const tierValue = nudge.tier === null ? 2 : nudge.tier
   const tierLine = renderTemplate(prompts.nudge.tier, {
     tier: tierValue,
-    count: targets.length,
+    count: summarySeqs.length,
     prevTier: tierValue - 1,
     tokens,
     seqs: summarySeqs.join(', '),
@@ -913,19 +1270,42 @@ function renderNudgeFromTemplates(
   style: ResolvedCallStyle = 'native',
   usage?: ProviderUsage,
   foldPricing?: FoldPricing,
+  frameValues?: PressureFrameValues,
 ): string {
   // Cap the reported percentage at 100: a broken measurement (e.g. response
   // pressure folded in) must never surface as an absurd "230%" to the model.
-  const pct = Math.round(Math.min(nudge.contextUsage, 1) * 100)
+  // `{pct}` is the WINDOW share, not the trigger-line share: the kernel decision reports
+  // `contextUsage` against the effective limit (the host line once the ceiling is applied),
+  // and printing that percentage next to the window-based rows is exactly the
+  // mixed-denominator bug this frame exists to stop. Fall back to the kernel figure only
+  // when no window facts exist (a session with no route window, or a unit fixture).
+  const pct = frameValues?.windowPct ?? Math.round(Math.min(nudge.contextUsage, 1) * 100)
   const frame = renderTemplate(
     emergency ? prompts.nudge.emergency : prompts.nudge.normal,
-    { pct, philosophy: prompts.philosophy },
+    {
+      pct,
+      philosophy: prompts.philosophy,
+      tokens: frameValues?.tokens ?? 0,
+      windowPct: frameValues?.windowPct ?? pct,
+      ceiling: frameValues?.ceiling ?? 0,
+      raw: frameValues?.raw ?? 0,
+      room: frameValues?.room ?? 0,
+      change: frameValues?.change ?? '0',
+      linePct: frameValues?.linePct ?? 0,
+      leftPct: frameValues?.leftPct ?? 0,
+    },
   )
   const parts: string[] = [frame]
 
   // Context breakdown (kernel style, from NudgeDecision.contextBreakdown).
   if (nudge.contextBreakdown) {
     const bd = nudge.contextBreakdown
+    // The signed Δ first — the pacing signal — then the shares. In the old order the
+    // Δ sat under a 5-field breakdown and was the line readers skipped.
+    if (bd.change !== 0) {
+      const change = renderTemplate(prompts.nudge.change, { change: signedK(bd.change) })
+      if (change !== '') parts.push(change)
+    }
     const breakdown = renderTemplate(prompts.nudge.breakdown, {
       system: Math.round(bd.system / 1000),
       tool: Math.round(bd.tool / 1000),
@@ -934,32 +1314,28 @@ function renderNudgeFromTemplates(
       text: Math.round(bd.text / 1000),
     })
     if (breakdown !== '') parts.push('', breakdown)
-    if (bd.growth > 0) {
-      const growth = renderTemplate(prompts.nudge.growth, { growth: Math.round(bd.growth / 1000) })
-      if (growth !== '') parts.push(growth)
-    }
   }
 
   // HOW_TO_COMPRESS_RULES as guidance (kernel puts it in every nudge).
   if (prompts.nudge.guidance !== '') parts.push('', prompts.nudge.guidance)
 
-  // Tier line (distillation / condensation suggestion) + tier-specific rules.
-  if ((nudge.tier === 2 || nudge.tier === 3) && (nudge.tierTargetBlocks?.length ?? 0) > 0) {
-    const targets = nudge.tierTargetBlocks!
-    const summarySeqs = targets
-      .map((block) => summarySeqOfKernelBlock(session, block.blockId))
-      .filter((seq): seq is number => seq != null)
-      .sort((a, b) => a - b)
+  // Tier line (distillation / condensation suggestion) + tier-specific rules. A tier whose
+  // targets have all lost their carrier node has nothing left to distill, so it falls through to
+  // the range table instead of naming seqs the model cannot address.
+  const tierSeqs = (nudge.tier === 2 || nudge.tier === 3)
+    ? liveTierSeqs(session, nudge.tierTargetBlocks ?? [])
+    : []
+  if (nudge.tier !== null && tierSeqs.length > 0) {
     const pending = nudge.tier === 2 ? nudge.breakdown?.pendingT2 : nudge.breakdown?.pendingT3
     const tokens = typeof pending === 'number' ? pending : 0
     const tierLine = renderTemplate(prompts.nudge.tier, {
       tier: nudge.tier,
-      count: targets.length,
+      count: tierSeqs.length,
       prevTier: nudge.tier - 1,
       tokens,
-      seqs: summarySeqs.join(', '),
-      firstSeq: summarySeqs[0] ?? 'n/a',
-      lastSeq: summarySeqs[summarySeqs.length - 1] ?? 'n/a',
+      seqs: tierSeqs.join(', '),
+      firstSeq: tierSeqs[0] ?? 'n/a',
+      lastSeq: tierSeqs[tierSeqs.length - 1] ?? 'n/a',
     })
     if (tierLine !== '') parts.push(tierLine)
     // Tier-specific rules from kernel (TIER2_DISTILL_RULES / TIER3_CONDENSE_RULES).

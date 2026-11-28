@@ -16,11 +16,14 @@
  *   FC-3  the elected price is a suffix of the live surface (never above the total)
  *   FC-4  the plain `content` path prices its own fold (per-block line plus a
  *         `Fold cost:` line) — a non-condense fold needs a payback denominator too
+ *   FC-5  the per-block line also prices the summary it just wrote (`summary ~Nt
+ *         resident`) — "reclaimed" alone is not the net, because the note is new
+ *         permanent surface
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createCore, type CompressionCore } from '../src/kernel/index.ts'
+import { createCore, defaultCountTokens, type CompressionCore } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor } from '../src/config.ts'
@@ -164,7 +167,7 @@ test('FC-2: a plain condense reports the PRE-FOLD re-prefill price in `re-prefil
   assert.ok(pick.foldCostTokens > 0, 'the election prices a non-zero re-prefill: ' + pick.foldCostTokens)
 
   const text = await compressCall(session, env, 'fc2', { condense: { summary: NOTE } })
-  const reported = reportedFoldCost(/re-prefills (\d+)t once/, text)
+  const reported = reportedFoldCost(/re-prefills ~?(\d+)t once/, text)
   assert.ok(reported > 0, 'the plain-branch re-prefill is non-zero: ' + text)
   assert.equal(reported, pick.foldCostTokens,
     'the reported price equals the election-time pricing: ' + reported + ' vs ' + pick.foldCostTokens)
@@ -207,4 +210,31 @@ test('FC-4: the plain `content` path reports its own re-prefill — no fold land
   const liveTotal = surfaceSuffixTokens(session)[0] ?? 0
   assert.ok(reported <= liveTotal,
     'the price is a suffix of the live surface: ' + reported + ' <= ' + liveTotal)
+})
+
+test('FC-5: the block line also prices the note you just wrote — the reclaimed figure alone is not the net', async () => {
+  // "reclaimed" counts only the bytes folded AWAY. The summary that replaces them is
+  // new permanent surface, so a fold trading 120K of messages for a 19K-character note
+  // printed as a 120K saving. Measured on a live session: 83 summaries, 305K characters
+  // resident = ~64% of the context, none of it visible as a cost at write time.
+  const env = makeEnv()
+  const session = batchFixture('foldcost-summary')
+  const pick = elect(session, env, 5)
+  const span = pick.spans[0]
+  assert.ok(span !== undefined, 'the election carries at least one span: ' + JSON.stringify(pick.spans))
+
+  const text = await compressCall(session, env, 'fc5', {
+    content: [{ startSeq: span.start, endSeq: span.end, summary: NOTE }],
+  })
+  const summaryFigure = text.match(/summary ~(\d+)t resident/)?.[1]
+  assert.ok(summaryFigure !== undefined, 'the block line names the summary cost: ' + text)
+  const summaryTokens = Number(summaryFigure)
+  assert.ok(summaryTokens > 0, 'the summary cost is a real figure, not 0: ' + text)
+  // It prices the note that was passed in — the frame plus a little — and never the
+  // folded-away range it is standing in for.
+  assert.ok(summaryTokens < defaultCountTokens(NOTE) * 2,
+    `the figure is the note, not the surface: ${summaryTokens} vs ${defaultCountTokens(NOTE)}`)
+  const reclaimed = Number(text.match(/~(\d+) tokens reclaimed/)?.[1] ?? 0)
+  assert.ok(reclaimed > summaryTokens,
+    `the note is cheaper than what it replaced: ${reclaimed} > ${summaryTokens}`)
 })

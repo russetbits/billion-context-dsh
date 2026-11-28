@@ -1,4 +1,3 @@
-import type { MessageContentStore } from "./content-store.ts";
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 export type MessageContentType = "text" | "tool-call" | "tool-result" | "reasoning";
 export interface CoreMessage {
@@ -50,6 +49,15 @@ export interface CompressionBlock {
      *  distillation, consumed-by-parent) — those keep the legacy resurrection
      *  behavior. */
     expanded?: boolean;
+    /** Opaque-consumed block: the rows it covers were folded by ANOTHER compaction
+     *  backend on the same session. Registered so `coveredMessageIds` keeps those rows
+     *  out of the compressible geometry (a foreign fold is not ours to re-do), but it
+     *  never enters `pendingByTier`, the tier recommendation, or T2/T3 distillation —
+     *  we cannot rewrite another backend's summary, and recommending its rows would
+     *  report reclaimable bytes the surface keeps paying. Ids of such a block live in
+     *  their own namespace, never `bN` (a `bN` on a block the kernel never created is a
+     *  ref the model can name and `blockById` cannot resolve). */
+    opaque?: boolean;
     /** Refold-in-place marker (#398): the block's content was restored into the
      *  live context by an inline decompress, so its folded state is temporary.
      *  compress() updates such a block IN PLACE (same id, replaced summary, flag
@@ -74,55 +82,16 @@ export interface MessageRefMap {
     byRef: Record<string, string>;
 }
 export interface NudgeState {
-    lastPerMessageNudgeTokens: number;
+    /** What the provider billed the prompt at the LAST injected nudge; 0 means
+     *  no nudge has ever been shown. This is the only pacing record the gate
+     *  reads — the movement signal is `tokenCount - this`. */
     lastNudgeShownTokens: number;
-    baselineTokens: number;
+    /** Host-carried anchors the kernel round-trips (e.g. the last run id). */
     anchors: Record<string, unknown>;
-    /** Per-tier cadence baseline: the tokenCount at which that tier last had a
-     *  nudge injected. A tier is allowed to inject again only once
-     *  `tokenCount - lastShownByTier[tier] >= growthFloor`, independent of other
-     *  tiers. Using a record (not N named fields) so adding tier 4+ needs no
-     *  schema change. */
-    lastShownByTier: Record<number, number>;
 }
 export interface CompressionStats {
     tokensCompressed: number;
     compressionCount: number;
-    /** Cumulative tokens reclaimed by absorb (instant tool-result hiding). Optional for pre-absorb persisted states. */
-    absorbedTokens?: number;
-    /** Cumulative images downscaled at arrival (image pre-compression, #353). Optional for pre-feature persisted states. */
-    imagesShrunk?: number;
-    /** Cumulative decoded-byte savings from image downsampling. */
-    imageBytesSaved?: number;
-    /** Cumulative estimated-token savings from image downsampling. */
-    imageTokensSaved?: number;
-    /** Cumulative messages stored in the CCR content store. Optional for pre-CCR persisted states. */
-    storedCount?: number;
-    /** Cumulative successful acp_retrieve calls. Optional for pre-CCR persisted states. */
-    retrievalCount?: number;
-}
-/** One instant tool-result absorption: the original tool-call + tool-result
- *  pair is hidden from view once recorded; the model's absorb call (carrying
- *  the distilled summary) remains as the durable record. */
-export interface AbsorbRecord {
-    toolCallId: string;
-    callMessageId: string;
-    resultMessageId: string;
-    absorbCallId?: string;
-    summary: string;
-    tokensReclaimed: number;
-    createdAt: number;
-}
-export interface AbsorbConfig {
-    enabled: boolean;
-    /** Model-facing absorb tool name (adapters may rename, e.g. acp_absorb). */
-    toolName: string;
-    /** Only tool results >= this many tokens get the forced absorb prompt. 0 = all. */
-    minToolTokens: number;
-    /** Only prompt when context usage >= this fraction of modelContextLimit. 0 = size gate alone. */
-    contextThresholdPct: number;
-    /** Tool-name patterns (glob suffix allowed) never absorbable, independent of protectedTools. */
-    excludeTools: string[];
 }
 /** Emitted when the session's irreducible floor (system prompt + block
  *  summaries + protected zones + small uncompressible tail) exceeds
@@ -141,95 +110,17 @@ export interface TerminalEscapeSignal {
     /** Consecutive events the terminal condition has held. */
     stuckEvents: number;
 }
-/** A persistent reminder recorded via the acp_rule tool (see rules.ts).
- *  Injected into the system prompt every turn by the adapter and hard-protected
- *  from compression. Ids are never re-issued (see nextRuleId). */
-export interface RuleRecord {
-    id: string;
-    text: string;
-}
-/** Persistent-rule ("acp_rule") feature settings (see rules.ts). Absent or
- *  enabled !== true = feature off — the adapter never injects the tool; kernel
- *  protection is unconditional but side-effect-free without acp_rule messages.
- *  Deviates from kernel#282's original "no Config field" stance: hosts gate the
- *  feature and carry their limit overrides through the resolved Config
- *  (billion-context#750 reads config.rules.enabled + resolveRuleLimits). */
-export interface RulesConfig {
-    enabled?: boolean;
-    maxRules?: number;
-    maxRuleChars?: number;
-}
-export interface CrushStrategyOverride {
-    /** Set false to disable this strategy even when crush is enabled. Default true. */
-    enabled?: boolean;
-    /** Tool-name patterns (glob suffix allowed) this strategy skips. */
-    excludeTools?: string[];
-}
-/** Deterministic tool-result compression ("crush") — tier 1 of the absorb
- *  gate (see crush.ts). Absent/disabled = feature off. */
-export interface CrushConfig {
-    enabled: boolean;
-    /** Minimum relative size reduction to accept a crushed result. In (0, 1]. */
-    minReduction: number;
-    /** Per-strategy toggles/exclusions keyed by plugin id (json-fold, code-trim, log-select, ...). */
-    strategies?: Record<string, CrushStrategyOverride>;
-}
-export type ImageFormat = "webp" | "jpeg" | "png";
-export interface ImageShrinkRecord {
-    ref: string;
-    rawMessageId: string;
-    mediaType: string;
-    format: ImageFormat;
-    /** Decoded byte length of the original payload. */
-    originalBytes: number;
-    /** Decoded byte length after encoding. */
-    shrunkBytes: number;
-    /** Kernel token estimate of the original payload. */
-    tokensBefore: number;
-    /** Kernel token estimate of the shrunk payload. */
-    tokensAfter: number;
-    createdAt: number;
-}
-export interface CcrConfig {
-    enabled: boolean;
-    /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). */
-    toolName: string;
-    /** Only tool results >= this many tokens are stored + replaced. 0 = all. */
-    minToolTokens: number;
-    /** Tool-name patterns (glob suffix allowed) never CCR-stored, independent of protectedTools. */
-    excludeTools: string[];
-    /** Max characters for the placeholder's head/command preview. */
-    maxHeadChars: number;
-    /** Retrieved originals below this many tokens are inlined into the
-     *  acp_retrieve tool result; at/above it they are exported to a file under
-     *  the host-provided export dir (pointer rides the tool result). Default
-     *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
-    retrieveInlineTokens?: number;
-}
 export interface CompressionState {
     blocks: CompressionBlock[];
     messageRefs: MessageRefMap;
     nudge: NudgeState;
     stats: CompressionStats;
-    /** Instant tool-result absorption records. Optional: pre-absorb persisted states lack it. */
-    absorbed?: AbsorbRecord[];
     /** Consecutive processTurn events at/above truncate.threshold where no tier
      *  could reclaim the benefit floor AND emergency truncation saved nothing
      *  (#300). Drives the terminalEscape signal; reset by usage dropping below
      *  threshold, viable compression appearing, truncation savings, or a
      *  successful applyCompression. Optional for pre-existing persisted states. */
     terminalStreak?: number;
-    /** Persistent reminders recorded via acp_rule (see rules.ts). Optional:
-     *  pre-rules persisted states lack it. */
-    rules?: RuleRecord[];
-    /** Monotonic rule-id counter (`rule${n}`). Never reset by remove/clear so an
-     *  issued id is never re-issued with different content. Optional: defaults
-     *  to 1 when absent on older persisted states. */
-    nextRuleId?: number;
-    /** image_full sticky-restore: refs whose images were restored to full resolution for the rest of the session. MUST be cleared on compaction reset (resetImageFullState) — refs are re-issued after state reset, so stale entries would misattribute. Optional: pre-feature persisted states lack it. */
-    imageFullRestored?: string[];
-    /** Arrival-time downsample records (#353). Optional: pre-feature persisted states lack it. */
-    imageShrinks?: ImageShrinkRecord[];
     /** Padded refs (mNNNNN) of HIDDEN orphan compress call/result messages — the
      *  orphans beyond the keep-last-N window that hide-consumed removed from the
      *  visible view this turn. Written every processTurn by the hide-compress-calls
@@ -239,16 +130,6 @@ export interface CompressionState {
      *  this set and keeps the clear "cannot be anchored" error. Optional for
      *  pre-feature persisted states. */
     hiddenOrphanRefs?: string[];
-    /** Exact inbound ids of the PREVIOUS processTurn pass (pre-pipeline,
-     * converter-derived). Continuity signal for reconcile-live-ids (#462): an
-     * id that is covered by a fold but was present in the prior pass is the
-     * folded original's RESEND (stateless hosts resend full history every
-     * turn) and must keep its id so prune drops it; the same id absent from
-     * the prior pass is a genuinely new identical instance and gets renumbered
-     * (#1476). Optional: pre-feature persisted states lack it — one pass of
-     * 0.0.95 semantics (renumber nothing), self-heals once written. Written
-     * every processTurn. */
-    lastPassIds?: string[];
     nextBlockId: number;
     nextRunId: number;
 }
@@ -264,32 +145,19 @@ export interface TierConfig {
 }
 export interface NudgeConfig {
     maxContextLimitPct: number;
-    minContextLimitPct: number;
     frequency: number;
     iterationThreshold: number;
     force: "soft" | "strong";
-    growthRatio: number;
-    /** Adaptive growth threshold = modelContextLimit × this ratio, clamped to [growthFloor, growthCap]. Default 0.05 (5%). */
-    growthFloor: number;
-    /** Upper clamp for adaptive growth threshold. Default 50000. */
-    growthCap: number;
-    /** Anti-thrashing: suppress nudge unless growth ≥ max(minGrowthFloor, minGrowthRatio × growthTokens). Default 5000. */
-    minGrowthFloor: number;
-    /** Ratio for growth floor: max(minGrowthFloor, minGrowthRatio × growthTokens). Default 0.45. */
-    minGrowthRatio: number;
-    /** Emergency override: always nudge when usage ≥ this fraction. Default 0.98 (98%). */
+    /** Share of the window that counts as "the context moved", in either
+     *  direction: the nudge fires when |provider-billed − record| reaches
+     *  `modelContextLimit × this`. Default 0.10. Never below
+     *  `compress.minCompressRange`, so a window too small to carry a legal fold
+     *  cannot turn every step into a nudge. */
+    changeFloorPct: number;
+    /** Emergency override: always nudge when usage ≥ this fraction. Default 0.95
+     *  (the DSH engine ships 0.85 on top of it — `DEFAULT_CONFIG` in `src/index.ts` —
+     *  so the forced nudge lands before the host's 0.80 line instead of after it). */
     emergencyThresholdPct: number;
-    /** Growth multiplier for the tier-2 trigger: T2 distillation fires when T2
-     *  pending ≥ nudgeGrowthTokens × this multiplier AND T2 > T1 effective.
-     *  Default 1.5. */
-    tier2GrowthMultiplier: number;
-    /** Minimum tokens the pressure band (usage ≥ maxContextLimitPct /
-     *  emergencyThresholdPct) must be able to reclaim before injecting. Below
-     *  this, the rewrite reclaims almost nothing while high usage keeps the
-     *  band hot — each "success" resets the baselines and re-injects next turn
-     *  (zero-yield loop, #198). Default: max(5000, round(modelContextLimit ×
-     *  0.01)). Set 0 to restore the legacy any-pending behavior. */
-    minPressureBenefitTokens?: number;
 }
 export interface TruncateConfig {
     threshold: number;
@@ -329,7 +197,7 @@ export interface Config {
      *  message). Matching tool calls/results stay compressible even while they
      *  sit in the recent tail, so large spent results (file bodies, command
      *  output) can be reclaimed immediately instead of aging out of the window.
-     *  `undefined` = built-in default list (decompress/search_context/read/bash);
+     *  `undefined` = built-in default list (decompress/search_context/recall/read/bash);
      *  an explicit array — including `[]` — replaces the default verbatim
      *  (`[]` excludes nothing: every recent tool result keeps its zone
      *  protection while in the window). */
@@ -346,15 +214,6 @@ export interface Config {
     preserveRecentMessages: number;
     preserveRecentTokens: number;
     modelContextLimit: number;
-    /** Instant tool-result absorption (see absorb.ts). Absent/disabled = feature off. */
-    absorb?: AbsorbConfig;
-    /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
-    rules?: RulesConfig;
-    /** Deterministic tool-result compression, tier 1 of the absorb gate (see crush.ts). Requires absorb enabled. */
-    crush?: CrushConfig;
-    /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
-    ccr?: CcrConfig;
-    messageFilters?: import("./filter/types.ts").MessageFiltersConfig;
 }
 export interface CompressibleRange {
     startRef: string;
@@ -406,7 +265,9 @@ export interface ContextBreakdown {
     code: number;
     text: number;
     total: number;
-    growth: number;
+    /** Signed delta against the size shown at the last nudge (negative = the surface
+     *  SHRANK, which a fold caused and the model must see just like growth). */
+    change: number;
 }
 export interface NudgeDecision {
     shouldInject: boolean;
@@ -433,26 +294,24 @@ export interface NudgeDecision {
  *  renamed or removed. */
 export interface NudgeBreakdown {
     usage: number;
-    growth: number;
-    growthReference: number;
-    effectiveThreshold: number;
-    nudgeGrowthTokens: number;
-    growthFloor: number;
-    hasPendingNudge: number;
+    /** Signed size delta since the last nudge (the gate fires on |change|). */
+    change: number;
+    /** The record `change` is measured against (0 = no nudge shown yet). */
+    changeReference: number;
+    /** Tokens of movement that make the next nudge worth showing. */
+    changeFloor: number;
+    /** At or above `maxContextLimitPct` — a label on the reason, not a gate. */
     overLimit: number;
+    /** Inside the emergency band: every step gets a nudge, movement or not. */
     emergencyOverride: number;
     pendingT1: number;
     pendingT2: number;
     pendingT3: number;
-    /** Max pending across all tiers — compared against minPressureBenefit by the
-     *  emergency-truncate node to detect a terminal floor (#300). */
+    /** Max pending across all tiers; the terminal-floor check (#300) treats a
+     *  streak of turns where this is 0 AND truncation saves nothing as a
+     *  session that no kernel action can bring back under the line. */
     maxPending: number;
     [key: string]: number;
-}
-export interface ResolvedBoundary {
-    startIndex: number;
-    endIndex: number;
-    protectedGaps: number[];
 }
 export interface ApplyCompressionResult {
     state: CompressionState;
@@ -482,10 +341,6 @@ export interface ProcessTurnResult {
     /** Set when emergency truncation ran at/above its threshold but reclaimed
      *  nothing — hosts should warn-log this (it was silent before, #300). */
     truncationSkipped?: string;
-    /** Per-session content store after this turn (pass back as input.contentStore
-     *  next turn and persist via the host's own mechanism). Always present;
-     *  empty until CCR stores something. */
-    contentStore: MessageContentStore;
 }
 export interface StatusReport {
     contextUsage: number;
@@ -496,4 +351,3 @@ export interface StatusReport {
     tokensCompressed: number;
     breakdown: Record<string, number>;
 }
-//# sourceMappingURL=types.d.ts.map

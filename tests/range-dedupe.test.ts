@@ -1,5 +1,5 @@
 /**
- * round-16 review Q2 — ONE seq range can arrive through several kernel ref edges (a
+ * a review pass — ONE seq range can arrive through several kernel ref edges (a
  * multi-call assistant node resolves through its `${seq}#${callId}` SUB-ids), so the same span
  * reaches the caller more than once. The dedupe lives INSIDE `buildCompressibleSeqRanges`, the
  * single source every caller reads, because `compactForOverflow` sums `remainingReclaim` over

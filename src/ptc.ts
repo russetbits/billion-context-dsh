@@ -31,11 +31,15 @@ export type ResolvedCallStyle = 'native' | 'ptc'
 /**
  * Verbatim substrings of the host's PTC executor output — both appear in the
  * ASSEMBLED system prompt of a PTC session:
- * - `PTC_ONLY_INSTRUCTION` (`dsh-tool-executor-ptc/lib/index.js:1704`),
+ * - `PTC_ONLY_INSTRUCTION` (the template of that name in
+ *   `@deepseek-ai/dsh-tool-executor-ptc`),
  * - the `run_code` SDK instructions header, emitted by BOTH the TS and the
- *   Python SDK variant (`:916` / `:1639`).
+ *   Python SDK variant — one builder in that package returns both shapes, which
+ *   is why one header string is enough to cover either.
  * Matching on the host's own constants (not on a config key) is what keeps this
- * correct when the mode arrives from a preset the engine cannot read.
+ * correct when the mode arrives from a preset the engine cannot read. Cited by
+ * symbol: the bundle line numbers differ on every host release (AGENTS §
+ * plain-language rule), so a number here would rot and be trusted anyway.
  */
 export const PTC_MARKERS: readonly string[] = [
   'is the only tool you can call directly',

@@ -23,7 +23,7 @@
 ## 2. 关键依赖事实（已验证）
 
 - **#75 Phase 1 已合入 main（随 v0.2.22 发布）。** 本段记录的是合入前的状态：当时 main = `bb9f2f6`（release v0.2.21），无 `src/settings.ts`；分支 `feat/runtime-settings-75` 有该文件但未合并，且基于 v0.2.20 之前。PR 合并仅人工，无法拉进一个以 main 为基的 PR。
-- **因此预设先落在组合配置层**：引擎构造时读 `config.preset`，随 bundle 安装或 `cordis.patch.yml` 的 `config:` 生效，今天就能用。等 #75 把六个标量键接进 settings 命名空间后，再把 `preset` 别名暴露到同一通道是个小跟进（不与 #75 冲突——#75 加的是六个标量键，不是预设别名，两者正交）。
+- **因此预设先落在组合配置层**：引擎构造时读 `config.preset`，随 bundle 安装或 `cordis.patch.yml` 的 `config:` 生效，今天就能用。#75 已落地：六个标量键已进 settings 命名空间，可经 `/acp-prune config` 热改。把 `preset` 别名也暴露进同一通道仍未做，是一个正交的小跟进（#75 加的是六个标量键，不含预设别名），做之前 `preset` 只有组合行能设。
 - **拼错 preset 会让 profile 起不来**：bundle 行本身刻意不带 `config`（AGENTS.md 硬性规则 8），所以 `preset` 只能来自用户自己写的同 id `compaction-acp` 行；该行构造抛错即挂载失败，profile 会在配置修好前一直无法启动。这是 fail-fast 的既定行为（与自定义提示词模板同一类），值得在 README 里说明，避免用户把它当成崩溃。
 
 ## 3. 五档取值
@@ -74,7 +74,7 @@ return {
 
 ## 6. 明确不做的事（留给 owner）
 
-- **`growthRatio`**：内核 `nudge.growthRatio`（默认 0.05）已存在，今天就能经 `coreOverrides.nudge.growthRatio` 调（v0.2.13 修好了这条通路）。是否提升为一等命名键 / 进预设 / 进 UI——owner 拍板。
+- **`growthRatio`**：内核 `nudge.growthRatio`（默认 0.05）已存在，`coreOverrides.nudge.growthRatio` 的写入通路也确实通着（v0.2.13 修好了这条通路），**但它当前不改变任何结果**：`resolveAdaptiveGrowth` 算的是 `min(growthCap, max(growthFloor, window × growthRatio))`，而默认 `growthFloor = growthCap = 50000` 把区间压成一个点，实测 96K / 128K / 200K / 262K 窗口下恒为 50000，覆盖成 0.25 亦然。真正生效需要同时显式放开两个边界（如 `growthFloor: 8000, growthCap: 50000`）。是否提升为一等命名键 / 进预设 / 进 UI，以及要不要把默认区间放开成随窗口缩放——owner 拍板。
 - **`protectedLastMessages`**：内核无同名项，最接近的是顶层 `preserveRecentMessages`（+ `preserveRecentTokens`、`protectedTools`）。同样不是一等旋钮，是否采纳由 owner 决定。
 
 这两项都不进预设，避免把一个「五档阈值包」悄悄扩成「一堆杂旋钮包」，也避免替 owner 做架构取舍。
@@ -87,5 +87,5 @@ return {
 
 ## 8. 后续 TODO
 
-- #75 Phase 1 落地后：把 `preset` 别名暴露进 settings 命名空间，`/acp-prune config set preset <tier>` 热切换（与六个标量键同一通道）。`src/settings.ts` 现无 `preset`（未知键按未知键拒绝），所以当前只有组合行能设置它。
+- 未做的小跟进：把 `preset` 别名暴露进 settings 命名空间，`/acp-prune config set preset <tier>` 热切换（与六个标量键同一通道）。六个标量键这一步（#75）已落地，缺的只是别名这一层。`src/settings.ts` 现无 `preset`（未知键按未知键拒绝），所以当前只有组合行能设置它。
 - owner 决策后：视需要把 `growthRatio` / `protectedLastMessages` 提为一等键或纳入预设维度。

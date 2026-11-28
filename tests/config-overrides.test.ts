@@ -69,7 +69,7 @@ test('without coreOverrides the pct patch still applies over kernel defaults', (
   assert.equal(config.nudge.emergencyThresholdPct, 0.85)
   // Untouched growth knobs keep the kernel defaults — referenced via
   // defaultConfig rather than pinned literals so the merge behavior under test
-  // stays decoupled from any one acp-kernel version's constant.
+  // stays decoupled from the kernel's own constant.
   assert.equal(config.nudge.growthFloor, defaultConfig(128000).nudge.growthFloor)
   assert.equal(config.nudge.growthCap, defaultConfig(128000).nudge.growthCap)
 })

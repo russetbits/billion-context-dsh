@@ -493,6 +493,46 @@ test('PR1: host CONTENT plugin rows fold like main — neither policy nor the us
   assert.ok(!after.some((range) => range.start <= unknown && unknown <= range.end), 'an unknown plugin still acts as a barrier')
 })
 
+test('an earlier pass: a per-step time-context notice is foldable, so it no longer splits the surface', () => {
+  // 43 of these per live session were permanent barriers under the old default —
+  // they chopped the surface until no gap cleared the election minimum. Folding one
+  // re-injects nothing (the host re-authors on its own clock, and its `retained`
+  // text gate lives in memory, not on the surface), so it must fold like content.
+  const noticeRow = (session: Session, i: number): number => appendPluginRow(session, {
+    kind: 'time-context',
+    form: 'snapshot',
+    sections: [{ name: 'time-context', text: `Time sampled while preparing turn ${i + 1}, step 1: 2026-11-28T13:43:50+08:00[Asia/Shanghai]` }],
+  })
+  const build = (noticeCount: number): { session: Session; notices: number[] } => {
+    const session = Session.create(`time-context-folds-${noticeCount}`)
+    appendTurn(session, 1)
+    appendUser(session, longText('q0', 0))
+    appendAssistant(session, longText('a0', 1), 1, 1)
+    const notices: number[] = []
+    for (let i = 0; i < noticeCount; i += 1) notices.push(noticeRow(session, i))
+    appendUser(session, longText('q1', 2))
+    appendAssistant(session, longText('a1', 3), 1, 3)
+    return { session, notices }
+  }
+  const { session, notices } = build(3)
+  for (const seq of notices) {
+    assert.equal(classifySurfaceEvent(sessionEventsOf(session)[seq]!), 'metadata', `seq ${seq} is metadata, not a barrier`)
+    assert.equal(isRealUserTurn(sessionEventsOf(session)[seq]!), false, `seq ${seq} must not win the protected tail`)
+  }
+  const ranges = buildCompressibleSeqRanges(session, wholeSurfaceRangeView(session), { preserveRecent: 0 })
+  const covers = (seq: number): boolean => ranges.some((range) => range.start <= seq && seq <= range.end)
+  assert.ok(notices.every(covers), 'every notice sits inside an offered foldable range — folding them is not silently disabled')
+  // The decisive part: adding notices must not carve the surface into more pieces.
+  const bare = build(0)
+  const bareRanges = buildCompressibleSeqRanges(bare.session, wholeSurfaceRangeView(bare.session), { preserveRecent: 0 })
+  assert.equal(ranges.length, bareRanges.length, `notices must not add fold barriers (${bareRanges.length} without, ${ranges.length} with)`)
+  // The conservative default is untouched: an unaudited direct kind still walls.
+  const unknown = appendPluginRow(session, { kind: 'some-future-host-channel', form: 'snapshot' })
+  assert.equal(classifySurfaceEvent(sessionEventsOf(session)[unknown]!), 'instruction')
+  const after = buildCompressibleSeqRanges(session, wholeSurfaceRangeView(session), { preserveRecent: 0 })
+  assert.ok(!after.some((range) => range.start <= unknown && unknown <= range.end), 'an unknown direct kind still acts as a barrier')
+})
+
 test('PR1: an identity-less instruction row is never guarded (issue #71 review S3)', () => {
   const session = Session.create('legacy-instruction-row')
   appendTurn(session, 1)
@@ -622,4 +662,102 @@ test('PR #196: handleCompress hard-rejects a span covering the newest real user 
   assert.match(human.text, /rejected/)
   assert.match(human.text, /active user message must stay live/, '/acp-prune compress names the user-turn reason too')
   assert.doesNotMatch(human.text, /injected instruction row/, 'a user-turn-only hit is not mislabelled as an instruction row')
+})
+
+/**
+ * an earlier pass (host 0.2.3 audit). Two kinds of host-authored user rows were falling
+ * into the conservative `instruction` default, and both directions were wrong:
+ *
+ * - A goal round (`dsh-goal-round-driver`: `createUserMessage(renderGoalRoundPrompt,
+ *   { kind:'goal', goalId, revision, round })`) or a scheduled delivery
+ *   (`dsh-schedule`: `agent.followup(createUserMessage({ kind:'schedule' }))`) is a
+ *   real instruction the agent is following. As `instruction` it never reached
+ *   `isRealUserTurn`, so the protected tail anchored on an older human turn and the
+ *   newest live instruction became foldable — the issue #71 class, reversed.
+ * - One-shot notices (`tool-jobs` job-completion, `model-selection` route change,
+ *   `repeat-tool-reminder` repeated-call nudge) are synthetic: authored once when
+ *   the event happens, never re-sent because a copy vanished, and read back by
+ *   their own projections from the raw `session/event` stream — so they belong with
+ *   `time-context` as foldable metadata instead of sitting as permanent barriers.
+ *
+ * A relayed agent message (`dsh-subagent`, `kind:'agent-message'`, form 'relay') is
+ * genuine content but is not the human speaking: it must not win the protected tail.
+ */
+/**
+ * an earlier pass (host 0.2.3 audit). Two kinds of host-authored user rows were falling
+ * into the conservative `instruction` default, and both directions were wrong:
+ *
+ * - A goal round (`dsh-goal-round-driver`: `createUserMessage(renderGoalRoundPrompt,
+ *   { kind:'goal', goalId, revision, round })`) or a scheduled delivery
+ *   (`dsh-schedule`: `agent.followup(createUserMessage({ kind:'schedule' }))`) is a
+ *   real instruction the agent is following. As `instruction` it never reached
+ *   `isRealUserTurn`, so the protected-tail anchor sat on an older human turn and
+ *   the newest live instruction was offered for folding — the issue #71 class,
+ *   reversed. On an unattended goal run that deletes the objective being followed.
+ * - One-shot notices (`tool-jobs` job-completion, `model-selection` route change,
+ *   `repeat-tool-reminder` repeated-call nudge) are synthetic: authored once when
+ *   the event happens, never re-sent because a copy vanished, and read back by
+ *   their own projections from the raw `session/event` stream — so they belong with
+ *   `time-context` as foldable metadata instead of splitting the surface into
+ *   permanent barriers forever.
+ *
+ * A relayed agent message (`dsh-subagent`, `kind:'agent-message'`, form 'relay') is
+ * genuine content but is not the human speaking: it must not win the protected tail.
+ */
+/** Append a host-authored user row in the real durable shape; return its surface seq. */
+function appendHostRow(session: Session, source: Record<string, unknown>, text = 'host-authored row'): number {
+  session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source }), { surfaceOp: 'append' })
+  return sessionEventsOf(session).length - 1
+}
+
+test('an earlier pass: goal rounds and scheduled deliveries are protected real turns; host notices are foldable metadata', () => {
+  const session = Session.create('deliveries')
+  appendTurn(session, 1)
+  appendUser(session, longText('q0', 0))
+  const q0 = sessionEventsOf(session).length - 1 // the first appended row after turn/start
+  appendAssistant(session, longText('a0', 1), 1, 1)
+  const jobNotice = appendHostRow(session, { kind: 'tool-jobs', form: 'notice', summary: 'bash finished' })
+  const modelSwitch = appendHostRow(session, { kind: 'model-selection', form: 'notice', summary: 'route a → b' })
+  const repeat = appendHostRow(session, { kind: 'repeat-tool-reminder', form: 'notice', summary: 'bash × 3' })
+  const relay = appendHostRow(session, { kind: 'agent-message', form: 'relay', senderSessionId: 'other-session' })
+  const oldGoal = appendHostRow(session, { kind: 'goal', goalId: 'g1', revision: 1, round: 2 })
+  const scheduled = appendHostRow(session, { kind: 'schedule' })
+  const unknown = appendHostRow(session, { kind: 'future-host-channel' })
+  appendAssistant(session, longText('a1', 2), 1, 2)
+  appendUser(session, longText('q1', 3))
+  appendAssistant(session, longText('a2', 4), 1, 4)
+
+  const at = (seq: number) => sessionEventsOf(session)[seq]!
+  for (const seq of [oldGoal, scheduled]) {
+    assert.equal(classifySurfaceEvent(at(seq)), 'real', `host delivery ${seq} is content, not policy`)
+    assert.equal(isRealUserTurn(at(seq)), true, `host delivery ${seq} is a real turn — it must be able to anchor protection`)
+  }
+  for (const seq of [jobNotice, modelSwitch, repeat]) {
+    assert.equal(classifySurfaceEvent(at(seq)), 'metadata', `one-shot notice ${seq} is metadata (not working-set content)`)
+    assert.equal(isRealUserTurn(at(seq)), false, `synthetic notice ${seq} must never win the protected tail`)
+  }
+  assert.equal(classifySurfaceEvent(at(relay)), 'real', 'a relayed agent message is content')
+  assert.equal(isRealUserTurn(at(relay)), false, '…but the sender is an agent, not the human')
+  assert.equal(classifySurfaceEvent(at(unknown)), 'instruction', 'the conservative default for an unaudited direct kind is intact')
+
+  const ranges = buildCompressibleSeqRanges(session, wholeSurfaceRangeView(session), { preserveRecent: 0 })
+  const covers = (seq: number): boolean => ranges.some((range) => range.start <= seq && seq <= range.end)
+  assert.ok(covers(q0), 'the human turn before the notices is still foldable (no accidental wall)')
+  assert.ok(covers(jobNotice) && covers(modelSwitch) && covers(repeat), 'the three notices no longer split the surface into barriers')
+  assert.ok(covers(relay), 'a consumed relay folds like any content')
+  assert.ok(covers(oldGoal) && covers(scheduled), 'a superseded goal round / scheduled delivery is cleanup, not a wall')
+  assert.ok(!covers(unknown), 'an unaudited direct kind still blocks the range')
+
+  // The protection consequence: a goal round that IS the newest real user turn
+  // anchors the tail, so it is guarded and never offered for folding.
+  const live = Session.create('goal-is-last')
+  appendTurn(live, 1)
+  appendUser(live, longText('q', 0))
+  const human = sessionEventsOf(live).length - 1
+  appendAssistant(live, longText('a', 1), 1, 1)
+  const newestGoal = appendHostRow(live, { kind: 'goal', goalId: 'g1', revision: 1, round: 3 })
+  const liveGuarded = guardedSurfaceSeqsOf(live)
+  assert.ok(liveGuarded.has(newestGoal), 'the newest goal round is guarded — an unattended run must not fold away the objective it is following')
+  const liveRanges = buildCompressibleSeqRanges(live, wholeSurfaceRangeView(live), { preserveRecent: 0 })
+  assert.ok(liveRanges.some((range) => range.start <= human && human <= range.end), 'everything before it stays foldable')
 })

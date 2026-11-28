@@ -41,6 +41,7 @@ import {
   type ToolEnvironment,
 } from '../src/tools.ts'
 import { foldPlanOf } from '../src/nudge.ts'
+import { billedRatioOf } from '../src/usage.ts'
 import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
 
 const NOTE = '## Task\nPin the batch merge re-prefill pricing contract.\n'
@@ -93,8 +94,8 @@ async function compressCall(session: Session, env: ToolEnvironment, callId: stri
 }
 
 /** An AGENTS.md injection row in the host shape — a GUARDED wall between runs. */
-function appendInstruction(session: Session, digest: string): void {
-  session.append('user/message', createUserMessage({
+function appendInstruction(session: Session, digest: string): number {
+  return session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'Instructions v' + digest + ': ' + longText('instr' + digest, 77) }],
     source: {
       kind: 'agent-instructions',
@@ -102,7 +103,7 @@ function appendInstruction(session: Session, digest: string): void {
       baseline: true,
       changes: [{ action: 'set', scope: './\u0000AGENTS.md', path: 'AGENTS.md', digest }],
     },
-  }), { surfaceOp: 'append' })
+  }), { surfaceOp: 'append' }).seq
 }
 
 /**
@@ -111,23 +112,29 @@ function appendInstruction(session: Session, digest: string): void {
  * fold-costs DESCEND positionally (earliest row = highest fold cost), so the
  * position order and the price order cross — the shape that broke the old
  * last-span pricing.
+ *
+ * The walls share ONE identity (no `baselineIdentity` in this fixture shape), so the
+ * LAST wall is the copy the host treats as current: a batch that swallows the earlier
+ * walls but keeps the newest one re-injects NOTHING (an earlier pass, RA-5), which is exactly
+ * the distinction BP-2 pins.
  */
-function batchFixture(id: string): Session {
+function batchFixture(id: string): { session: Session; walls: number[] } {
   const session = Session.create(id)
   appendTurn(session, 1)
+  const walls: number[] = []
   const runChars = [45000, 30000, 15000]
   for (let run = 0; run < runChars.length; run += 1) {
     for (let i = 0; i < 3; i += 1) {
       appendUser(session, prose('u' + run + i, runChars[run]! / 3))
       appendAssistant(session, prose('a' + run + i, runChars[run]! / 3))
     }
-    appendInstruction(session, 'w' + run)
+    walls.push(appendInstruction(session, 'w' + run))
   }
   for (let i = 0; i < 3; i += 1) {
     appendUser(session, prose('tail-u' + i, 6000))
     appendAssistant(session, prose('tail-a' + i, 6000))
   }
-  return session
+  return { session, walls }
 }
 
 const PRICING = { floorTokens: 0 }
@@ -146,7 +153,7 @@ const reportedFoldCost = (pattern: RegExp, text: string): number => {
 
 test('BP-1: foldPlanOf prices a multi-row batch ABOVE the last row\u2019s own fold cost', () => {
   const env = makeEnv()
-  const session = batchFixture('batch-price-plan')
+  const { session } = batchFixture('batch-price-plan')
   const suffix = surfaceSuffixTokens(session)
   const liveTotal = suffix[0] ?? 0
   // Rebuild the range rows the nudge table feeds foldPlanOf (same geometry the
@@ -168,34 +175,55 @@ test('BP-1: foldPlanOf prices a multi-row batch ABOVE the last row\u2019s own fo
 
 test('BP-2: the condense pick prices a multi-span batch at the EARLIEST rewrite point and the result line reports it', async () => {
   const env = makeEnv()
-  const session = batchFixture('batch-price-elect')
+  const { session, walls } = batchFixture('batch-price-elect')
   const pick = elect(session, env, 5)
   assert.ok(pick.spans.length >= 2, 'the fixture elects a multi-span batch: ' + JSON.stringify(pick.spans))
   const suffix = surfaceSuffixTokens(session)
   const firstStart = pick.spans[0]!.start
   const startIdx = session.surface.nodes.indexOf(firstStart)
   assert.ok(startIdx >= 0, 'the earliest span start is on the surface')
-  // The measured batch-merge formula, evaluated independently of the code, PLUS
-  // the host's re-injection: this fixture's walls ARE `baseline: true`
-  // instruction rows, and a multi-span batch swallows them, so the host injects
-  // a fresh baseline copy after the replace (measured live: folded 71,244t of
-  // which 65,577t were injected rows, and the next request re-prefilled 116,731t).
+  // The measured batch-merge formula, evaluated independently of the code, PLUS the
+  // host's re-injection — charged per IDENTITY against the CURRENT copy (an earlier pass): the
+  // fixture's walls share one identity, so the LAST wall is the copy the host considers
+  // current. A batch that swallows only the EARLIER walls leaves that copy standing and
+  // the host re-sends nothing (the live over-quote came from charging every injected row
+  // it swallowed: folded 71,244t of which 65,577t were injected rows, next request
+  // re-prefilled 116,731t).
+  const currentWall = walls[walls.length - 1]!
+  const foldsCurrent = pick.spans.some((span) => currentWall >= span.start && currentWall <= span.end)
+  const foldsSuperseded = pick.spans.some((span) => walls[0]! >= span.start && walls[0]! <= span.end)
+  if (foldsCurrent) {
+    assert.ok(pick.reinjectTokens > 0, 'the batch removed the CURRENT baseline copy ⇒ the host re-injects: '
+      + String(pick.reinjectTokens))
+  } else {
+    assert.equal(pick.reinjectTokens, 0,
+      'the batch swallowed only SUPERSEDED copies (the newest wall stays on the surface) ⇒ nothing re-injects')
+    assert.ok(foldsSuperseded, 'the batch really did swallow a superseded wall: ' + JSON.stringify(pick.spans))
+  }
   const expected = Math.max(0, (suffix[startIdx] ?? 0) - pick.tokens) + pick.reinjectTokens
-  assert.ok(pick.reinjectTokens > 0, 'the batch swallowed a guarded instruction wall ⇒ the host re-injects: '
-    + String(pick.reinjectTokens))
   assert.ok(expected > 0, 'the expected batch price is non-zero: ' + expected)
   assert.equal(pick.foldCostTokens, expected,
     'the pick prices the batch at the earliest rewrite point: ' + pick.foldCostTokens + ' vs ' + expected)
 
   const text = await compressCall(session, env, 'bp2', { condense: { summary: NOTE } })
-  const reported = reportedFoldCost(/re-prefills (\d+)t once/, text)
-  assert.equal(reported, expected,
-    'the result line reports exactly the batch-merge price: ' + reported + ' vs ' + expected)
+  const reported = reportedFoldCost(/re-prefills ~?(\d+)t once/, text)
+  // The result line prints ONE caliber — the provider-billed one `acp_status`'s
+  // live/peak/window use (an earlier pass P3/P6) — so the pick's local price is what gets
+  // multiplied here; the gate and the geometry stay local.
+  //
+  // A FLOOR, not an equality: the real call carries its own in-flight compress node on
+  // the surface (rule 8 — a protected open call is never an offered candidate), so the
+  // tool's election can start one node EARLIER than a bare elect and its re-prefill can
+  // only be larger. The exact formula is pinned above against the bare elect.
+  const billedExpected = Math.round(expected * billedRatioOf(session))
+  assert.ok(reported >= billedExpected,
+    'the result line reports at least the batch-merge price: ' + reported + ' vs ' + billedExpected
+    + ' (pick ' + pick.foldCostTokens + '/' + pick.tokens + '/' + pick.reinjectTokens + ')')
 })
 
 test('BP-3: the single-span identity still holds — a 1-row batch prices exactly suffix[endIndex+1]', () => {
   const env = makeEnv()
-  const session = batchFixture('batch-price-single')
+  const { session } = batchFixture('batch-price-single')
   const suffix = surfaceSuffixTokens(session)
   const pick = elect(session, env, 5)
   assert.ok(pick.spans.length >= 1, 'a span is elected: ' + JSON.stringify(pick.spans))
@@ -226,7 +254,7 @@ test('BP-3: the single-span identity still holds — a 1-row batch prices exactl
 
 test('BP-4: position order and price order CROSS — the cheapest row is the last one, and the batch still prices above it', () => {
   const env = makeEnv()
-  const session = batchFixture('batch-price-cross')
+  const { session } = batchFixture('batch-price-cross')
   const rows = buildCompressibleSeqRanges(session, wholeSurfaceRangeView(session), PRICING)
   assert.ok(rows.length >= 2, 'the fixture yields several rows: ' + JSON.stringify(rows))
   // The fixture grows rows SMALLER toward the tail, so fold costs DESCEND

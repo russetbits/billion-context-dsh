@@ -38,7 +38,7 @@ export function blockDocs(state: CompressionState): SearchDoc[] {
  * original text of messages that compression later folded into block summaries.
  *
  * `ownerOf(ref)` maps a message ref to the block id that compressed it, so a
- * message hit tells the model exactly which block to decompress for detail.
+ * message hit tells the model exactly which block to read back for detail.
  */
 export function messageDocs(msgs: MessageInput[]): SearchDoc[] {
   return msgs.map((m): SearchDoc => ({

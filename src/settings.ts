@@ -40,7 +40,7 @@ export const ACP_SETTINGS_NAMESPACE = 'compaction-acp'
 export const SETTINGS_KEYS = [
   'modelContextLimit',
   'autoModelContextLimit',
-  'nudgeMinContextLimitPct',
+  'nudgeChangeFloorPct',
   'nudgeMaxContextLimitPct',
   'nudgeEmergencyThresholdPct',
   'autoNudge',
@@ -54,7 +54,7 @@ export interface AcpSettings {
   readonly modelContextLimit?: number
   readonly autoModelContextLimit: boolean
   /** Absent = the kernel's own 0.45 floor stays in effect. */
-  readonly nudgeMinContextLimitPct?: number
+  readonly nudgeChangeFloorPct?: number
   readonly nudgeMaxContextLimitPct: number
   readonly nudgeEmergencyThresholdPct: number
   readonly autoNudge: boolean
@@ -83,7 +83,7 @@ export const SETTING_DEFAULTS = {
 export interface AcpSettingsCompositionEntry {
   readonly modelContextLimit?: number
   readonly autoModelContextLimit?: boolean
-  readonly nudgeMinContextLimitPct?: number
+  readonly nudgeChangeFloorPct?: number
   readonly nudgeMaxContextLimitPct?: number
   readonly nudgeEmergencyThresholdPct?: number
   readonly autoNudge?: boolean
@@ -101,7 +101,7 @@ export function filterSettingsEntry(entry: AcpSettingsCompositionEntry): AcpSett
   return {
     ...(entry.modelContextLimit !== undefined ? { modelContextLimit: entry.modelContextLimit } : {}),
     ...(entry.autoModelContextLimit !== undefined ? { autoModelContextLimit: entry.autoModelContextLimit } : {}),
-    ...(entry.nudgeMinContextLimitPct !== undefined ? { nudgeMinContextLimitPct: entry.nudgeMinContextLimitPct } : {}),
+    ...(entry.nudgeChangeFloorPct !== undefined ? { nudgeChangeFloorPct: entry.nudgeChangeFloorPct } : {}),
     ...(entry.nudgeMaxContextLimitPct !== undefined ? { nudgeMaxContextLimitPct: entry.nudgeMaxContextLimitPct } : {}),
     ...(entry.nudgeEmergencyThresholdPct !== undefined ? { nudgeEmergencyThresholdPct: entry.nudgeEmergencyThresholdPct } : {}),
     ...(entry.autoNudge !== undefined ? { autoNudge: entry.autoNudge } : {}),
@@ -148,7 +148,7 @@ export function resolveAcpSettings(input: AcpSettingsInput): AcpSettings {
   return {
     modelContextLimit: input.modelContextLimit,
     autoModelContextLimit: input.autoModelContextLimit ?? SETTING_DEFAULTS.autoModelContextLimit,
-    nudgeMinContextLimitPct: input.nudgeMinContextLimitPct,
+    nudgeChangeFloorPct: input.nudgeChangeFloorPct,
     nudgeMaxContextLimitPct: input.nudgeMaxContextLimitPct ?? SETTING_DEFAULTS.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: input.nudgeEmergencyThresholdPct ?? SETTING_DEFAULTS.nudgeEmergencyThresholdPct,
     autoNudge: input.autoNudge ?? SETTING_DEFAULTS.autoNudge,
@@ -164,7 +164,7 @@ export function resolveAcpSettings(input: AcpSettingsInput): AcpSettings {
 export const AcpSettingsSchema = z.object({
   modelContextLimit: z.number().step(1).min(1),
   autoModelContextLimit: z.boolean().default(SETTING_DEFAULTS.autoModelContextLimit),
-  nudgeMinContextLimitPct: z.number().min(0).max(1),
+  nudgeChangeFloorPct: z.number().min(0).max(1),
   nudgeMaxContextLimitPct: z.number().min(0).max(1).default(SETTING_DEFAULTS.nudgeMaxContextLimitPct),
   nudgeEmergencyThresholdPct: z.number().min(0).max(1).default(SETTING_DEFAULTS.nudgeEmergencyThresholdPct),
   autoNudge: z.boolean().default(SETTING_DEFAULTS.autoNudge),
@@ -205,7 +205,7 @@ function markVolatile<T>(schema: T): T {
 export const AcpPluginConfigSchema = z.object({
   modelContextLimit: markVolatile(z.number().step(1).min(1)),
   autoModelContextLimit: markVolatile(z.boolean()),
-  nudgeMinContextLimitPct: markVolatile(z.number().min(0).max(1)),
+  nudgeChangeFloorPct: markVolatile(z.number().min(0).max(1)),
   nudgeMaxContextLimitPct: markVolatile(z.number().min(0).max(1)),
   nudgeEmergencyThresholdPct: markVolatile(z.number().min(0).max(1)),
   autoNudge: markVolatile(z.boolean()),
@@ -237,11 +237,11 @@ export function describeSettingsChange(prev: AcpSettings, next: AcpSettings): Se
   // An anomaly warning is about the NEW state alone — it must not depend on
   // what the previous snapshot happened to define.
   if (
-    next.nudgeMinContextLimitPct !== undefined
-    && next.nudgeMinContextLimitPct >= next.nudgeMaxContextLimitPct
+    next.nudgeChangeFloorPct !== undefined
+    && (next.nudgeChangeFloorPct <= 0 || next.nudgeChangeFloorPct > 1)
   ) {
     warnings.push(
-      `nudgeMinContextLimitPct (${next.nudgeMinContextLimitPct}) >= nudgeMaxContextLimitPct (${next.nudgeMaxContextLimitPct}) — the lower bound never engages`,
+      `nudgeChangeFloorPct (${next.nudgeChangeFloorPct}) is not a fraction in (0, 1] — the movement gate is meaningless outside it`,
     )
   }
   if (next.nudgeMaxContextLimitPct >= next.nudgeEmergencyThresholdPct) {

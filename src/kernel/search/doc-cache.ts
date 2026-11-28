@@ -3,7 +3,7 @@
  *
  * A search over the compressed history re-scores the SAME immutable docs on
  * every call — compressed block summaries and folded message text never
- * change. Without this cache, every search_context call re-tokenized the
+ * change. Without this cache, every search call re-tokenized the
  * entire corpus (segmenter pass ≈ 0.1–0.6s/MB cold, content-dependent) plus
  * re-lowercased it and rebuilt the bigram set for each channel: a 5MB session
  * cost seconds PER CALL, growing linearly with session length. With the cache

@@ -5,7 +5,7 @@
 > **修订记录(v2,吸收首轮子代理代码评审 3×P1 + 6×P2,全部源码级验证):**
 > - **P1-1**:**删除 §4.2 手写映射表**——`rebuildBlockLedger` 返回**全部** `compaction/summary` 块(含已被蒸馏的 inactive 父块),原"ledger 只含 active 块"表述是事实错误;`active` 必须用 `!consumed.has(blockId)` 判定。
 > - **P1-2**:改用 **`env.store.stateFor(session)`**(live 内存态,已由 processTurn 维护)或 **`rebuildKernelBlocks`**(`src/state.ts:25-86`,log 重建)作为 `CompressionState` 来源——两者均已正确处理 `active`/`directBlockIds`(父块内核 bN,非 compaction UUID)/`runId`/`survivedCount`/`generation`/legacy 回退;不再新增 adapter。
-> - **P1-3**:**`buildStatusReport` 的 `messages` 必须排除 checkpoint 摘要节点**(checkpoint 摘要 `user/message`,由 `isCheckpointNode` 判定——旧宿主 `source.plugin === 'compact'`,0.1.7+ 另含 `source.kind === 'compact-checkpoint'`,issue #168;见 `src/region.ts:383-390,392-396` 写入、`405` 的 `summarySeqOfCompaction` 识别)——否则摘要同时计入 `summaryTokens`(经 block.summary)与 `totalText`(经投影的 text 消息),**双重计数**,破坏"字节对齐上游"目标。
+> - **P1-3**:**`buildStatusReport` 的 `messages` 必须排除 checkpoint 摘要节点**(checkpoint 摘要 `user/message`,由 `isCheckpointNode` 判定——旧宿主 `source.plugin === 'compact'`,0.1.7+ 另含 `source.kind === 'compact-checkpoint'`,issue #168;写入见 `src/region.ts:542-560`（`checkpointSourceFor`，按会话 header 版本决定形状）与事务里的 `:663`，识别见 `src/messages.ts:715`（`isCheckpointNode`）与 `src/region.ts:2653`（`summarySeqOfKernelBlock`）)——否则摘要同时计入 `summaryTokens`(经 block.summary)与 `totalText`(经投影的 text 消息),**双重计数**,破坏"字节对齐上游"目标。
 > - **P2-1**:topic 未进 ledger,块行将恒显 `(no topic)`——§6 增补"在 `compaction/summary` 记录 topic"(推荐,小改动)。
 > - **P2-2**:§6.1 明确 `handleStatus` 调 processTurn 时 `tokenCount` 用 `resolveTokenCount(agent, surfaceMessages)`(遵守硬性规则 2),且**不持久化 turn.state**(避免同 turn 二次推进 nudge 基线;`Nudge:` 行只用 `turn.nudge.reason`)。
 > - **P2-3**:§9 scope 钻取后续项加 ref 兼容性预警(`seq#callId` 自映射值在 `renderUncompressedRanges`/`renderMessageDrilldown` 的 `/\d+/` 解析与连续合并逻辑下语义漂移)。
@@ -40,10 +40,10 @@ ACP status — session <id>
 
 | 路径 | 输出 | 是否含窗口 |
 |---|---|---|
-| 模型工具 `acp_status`（`src/status-tool.ts` → kernel `buildStatusReport`） | `CONTEXT BREAKDOWN`（tool/text/summaries 估算 + **占可见总量百分比**）+ `COMPRESSED BLOCKS` + `Nudge: idle/ACTIVE — reason` + `Checkpoint seqs`（active 块的 `bN → seq` 蒸馏入口，issue #60 P2）+ `Surface:` 行 | **否** |
+| 模型工具 `acp_status`（`src/status.ts` 的 `handleStatus` → kernel `buildStatusReport`） | `CONTEXT BREAKDOWN`（tool/text/summaries 估算 + **占可见总量百分比**）+ `COMPRESSED BLOCKS` + `Nudge: idle/ACTIVE — reason` + `Checkpoint seqs`（active 块的 `bN → seq` 蒸馏入口，issue #60 P2）+ `Surface:` 行 | **否** |
 | 人类 `/acp-prune` 命令（`src/commands.ts` → `buildStatusPanel`，billion-context-kit） | 面板：tokenCount + modelContextLimit + 进度条等 | **是**（人类排查需要） |
 
-移植版目前**两条路径共用同一份自研格式**（`src/tools.ts` 的 `handleStatus` 与 `src/commands.ts` 的 `statusText` 结构相同），导致模型工具也被迫看到窗口行。
+移植版目前**两条路径共用同一份自研格式**（`handleStatus`（现为 `src/status.ts`，当时在 `src/tools.ts`）与 `src/commands.ts` 的 `statusText` 结构相同），导致模型工具也被迫看到窗口行。
 
 ### 1.3 目标
 
@@ -134,7 +134,7 @@ Delegate usage: none this session.
 
 ### 3.3 关键语义（§3.1/§3.2 与移植版现状的差异）
 
-1. **百分比是占可见总量，不是占窗口**：`buildStatusReport` 内 `pct(n, total)` 的 `total = summaryTokens + totalTool + totalText`（`src/report.ts` 的 `renderOverview`），与模型上下文窗口无关。
+1. **百分比是占可见总量，不是占窗口**：`buildStatusReport` 内 `pct(n, total)` 的 `total = summaryTokens + totalTool + totalText`（`src/kernel/report.ts` 的 `renderOverview`），与模型上下文窗口无关。
 2. **token 数为估算**：`defaultCountTokens`（CJK 感知 chars/4），非 provider 实测；模型工具路径从不展示 `getContextUsage()` 的真实 usage。**例外（issue #54 / AGENTS.md 规则 12）**：写入宿主事件的 `shadowedTokenCount` 不是展示估算——它是宿主账本的影子价格，必须用宿主扁平 4 字符/token 词汇（`ctx.tokenMeter.measure` 优先，`src/host-tokens.ts` 镜像兜底）；`defaultCountTokens` 仅用于展示/内部估算路径。
 3. **窗口只进 nudge 决策，不进工具输出**：`usage = tokenCount / modelContextLimit` 仅用于 kernel nudge 决策（`minContextLimitPct 0.45 / maxContextLimitPct 0.75 / emergencyThresholdPct 0.95`，移植版经 `src/index.ts` DEFAULT_CONFIG 降为 0.70/0.85）与触发时 reason 里的 `usage X%`。
 4. **ref 语义（mNNNNN）仅出现在 ranges/钻取**：`buildStatusReport` 的 overview **不显示 ref**（§3 两例的 breakdown 与 blocks 均无 m 号）；ref 只在 `scope:'uncompressed', view:'messages'` 钻取模式与 `Compressible ranges` 里出现。
@@ -188,7 +188,7 @@ buildStatusReport(state: CompressionState, messages: CoreMessage[], countTokens:
 
 **消息集（P1-3 关键约束）**：传给 `buildStatusReport` 的 `messages` 必须**排除 checkpoint 摘要节点**：
 
-- checkpoint 节点 = checkpoint 摘要 `user/message`（`isCheckpointNode`:旧宿主 `source.plugin === 'compact'`,0.1.7+ `{ kind: 'compact-checkpoint', compactionId }`,issue #168;`src/region.ts:392-396` 写入，`405` 的 `summarySeqOfCompaction` 即按此识别），在 surface 上投影为 `id=seq` 的 text CoreMessage；
+- checkpoint 节点 = checkpoint 摘要 `user/message`（`isCheckpointNode`:旧宿主 `source.plugin === 'compact'`,0.1.7+ `{ kind: 'compact-checkpoint', compactionId }`,issue #168;写入见 `src/region.ts:542-560` 的 `checkpointSourceFor` 与事务里的 `:663`，识别见 `src/messages.ts:715` 的 `isCheckpointNode` 与 `src/region.ts:2653` 的 `summarySeqOfKernelBlock`），在 surface 上投影为 `id=seq` 的 text CoreMessage；
 - 它不在任何 block 的 `effectiveMessageIds` 里（effective 是**原始消息** id），若不排除，`collectVisible` 会把它计入 `totalText`，而同一份摘要又经 `block.summary` 计入 `summaryTokens`——**双重计数**，`text` 百分比虚高，偏离上游字节基准（上游 §3.2 `text=498` 不含 39-token 摘要）；
 - 实现：`surfaceEventsOf(session)` 后按事件 `isCheckpointNode`（两种宿主形状,见上）过滤，再 `eventsToCoreMessages`；`messageRefs.byRaw` 自然只覆盖非 checkpoint 消息（id 自映射即可——kernel `refForRaw` 无格式校验，`index.js:25-27`；overview 不输出 ref 值，`renderOverview` 仅读 breakdown 数字）。
 
@@ -296,7 +296,7 @@ scope:'compressed' for block drilldown.
 
 1. **kernel 渲染回归**：空会话 → 输出含 `CONTEXT BREAKDOWN`、`No compressed blocks.`、`Nudge: idle —`、`Surface:`；不含 `estimated context`/`context window`。
 2. **压缩后回归**：压缩 1 块后 → `COMPRESSED BLOCKS — 1 active`、块行 `bN (T1) X→Y N msgs "topic"`（若 P2-1 topic 未落地则为 `"(no topic)"`）、`Surface` 节点数 = 12 - 5 + 1 = 8（沿用现有 `surface: 8 nodes` 断言语义）。
-3. **idle/ACTIVE 双态**（P2-5 补强）：`shouldInject` 需同时满足 **usage ≥ 阈值** 且 **有 ≥ `minCompressRange`（默认 1250 token，v0.3.0 起按 token 计）的可压缩内容**，否则 reason 落 "nudge suppressed ... below minCompressRange" 仍是 idle。构造法：**小 `modelContextLimit`（如 500）+ 长文本 session**（每条 ≈900 token）确定性触发 pressure 分支，断言 `Nudge: ACTIVE —` 前缀及具体 reason 子串；对照组用正常 window + 短会话断言 `Nudge: idle —`。
+3. **idle/ACTIVE 双态**（P2-5 补强）：`shouldInject` 需同时满足 **usage ≥ 阈值** 且 **有 ≥ `minCompressRange`（默认 1250 token，本仓内核 fork #511 起按 token 计）的可压缩内容**，否则 reason 落 "nudge suppressed ... below minCompressRange" 仍是 idle。构造法：**小 `modelContextLimit`（如 500）+ 长文本 session**（每条 ≈900 token）确定性触发 pressure 分支，断言 `Nudge: ACTIVE —` 前缀及具体 reason 子串；对照组用正常 window + 短会话断言 `Nudge: idle —`。
 4. **checkpoint 排除回归（P1-3）**：压缩 1 块后，断言 `CONTEXT BREAKDOWN` 的 `text` 计数**不含**摘要 token（可断言 `summaries` 段的数值与 `block.summary` 的 `defaultCountTokens` 一致、且 `text` 未重复计入——即 `text + tool + summaries` 的总量等于排除 checkpoint 后的 surface 估算）。
 5. **字节基准快照**：对固定 fixture 断言完整输出文本（逐字），防格式漂移。注：快照随 kernel 升级而更新（`AGENTS.md` §4b 第 4 步已覆盖此代价）。
 

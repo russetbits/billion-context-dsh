@@ -12,7 +12,7 @@ test('M0: AcpCompactionEngine mounts on a bare Cordis context', async () => {
   await new Promise((resolve) => setTimeout(resolve, 20))
   const engine = ctx.compaction as Named
   assert.ok(engine instanceof Named, 'ctx.compaction resolves to the engine')
-  assert.ok(engine.kernel, 'acp-kernel core is alive inside the engine')
+  assert.ok(engine.kernel, 'the vendored kernel core is alive inside the engine')
   const result = await engine.compactIfNeeded(
     { session: undefined as never, options: {} },
     'pressure',
@@ -35,7 +35,7 @@ test('M0: engine forwards coreOverrides into the wired environment (wiring guard
   assert.equal(engine.env.coreOverrides?.nudge?.growthFloor, 300000)
 })
 
-test('M1: DSH surface events project to acp-kernel CoreMessage', () => {
+test('M1: DSH surface events project to kernel CoreMessage', () => {
   const events = [
     {
       type: 'user/message',

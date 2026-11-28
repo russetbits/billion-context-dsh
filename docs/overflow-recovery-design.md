@@ -2,18 +2,18 @@
 
 > **状态**：已实现（采用 PR #153，作者 Premshay 的思路；本仓库补齐文档、修掉 3 处缺陷与 1 处端到端不一致后合入）。
 > **来源**：PR #153（`fix/agent-request-error-overflow-recovery`）。
-> **背景**：装本插件时会禁用宿主的 `compaction-basic`（bundle 补丁，同一 realm 只能有一个 `ctx.compaction` owner），而 `compaction-basic` 原本是 `agent/request-error` 的响应者——于是超窗错误被原样抛出、没有重试。本设计把这一块补上。
+> **背景**：`compaction-basic` 原本是 `agent/request-error` 的唯一响应者。bundle 补丁**不再禁用它**（更早的一次清理删掉了那条 `disabled: true` 行，`disableBasic` 默认 OFF），但 ACP 仍然要把这块补上：安装前它只注册了 `agent/pre-step`，超窗后用户看到的是裸错误。现在 ACP 在水流上游应答一次，宿主后端仍在下游兜底——ACP 返回 `next()`（没有合规范围、预算耗尽、折不动）时，瀑布才落到 `compaction-basic`。
 
 ## 0. 结论先行（TL;DR）
 
-- **ACP 唯一的自动压缩动作**：仅在 provider 明确确认上下文超窗（`failure.code === CONTEXT_WINDOW_EXCEEDED_CODE`）时，引擎自己挑一段最大且合规的范围隐藏一次（**不调模型**），再应答宿主的 `agent/request-error` 让该请求重试。
-- **压力侧不变**：仍然只 nudge、由模型决定压缩什么（设计决策 3）。两者不冲突——超窗时请求根本发不出去，不存在可以做出决策的模型回合。
+- **自动压缩只有两个触发源**：① provider 明确确认上下文超窗（`failure.code === CONTEXT_WINDOW_EXCEEDED_CODE`）时，引擎自己挑一段最大且合规的范围隐藏一次（**不调模型**），再应答宿主的 `agent/request-error` 让该请求重试；② 紧急阈值连续多个用户回合无效时的一次降级折叠（§8）。两者都写引擎生成的标记，都不是模型摘要。
+- **压力侧基本不变**：仍然以 nudge 为主、由模型决定压缩什么（设计决策 3）。超窗时请求根本发不出去，不存在可以做出决策的模型回合；§8 的降级折叠只在模型已经被反复提醒且明确没有动作之后才动手，是提醒机制的兜底而不是第三条提醒。
 - **预算**：`maxOverflowRetries`（默认 `1`，与宿主 compaction-basic 的「一次自己拥有的重试」对齐；`0` 关闭）。按请求计数，模型有进展（落一条 assistant 消息）或 agent 回到 idle 即重置。
 - **摘要是引擎写的标记**（engine-written marker），不是模型摘要，也不加「Model-written」前缀；原文全部留在日志里，`recall` 找得回，模型之后还能用 `compress` 覆盖它、写一份真摘要。
 
-## 1. 问题：禁用 compaction-basic 之后，超窗没人接
+## 1. 问题：超窗错误没人应答，也没人重试
 
-`docs/dsh-porting-verification.md`（架构事实 2）记录：宿主自动触发的接缝有两个——`agent/pre-step`（压力提醒）与 `agent/request-error`（超窗恢复）。bundle 补丁为「同一 realm 只能有一个 `ctx.compaction` owner」而禁用 `compaction-basic`，于是第二个接缝失去唯一的响应者：
+`docs/dsh-porting-verification.md`（架构事实 2）记录：宿主自动触发的接缝有两个——`agent/pre-step`（压力提醒）与 `agent/request-error`（超窗恢复）。本插件此前只注册了第一个，第二个仍由 `compaction-basic` 应答；而 preset realm 里它挂着 `isolate: { compaction: true }`，自动压缩与 `/compact` 都是宿主的，ACP 从宿主平面提供的只有工具、nudge、计价折叠与这条恢复路径——恢复路径必须自己补上，否则在 ACP 先应答的水流位置之后没人接手：
 
 - seam 层（`dsh-agent-loop`）在请求失败后**会重新抛出**该错误，除非某个监听器对 `agent/request-error` 返回 `{ kind: 'retry' }`；
 - ACP 引擎此前只注册了 `agent/pre-step`（只 nudge，从不自动压缩），因此超窗后用户看到的是一个裸错误，重试要靠人手动再发一次。
@@ -58,13 +58,13 @@ ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => { … 
 
 - `overflowRetries: Map<Agent, number>`（每次重试 +1）与 `overflowSessions: Map<Session, Agent>`（供状态查询）两份簿记。
 - **两条终态路径**都会清理：`agent/status` 变为 `idle`，以及模型有进展（落一条 `assistant/message`）。缺任何一条都会让 Map 永久持有 Agent/Session 引用（本 PR 修掉的第一处缺陷就是这个）。
-- **归一化必须发生在配置解析处**（`resolveAcpConfig`，`src/index.ts:257-265`）：`maxOverflowRetries` 校验后要把归一化结果写回返回值。只校验不写回的话，`Partial` 里显式的 `undefined` 会存活到 `this.config`，监听器里的 `?? 0` 就会把它读成「关闭」——一个从未设过的键静默地关掉了恢复功能。监听器里的 `?? 1` 仅是给未来配置形态兜底，**必须是 1**（宿主自己的默认值），不能是 0。
+- **归一化必须发生在配置解析处**（`resolveAcpConfig`，src/index.ts）：`maxOverflowRetries` 校验后要把归一化结果写回返回值。只校验不写回的话，`Partial` 里显式的 `undefined` 会存活到 `this.config`，监听器里的 `?? 0` 就会把它读成「关闭」——一个从未设过的键静默地关掉了恢复功能。监听器里的 `?? 1` 仅是给未来配置形态兜底，**必须是 1**（宿主自己的默认值），不能是 0。
 
 ## 4. 摘要是引擎写的，不是模型写的
 
 超窗恢复的 summary 用 `overflowMarkerSummary(hiddenCount)`（`src/messages.ts`）构造，文案以 `ENGINE_SUMMARY_LEAD = '[engine-written summary — context-overflow emergency compaction'` 开头，说明「多少个表面消息因为超窗被隐藏、原文在日志里、可用 recall 找回（`recall({ query })` 检索 / `recall({ blockId })`、`recall({ seq })` 读原文）、也可再用 compress 覆盖写正式摘要」。
 
-它**不加** `SUMMARY_FRAME_PREFIX`（「Model-written summary — not user words…」）——那句话宣称的是模型写的来源，贴在引擎 marker 上就是造假。
+它**不加** `SUMMARY_FRAME_PREFIX`（`'[compress-folded summary — model or operator, not an auto/host fold, not user words; verify obligations; originals via recall.]'`）——那句话宣称的是「某个人为发起的 compress 折叠」这一来源，贴在引擎写的 marker 上就是造假。
 
 **豁免在内容识别处收口，而不是在调用方加开关**：`withSummaryFramePrefix`（`src/messages.ts`）是**唯一**的加帧函数，创建期写入（`region.ts` `prefixSummaryBlocks`）与投影期补帧网（`messages.ts` `projectEvent`）都走它；函数内先判 `isEngineWrittenSummary(text)` 再决定是否加缀。
 
@@ -94,3 +94,14 @@ PR #153 原实现走的是另一条路：`CompactionTransactionInput` 加一个 
 - `tests/overflow-recovery.test.ts`（12 项）：其他错误码/取消直接 `next()`；恢复路径写出正确的 durable 事务（block / checkpoint / claim 口径）；预算耗尽后保留原始错误；两条终态路径清空簿记 Map；无合规范围时 `null`；`resolveAcpConfig` 的默认值与 `undefined` 陷阱；投影文本 == durable 文本且不含模型摘要前缀。
 - `scripts/e2e/scenarios/overflow-recovery.json`：真实宿主进程内跑通「超窗 → 自动隐藏 → 重试成功」，并断言线级请求体（假 LLM 收到的原文）里原文已消失、marker 已出现。
 - 变异验证（开发期）：把 `withSummaryFramePrefix` 的内容豁免去掉 → 投影断言立刻变红（证明该断言真的在守存/投一致，而不是恒真）。
+
+## 8. 方案 D 第二层：紧急提醒无效时的自动降级折叠
+
+同一套「引擎自己写标记」的机制还有第二个触发源，和超窗无关：**模型被反复提醒却不动手**。
+
+- **条件**：会话连续 `emergencyFoldAfterTurns`（默认 3）个**用户回合**都在紧急阈值之上，且期间没有任何一次成功的 `compress`。计数按用户回合而非 agent step —— 一个回合里紧急档可能灌好几条 nudge，原始注入次数不等于回合数（`src/index.ts` 的 `noActionCountedTurn`）。
+- **动作**：折掉当前**最大且合规**的那一段，用的就是超窗路径那条 `runCompactionTransaction` 持久事务、引擎写的标记摘要、宿主口径的影子计价；标记里带紧急降级来源与提醒次数，所以后来的人知道这段语义损失是程序性的、不是模型写的。
+- **为什么是折而不是再提醒**：nudge 的 seq 范围表是按折叠**前**的 surface 算出来的，折完再追加提醒会把过期 seq 交给模型。而且紧急档的每回合预算（`EMERGENCY_NUDGE_MAX_PER_TURN`）已经花完了，再灌只会变成噪声。
+- **与超窗预算互不消耗**：这条路径不经过 `agent/request-error`，因此既不触发重试、也不动 `maxOverflowRetries`；反过来超窗抢救也不消耗这层的计数。两条都走同一套 `buildCompressibleSeqRanges` 几何与全部宿主守卫。
+- **一次性的含义**：整条降级每会话最多成功执行一次（`degradedSessions`），防止模型继续无视导致屏障无限堆积。但**折不动时不烧掉这层**——没有合规范围只是一次空转，后面出现可折片段时仍然允许再折（2026-11-28 交叉评审修掉的就是这个：旧实现在空结果上也烧，等于永久关闭保护）。每回合最多尝试一次，避免每步重复解算全量日志。
+- **阈值来源**：这条线复用 `nudgeEmergencyThresholdPct`（引擎默认 0.85），没有新增阈值旋钮——代价是比宿主 `compaction-basic` 的 0.80 晚 5 个点才可能触发，换来的是单一阈值来源（preset 感知、运维可改）。

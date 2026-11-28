@@ -10,10 +10,25 @@
  * acp-kernel@0.0.63 and @0.0.101 the suspicion does NOT hold: `createCore` resolves
  * `ports.countTokens ?? defaultCountTokens` (verified in the bundled source),
  * so the empty ports object src/index.ts builds when unconfigured already lands
- * on the CJK-aware counter, and the bundle's other flat-4 fallbacks
- * (`computeContextBreakdown`'s optional parameter, `renderWithSnapshot`'s
- * default argument, `applyAbsorb`'s input default) are unreachable on every
- * engine path. What was missing is
+ * on the CJK-aware counter. Only THREE flat chars/4 sites survive in the kernel,
+ * and none of them can misprice anything the model reads:
+ *  - `computeContextBreakdown`'s `countTokens ??` fallback — its only caller is
+ *    `decideNudge`, whose `NudgeInput.countTokens` is required and is fed
+ *    `ctx.countTokens` by the pipeline, so the `??` arm never runs;
+ *  - `estimateTextTokens` in `src/kernel/recommend.ts` — the default parameter of
+ *    `computeProtectedRefs` / `buildCompressibleRanges`, and the pipeline's
+ *    `recommendNode` passes `ctx.countTokens` at both call sites;
+ *  - `formatTierTargetBlocks` in `src/kernel/nudge-text.ts` prices each block
+ *    summary with `Math.ceil(len / 4)`, a ~4× CJK underestimate, but
+ *    `replaceTierTrigger` (`src/nudge.ts`) replaces the whole tier-trigger
+ *    segment — that block list included — before the nudge reaches the model, so
+ *    those digits are never read.
+ * The two names this header used to carry, `renderWithSnapshot` and
+ * `applyAbsorb`, no longer exist at all: the snapshot renderer was folded away
+ * and the absorb/crush/ccr seam was deleted in an earlier pass (§4b), so the claim
+ * "unreachable on every engine path" was inherited from a tree that no longer
+ * has those call sites. The ledger below is therefore pinned mechanically, not
+ * by prose. What was missing is
  * a guard for the invariant the whole audit depends on — that is this file.
  *
  * The fixture is driven through the engine's own feeding pattern
@@ -24,6 +39,9 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createCore, createInitialState, defaultCountTokens } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import { allLogMessages } from '../src/messages.ts'
@@ -64,7 +82,7 @@ interface NudgeProbe {
   readonly shouldInject: boolean
   readonly tier: number | null
   readonly reason: string
-  readonly minPressureBenefit: number
+  readonly minCompressRange: number
   readonly pendingT1: number
 }
 
@@ -73,17 +91,24 @@ interface NudgeProbe {
  * `tokenCount` is an independent processTurn input (in production the host
  * meter reports the WHOLE session, not just the log slice being fed); 100000
  * puts usage at 78% of the 128K window — over the shipped 0.70 OVER-LIMIT
- * line and under the 0.85 emergency line — so the pressure path, where the
+ * line and under the 0.85 emergency line. What this fixture discriminates is PRICING, not
+ * the gate: the injection now keys on the change record, so both counters inject; the
+ * per-range floor below is what a flat counter cannot buy.
  * min-benefit gate lives, is actually exercised.
  */
 function probeWith(ports: Record<string, unknown>, label: string): NudgeProbe {
   const kernel = createCore(ports)
+  // The engine's shipped defaults: 128K window plus the 0.70/0.85 nudge thresholds
+  // DEFAULT_CONFIG carries when nothing is configured (src/index.ts).
+  const config = kernelConfigFor({
+    modelContextLimit: 128000,
+    nudgeMaxContextLimitPct: 0.7,
+    nudgeEmergencyThresholdPct: 0.85,
+  })
   const turn = kernel.processTurn({
     messages: allLogMessages(buildCjkSession()),
     state: createInitialState(),
-    // The engine's shipped defaults: 128K window plus the 0.70/0.85 nudge
-    // thresholds DEFAULT_CONFIG carries when nothing is configured (src/index.ts).
-    config: kernelConfigFor({ modelContextLimit: 128000, nudgeMaxContextLimitPct: 0.7, nudgeEmergencyThresholdPct: 0.85 }),
+    config,
     tokenCount: 100000,
   })
   const nudge = turn.nudge
@@ -95,7 +120,7 @@ function probeWith(ports: Record<string, unknown>, label: string): NudgeProbe {
     shouldInject: nudge.shouldInject,
     tier: nudge.tier,
     reason: nudge.reason,
-    minPressureBenefit: nudge.breakdown.minPressureBenefit,
+    minCompressRange: config.compress.minCompressRange,
     pendingT1: nudge.breakdown.pendingT1,
   }
 }
@@ -127,43 +152,98 @@ test('an unconfigured engine core prices CJK content with the CJK-aware counter,
   )
 })
 
-test('the CJK fixture clears the kernel min-benefit gate under shipped defaults; flat chars/4 gets no nudge', () => {
-  // The user-visible consequence of the counter choice: at 78% usage the
-  // pressure path arms the OVER-LIMIT nudge only when the pending compressible
-  // tokens clear minPressureBenefit (max(5000, 1% of window)). The CJK-aware
-  // counter clears it (measured 6460 vs a 5000 floor = 1.29× on this fixture);
-  // flat chars/4 underprices the same content below the floor and the nudge is
-  // suppressed — a CJK-heavy session would go un-nudged.
-  //
-  // The margin assertion pins 1.25×, not the 2× it used to. The drop came from the
-  // kernel's RANGE MERGE: it batches candidate ranges by array-index gaps and DROPS
-  // every batch below `minCompressRange`. That floor used to be compared against
-  // CHARACTERS while every table above counts TOKENS, so a CJK-heavy group could sit
-  // under the char floor and vanish — the mismatch is regression-pinned in
-  // `tests/kernel-range-source.test.ts` and fixed inside `src/kernel/` (the floor
-  // counts tokens through the injected counter on both sides; shipped default 1250
-  // tokens, the token equivalent of the old 5000-char floor for latin text). 1.25×
-  // still proves the fixture is not marginal and fails loudly if a future change
-  // drops pending T1.
+test('the CJK-aware counter buys an effective range; flat chars/4 cannot', () => {
+  // The user-visible consequence of the counter choice. The injection gate is now a
+  // single movement record, so it no longer discriminates — what a flat counter
+  // loses is the PER-RANGE floor: ranges priced below `minCompressRange` drop out of
+  // the merge, leaving an empty table for the model to act on. The CJK-aware counter
+  // clears that floor with margin (measured 6460 vs a 1250-token floor on this
+  // fixture); flat chars/4 underprices the same content under it.
   const cjk = probeWith({}, 'CJK-aware')
-  assert.equal(cjk.shouldInject, true, `expected an OVER-LIMIT T1 nudge, got: ${cjk.reason}`)
-  assert.equal(cjk.tier, 1, 'the pressure nudge targets tier-1 compression')
-  assert.match(cjk.reason, /OVER-LIMIT/, 'the nudge fires through the over-limit pressure path')
+  assert.equal(cjk.tier, 1, 'the nudge targets tier-1 compression')
   assert.ok(
-    cjk.pendingT1 >= 1.25 * cjk.minPressureBenefit,
-    `pending T1 (${cjk.pendingT1}) must clear the min-benefit floor (${cjk.minPressureBenefit}) with margin`,
+    cjk.pendingT1 >= 1.25 * cjk.minCompressRange,
+    `pending T1 (${cjk.pendingT1}) must clear the per-range floor (${cjk.minCompressRange}) with margin`,
   )
+  assert.ok(cjk.rangeTokens.length > 0, 'the CJK-aware core offers the model something to fold')
 
   const flatFour = probeWith({ countTokens: (text: string) => Math.ceil(text.length / 4) }, 'flat chars/4')
-  assert.equal(flatFour.shouldInject, false, 'flat chars/4 pricing must receive no nudge on this fixture')
-  // 0.0.101 moved a second pricing gate ahead of the min-benefit check: ranges
-  // priced below the kernel's per-range minimum (`minCompressRange`) leave no
-  // EFFECTIVE range, so suppression is reported as "no tier has effective
-  // compressible content". Both messages are pricing gates — the fixture's
-  // point is that flat chars/4 cannot buy a nudge here, whatever the kernel
-  // names the gate.
   assert.ok(
-    /min benefit|no tier has effective compressible content/.test(flatFour.reason),
-    `suppression must come from a pricing gate (min benefit OR no effective range), got: ${flatFour.reason}`,
+    flatFour.pendingT1 < flatFour.minCompressRange,
+    `flat chars/4 must price the same content below the floor (${flatFour.pendingT1} vs ${flatFour.minCompressRange})`,
   )
+  assert.equal(flatFour.rangeTokens.length, 0, 'nothing survives the floor → no range table for a flat counter')
+  // The injection itself is counter-independent by design: a session the provider has
+  // billed to 78% of its window is told regardless of how the estimator prices it.
+  assert.equal(flatFour.shouldInject, true, 'the change gate fires on a flat counter too — pricing is not a need signal')
+})
+/**
+ * K-CAL-2: the flat chars/4 ledger. Rule 1 says token estimation must go through
+ * `defaultCountTokens`, so every `chars / 4` division left in the tree needs a
+ * written reason for why it cannot misprice anything the model reads. This is
+ * the machine-readable version of the header above — a new flat-4 site, a moved
+ * one, or a deleted one all turn it red, instead of leaving the prose to drift
+ * the way the header's `renderWithSnapshot` / `applyAbsorb` claim did.
+ */
+const FLAT_FOUR = /\.length\s*\/\s*4\b/
+const FLAT_FOUR_LEDGER = new Map<string, string>([
+  [
+    'src/kernel/compress.ts#computeContextBreakdown',
+    'unreachable `??` arm: decideNudge requires countTokens and the pipeline feeds it ctx.countTokens',
+  ],
+  [
+    'src/kernel/recommend.ts#estimateTextTokens',
+    'unreachable default parameter: recommendNode passes ctx.countTokens to computeProtectedRefs and buildCompressibleRanges',
+  ],
+  [
+    'src/kernel/nudge-text.ts#formatTierTargetBlocks',
+    'live flat pricing of block summaries, but replaceTierTrigger (src/nudge.ts) replaces the whole tier-trigger segment before the model reads the nudge',
+  ],
+])
+
+function enclosingDeclaration(lines: string[], index: number): string {
+  for (let i = index; i >= 0; i -= 1) {
+    const fn = /^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)/.exec(lines[i] ?? '')
+    if (fn) return fn[1]
+    const constFn = /^(?:export\s+)?const\s+([A-Za-z0-9_]+)\s*[:=]/.exec(lines[i] ?? '')
+    if (constFn) return constFn[1]
+  }
+  return 'top-level'
+}
+
+function flatFourSites(): string[] {
+  const root = fileURLToPath(new URL('../src', import.meta.url))
+  const sites: string[] = []
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(path)
+        continue
+      }
+      if (!entry.name.endsWith('.ts')) continue
+      const rel = `src/${path.slice(root.length + 1)}`
+      const lines = readFileSync(path, 'utf8').split('\n')
+      lines.forEach((line, i) => {
+        if (FLAT_FOUR.test(line)) sites.push(`${rel}#${enclosingDeclaration(lines, i)}`)
+      })
+    }
+  }
+  walk(root)
+  return sites.sort()
+}
+
+test('K-CAL-2: every chars/4 pricing site in src/ is on the documented ledger', () => {
+  const sites = flatFourSites()
+  assert.ok(sites.length > 0, 'the ledger would pass vacuously if no flat-4 site exists — recount the regex')
+  for (const site of sites) {
+    const reason = FLAT_FOUR_LEDGER.get(site)
+    assert.ok(
+      reason !== undefined,
+      `new or moved flat chars/4 pricing at ${site} — rule 1 requires CJK-aware pricing, so add a written reason for why it cannot misprice anything the model reads, or route it through the injected counter`,
+    )
+    assert.ok(reason.length > 20, `${site}: the ledger reason must say WHY it is safe, not just name it`)
+  }
+  const extra = [...FLAT_FOUR_LEDGER.keys()].filter((key) => !sites.includes(key))
+  assert.deepEqual(extra, [], 'the ledger names flat-4 sites that no longer exist — the header prose above is now stale too')
 })

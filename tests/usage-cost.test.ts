@@ -43,7 +43,7 @@ function request(session: Session, turn: number, text: string, usage: {
     turn,
     step: 1,
     stream: [],
-    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], provider: 'p', model: 'm' }),
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
     usage,
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn, step: 1 })

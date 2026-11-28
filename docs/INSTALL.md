@@ -7,13 +7,14 @@
 ### 方式 A：开发迭代（symlink，改代码即生效）
 
 ```bash
+REPO=/path/to/billion-context-dsh   # 你的 checkout 路径
 mkdir -p ~/.dsh/profiles/web/node_modules
-ln -s /Users/yintianan/GitHub/billion-context-dsh ~/.dsh/profiles/web/node_modules/billion-context-dsh
+ln -s "$REPO" ~/.dsh/profiles/web/node_modules/billion-context-dsh
 ```
 
-依赖说明：`dist/index.js` 内联了 acp-kernel，运行时把五个 seam 包 `@deepseek-ai/dsh-compaction`、`@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-settings` 作为**外部依赖**（由 `devDependencies` 提供并同时声明为 `peerDependencies`，`billion-context-dsh/node_modules` 已在解析链上）；`@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery` 同为 peer。这五个 seam 包共享同一个 **peer 范围** `>=0.2.2-alpha.1 <0.3.0-0`（本 fork 的已验证基线 = devDeps 钉住的 DSH `0.2.2-alpha.2` 线）。从 `0.1.5` 线起，会话 replace 操作的协议字段由 `{ op, start, end }` 改名为 `{ op, startSeq, endSeq }` 且校验严格（只接受这三个字段）；本引擎只输出新形态，在更旧的 DSH（< 0.1.5）上每次 compress 都会被宿主在运行时拒绝（上游 issue #136），因此旧版本不在兼容范围内——请先升级 DSH 再安装。显式区间（而非 caret）是有意为之：上界 `0.3.0-0` 挡住未经验证的下一版本线（house rule；区间随宿主基线逐线验证后移动）。`0.2.0` 线还改了两处读取形状（工具结果调用 id 提升到消息级、新增 `developer/message` 工具注册表行），引擎按线读取、单一构建服务全区间（上游 issue #192）。五个包一并声明为 peer（而非只声明 `dsh-compaction`），是为了让安装在 pnpm 的集成/封存布局下仍能把它们解析到**宿主自己的副本**，而不是某个与宿主不一致的陈旧嵌套副本。
+依赖说明：`dist/index.js` 打包了本仓自有的压缩内核 `src/kernel/`（规则 5：`package.json` 里没有任何内核依赖，重新加回去会在构建时遮蔽这份源码），运行时把七个 seam 包 `@deepseek-ai/dsh-compaction`、`@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-settings`、`@deepseek-ai/dsh-token-meter`、`@deepseek-ai/dsh-compaction-tool-result-pruner` 作为**外部依赖**（由 `devDependencies` 提供并同时声明为 `peerDependencies`，`billion-context-dsh/node_modules` 已在解析链上）。peer 一共 20 个（以 `package.json` 为准，别照抄这里的数字）：除上面七个与 `@deepseek-ai/cordis`、`@deepseek-ai/schemastery` 外，还有 `dsh-brand`、`dsh-timeout`、`dsh-tools` 的协议线（`dsh-typert-protocol`）、`dsh-util-crypto`/`dsh-util-values`，以及持久化与格式 codec 线（`dsh-session-persistence`、`-jsonl`、`dsh-session-format`、`-catalog`、`-v1-to-v2`、`-v2-to-v3`）。所有 `@deepseek-ai/dsh*` seam 包共享同一个 **peer 范围** `>=0.2.1-0 <0.3.0-0`（本 fork 的已验证基线 = devDeps 钉住的 DSH `0.2.2-alpha.2` 线）；`@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery` 走自己的稳定版本线，各自单独声明区间。宿主的安装门禁会把**每一个** `@deepseek-ai/dsh*` peer 与正在运行的宿主版本逐一核对，所以任何一个 peer 的下界高于区间都会让整条安装在较旧的宿主线上被拒（此前 pruner 包的 `>=0.2.3-alpha.2` 就是这样，已并入统一区间）。从 `0.1.5` 线起，会话 replace 操作的协议字段由 `{ op, start, end }` 改名为 `{ op, startSeq, endSeq }` 且校验严格（只接受这三个字段）；本引擎只输出新形态，在更旧的 DSH（< 0.1.5）上每次 compress 都会被宿主在运行时拒绝（上游 issue #136），因此旧版本不在兼容范围内——请先升级 DSH 再安装。显式区间（而非 caret）是有意为之：上界 `0.3.0-0` 挡住未经验证的下一版本线（house rule；区间随宿主基线逐线验证后移动）。`0.2.0` 线还改了两处读取形状（工具结果调用 id 提升到消息级、新增 `developer/message` 工具注册表行），引擎按线读取、单一构建服务全区间（上游 issue #192）。把这些一并声明为 peer（而非只声明 `dsh-compaction`），是为了让安装在 pnpm 的集成/封存布局下仍能把它们解析到**宿主自己的副本**，而不是某个与宿主不一致的陈旧嵌套副本。
 
-`@deepseek-ai/cordis` 的范围写作 `>=4.0.6-alpha.1 <5.0.0-0`（而不是 `^4.0.1`）：宿主预发布线（如 `4.0.6-alpha.1`）在**普通 semver** 下只被「同 `[major,minor,patch]` 元组且带预发布后缀」的比较符接受，`^4.0.1` / `>=4.0.1` 一律判 false ⇒ pnpm 的静态 peer 检查每次安装都会打 `✕ missing peer @deepseek-ai/cordis`。宿主自己的安装门禁是宽松的（`@deepseek-ai/dsh-app-boot/lib/index.js:399` 用 `{ includePrerelease: true }`），所以安装从来不受影响——这条范围改的是那条误导性警告，两种求值模式下都成立（钉在 `tests/peer-range.test.ts`）。
+`@deepseek-ai/cordis` 的范围写作 `>=4.0.6-alpha.1 <5.0.0-0`（而不是 `^4.0.1`）：宿主预发布线（如 `4.0.6-alpha.1`）在**普通 semver** 下只被「同 `[major,minor,patch]` 元组且带预发布后缀」的比较符接受，`^4.0.1` / `>=4.0.1` 一律判 false ⇒ pnpm 的静态 peer 检查每次安装都会打 `✕ missing peer @deepseek-ai/cordis`。宿主自己的安装门禁是宽松的（它对运行时版本调用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })`），所以安装从来不受影响——这条范围改的是那条误导性警告，两种求值模式下都成立（钉在 `tests/peer-range.test.ts`）。
 
 ### 方式 B：打包安装（发布前验证）
 
@@ -21,28 +22,32 @@ ln -s /Users/yintianan/GitHub/billion-context-dsh ~/.dsh/profiles/web/node_modul
 cd /Users/yintianan/GitHub/billion-context-dsh
 npm pack                        # 产出 billion-context-dsh-0.2.1.tgz
 mkdir -p ~/.dsh/profiles/web/node_modules
-npm install --prefix ~/.dsh/profiles/web ./billion-context-dsh-0.2.1.tgz
+npm install --prefix ~/.dsh/profiles/web ./billion-context-dsh-*.tgz
 ```
 
 ### 方式 C：bundle 安装（v0.2.0+，`dsh plugin` / 商店一键装）——装完即全局生效
 
 包已声明 `dsh.bundle` manifest（`package.json` 的 `dsh.bundle.patch` → 仓库根的
 [../cordis.patch.yml](../cordis.patch.yml)）。DSH 的插件机制（`dsh plugin` 命令与
-插件商店走同一条路径）安装后会把该补丁**自动挂进 profile 的层栈**，补丁包含两行：
+插件商店走同一条路径）安装后会把该补丁**自动挂进 profile 的层栈**，补丁只有一行：
 
 ```yaml
-- id: compaction-basic   # 禁用 host 自动压缩后端，避免同一 realm 双 provider 冲突
-  disabled: true
 - insert:                # 把 ACP 引擎挂到 host 平面 = 该 profile 全局生效
     - id: compaction-acp
       name: 'billion-context-dsh'
 ```
 
+补丁**不再禁用宿主的 `compaction-basic`**（宿主压缩是默认兜底策略）。
+同一 realm 只能有一个后端 provide `ctx.compaction`（第二个 provide 抛错并 dispose 该
+fiber），所以根平面的归属可由插件在运行期让位（`disableBasic` **默认 `false`**，开启后只碰根平面
+组合行）；预设 realm 内的 basic 一律不碰，它继续作为该 realm 的兜底。想连根平面也不
+干预时无需任何设置；要接管根 `ctx.compaction` 才设 `disableBasic: true`（现代 web line 不需要，宿主 bundle 自己已让位）。
+
 ```bash
 dsh plugin --profile web add billion-context-dsh
 ```
 
-装完重启 `dsh`（bundle 层在启动时组合）即生效：四个模型工具、`/acp-prune` 命令、nudge、
+装完重启 `dsh`（bundle 层在启动时组合）即生效：三个模型工具、`/acp-prune` 命令、nudge、
 窗口自动探测默认全开，**无需手写任何组合行**。需要自定义 `config`（`modelContextLimit`
 / `prompts` / nudge 阈值）时，在 profile 的 `cordis.patch.yml` 里写一个**同 id**
 （`compaction-acp`）的行并附 `config:` 即可覆盖 bundle 默认行（见 §2 的例子）。
@@ -76,15 +81,12 @@ dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.2.29
 编辑 `~/.dsh/profiles/web/cordis.patch.yml`（你的 profile 的补丁文件），追加：
 
 ```yaml
-# ACP 作为全局压缩后端：四个模型工具 + `/acp-prune` 命令 + nudge + ACP 提示词段，
+# ACP 作为全局压缩后端：三个模型工具 + `/acp-prune` 命令 + nudge + ACP 提示词段，
 # 对每个模式（standard / code / minimal / cordis / 自定义预设）都生效。
-# 通常应禁用 host 的 compaction-basic（同一 realm 内两个后端同时
-# provide `ctx.compaction` 会冲突），但注意：dsh 0.1.0-rc.6+ 上 web-app
-# bundle 已自带该行的 disabled: true，此处显式禁用是冗余的（无害，保留
-# 仅作兼容提醒；若 bundle 默认值跟踪变化，可省略此段）。
-- id: compaction-basic
-  disabled: true
-
+# 不需要在这里禁用 host 的 compaction-basic：同一 realm 只能有一个后端 provide
+# `ctx.compaction`，而根平面的让位由引擎在运行期完成（`disableBasic` 默认 false，
+# 只碰根平面行）；宿主 basic 继续作为兜底（dsh 0.1.0-rc.6+ 的 web-app bundle 本来
+# 也自带根平面 disable）。需要让位才显式开启。
 - insert:
     - id: compaction-acp
       name: 'billion-context-dsh'
@@ -113,13 +115,13 @@ dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.2.29
         #     acpStatus: '报告 ACP 块账本：压缩块数、回收 token、当前上下文压力。'
 ```
 
-作用：host 平面注册 `ctx.compaction` + 四个模型工具 + `/acp-prune` 命令 + `agent/pre-step` nudge 监听，所有模式共享一份。
+作用：host 平面注册 `ctx.compaction` + 三个模型工具 + `/acp-prune` 命令 + `agent/pre-step` nudge 监听，所有模式共享一份。
 
-注意：shipped 预设（standard / code / cordis）各自内部仍带着 realm 级 `dsh-compaction-basic` 兜底（shipped 安装不可改），所以这些模式里"自动压力压缩"仍由 basic 兜底，但 ACP 的 `compress` 工具、nudge、提示词段照常可用；minimal 与不带 compaction realm 的预设直接使用 host 的 ACP 引擎。
+注意分工：shipped 预设（standard / code / cordis）各自内部仍带着 realm 级 `dsh-compaction-basic` 兜底（shipped 安装不可改），所以这些模式里"自动压力压缩"与 `/compact` 仍由 basic 承担；ACP 提供 `compress` 工具、nudge、提示词段与溢出恢复，且它的触发线刻意压在 basic 的 `thresholdRatio 0.8` 之前——模型自主折一次都不额外调用 LLM，比宿主自动摘要更省。ACP 在 `agent/request-error` 上回 `next()`（无可折区、预算用尽、折完仍放不下）时，waterfall 落到 basic，即"插件失效时宿主接管"。minimal 与不带 compaction realm 的预设直接使用 host 的 ACP 引擎。
 
-### 2a-2. 可选：关闭 shipped 模式的系统自动压缩（纯模型驱动）
+### 2a-2. 可选：关掉某个模式的宿主自动压缩（纯模型驱动）
 
-2a 方案下，shipped 预设（standard / code / cordis）的 realm 里仍挂着一份 `dsh-compaction-basic` 兜底，其 `auto` 默认开启——上下文压力超阈值时会**自动摘要**，与 ACP 的"模型驱动"理念并存但不一致。若你希望某个模式也完全由模型决定压缩时机，可以复制该预设并关闭自动压缩（shipped 安装不可直接编辑，复制是唯一正路；`auto: false` 是 `dsh-compaction-basic` 的原生配置）：
+这是**放弃该 realm 的宿主兜底**的形态：shipped 预设（standard / code / cordis）的 realm 里仍挂着一份 `dsh-compaction-basic` 兜底，其 `auto` 默认开启——上下文压力超阈值时会**自动摘要**，与 ACP 的"模型驱动"理念并存但不一致。若你希望某个模式完全由模型决定压缩时机（代价：该模式下没有自动兜底，溢出只能靠 ACP 的 `compactForOverflow`），可以复制该预设并关闭自动压缩（shipped 安装不可直接编辑，复制是唯一正路；`auto: false` 是 `dsh-compaction-basic` 的原生配置）：
 
 ```bash
 # 1) 复制 shipped 预设到用户目录（以 standard 为例）
@@ -137,14 +139,14 @@ cp <deepseek-harness>/apps/cli/config/agent-presets/standard/{agent.cordis.yml,p
         auto: false        # 关闭系统自动压力压缩，只保留手动 /compact
 ```
 
-保存后重启（或新开会话），GUI 里选择新的 `standard-np` 模式即可。该模式不再自动摘要，ACP 的 `compress` / nudge / 提示词段照常工作。已验证：复制 + `auto: false` 后预设可正常挂载（`standingKeyFor` → `mounted OK`）。
+保存后重启（或新开会话），GUI 里选择新的 `standard-np` 模式即可。该模式不再自动摘要，ACP 的 `compress` / nudge / 提示词段照常工作。挂载可用性是在旧宿主线上验证过的（复制 + `auto: false` 后预设能正常挂载）；当前 0.2.2 / 0.2.3 线上未复测，自证方式两条：新会话里跑 `/acp-prune status` 看 ACP 是否在位，再跑一次 `/compact` 确认宿主侧只剩手动通道。
 
 - **standard / code**：可直接复制，无冲突。
 - **cordis**：含 `tool-cordis` 行（进程全局 inspect provider），复制会与已挂载的 shipped cordis 冲突——除非同时删除该预设里的 `tool-cordis` 行（代价：失去 cordis 的插件开发工具）。要纯模型驱动的 cordis，建议保留 shipped 原版，接受其 realm 兜底，或从 standard 副本开始按需补行。
 
-### 2b. 单模式生效（agent preset 的 `compaction` realm）
+### 2b. 单模式生效（agent preset 的 `compaction` realm）——可选的完全接管
 
-放进某个 preset 的 `compaction` isolate realm，并**用本引擎替换该 realm 的 `dsh-compaction-basic`**：先禁用（或删除）realm 内原有的 `dsh-compaction-basic` 行，再插入本引擎——同一 realm 内两个后端同时 provide `ctx.compaction` 会冲突：
+放进某个 preset 的 `compaction` isolate realm，并**用本引擎替换该 realm 的 `dsh-compaction-basic`**：这是**放弃该模式宿主兜底**的做法（同 realm 两个后端同时 provide `ctx.compaction` 会抛错并 dispose fiber，所以必须替换而不是并存）——不做这一步时该 realm 的 basic 继续做默认兜底，ACP 只提供工具与 nudge。要接管：先禁用（或删除）realm 内原有的 `dsh-compaction-basic` 行，再插入本引擎：
 
 ```yaml
 # 先禁用 realm 内默认后端（或直接删掉这一行）
@@ -181,18 +183,22 @@ cp <deepseek-harness>/apps/cli/config/agent-presets/standard/{agent.cordis.yml,p
 ## 5. 快速自检（不依赖真实模型）
 
 ```bash
-cd /Users/yintianan/GitHub/billion-context-dsh
+cd <克隆下来的仓库根目录>
 npm run typecheck && npm test && npm run build
 ```
 
-162 个测试覆盖：seam 挂载、窗口探测、CJK 感知 token 估算、消息投影、压缩事务（事件序列 + surface 遮蔽）、日志重建账本、四工具端到端、nudge 注入/去重/紧急绕过、可配置提示词模板与校验、**影子价格宿主词汇端到端**（真实 TokenMeter + SessionProjectionRegistry 复现 issue #54：claim == 宿主 meter 价、投影 messageTokens 非负、/acp-prune compress resolved 边界、prune 宿主定价）、**T2 蒸馏可用性**（issue #60：nudge tier seqs 首尾直接压成 tier-2 块端到端；每次压缩结果都报告 tier——含 tier 1，无静默降级）。
+套件覆盖：seam 挂载、窗口探测、CJK 感知 token 估算、消息投影、压缩事务（事件序列 + surface 遮蔽）、日志重建账本、模型工具与 `/acp-prune` 端到端、nudge 注入/去重/紧急绕过、可配置提示词模板与校验、**影子价格宿主词汇端到端**（真实 TokenMeter + SessionProjectionRegistry 复现 issue #54：claim == 宿主 meter 价、投影 messageTokens 非负、/acp-prune compress resolved 边界、prune 宿主定价）、**T2 蒸馏可用性**（issue #60：nudge tier seqs 首尾直接压成 tier-2 块端到端；每次压缩结果都报告 tier——含 tier 1，无静默降级）。测试条数每轮都在动，以 `npm test` 自己的输出为准，不要引用任何写死的数字。
 
 ## 6. 回滚
 
 ```bash
-rm ~/.dsh/profiles/web/node_modules/billion-context-dsh   # 或对应 tarball 安装
-# 从 cordis.patch.yml 删除 compaction-acp 插入行；若按 2a 全局方案装的，
-# 还要删除对 compaction-basic 的 disabled: true（恢复默认自动压缩）。
-# 注意：dsh 0.1.0-rc.6+ 上 bundle 自带该 disabled: true，如未显式添加则无需删除。
+# 首选：让 dsh 自己拆掉 bundle 层
+dsh --profile web plugin remove billion-context-dsh
+
+# 手工安装路径的等价动作
+rm ~/.dsh/profiles/web/node_modules/billion-context-dsh
+# 若是在 cordis.patch.yml 里显式插过 compaction-acp 行，删掉该行即可。
+# 现行 bundle 不会给 compaction-basic 加 disabled: true，所以不存在需要
+# 恢复的宿主自动压缩行；只有你显式写过 disableBasic: true 才需要把它删掉。
 # 视热加载/重启策略生效。
 ```

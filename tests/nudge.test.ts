@@ -2,17 +2,21 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, defaultCountTokens, type CompressionCore, type NudgeDecision } from '../src/kernel/index.ts'
-import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
-import { MIN_CONDENSE_SPAN_TOKENS } from '../src/region.ts'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { MIN_CONDENSE_SPAN_TOKENS, surfaceTokens } from '../src/region.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpStateStore } from '../src/state.ts'
-import { buildNudge, buildNudgeText, computeSurfaceBreakdown, rangeTable, resolveTokenCount, EMERGENCY_NUDGE_MAX_PER_TURN, type NudgeGate } from '../src/nudge.ts'
+import { kernelConfigFor } from '../src/config.ts'
+import { buildNudge, buildNudgeText, checkpointNodeText, computeSurfaceBreakdown, rangeTable, resolveTokenCount, EMERGENCY_NUDGE_MAX_PER_TURN, type NudgeGate } from '../src/nudge.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { rebuildBlockLedger, runCompactionTransaction } from '../src/region.ts'
-import { allLogMessages, eventsToCoreMessages, surfaceEventsOf } from '../src/messages.ts'
+import { allLogMessages, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from '../src/messages.ts'
+import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
+import { randomUUID } from 'node:crypto'
 import { Session } from '@deepseek-ai/dsh-session'
 import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { calibrateRequestPair, calibrationAnchorOf, lastRequestUsage, setCalibrationAnchor } from '../src/usage.ts'
 
 function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
   return {
@@ -104,15 +108,21 @@ test('B-2: a same-turn tier ESCALATION is not swallowed by the dedup gate', () =
   assert.equal(buildNudge(agent, env, lastNudgeTurn, emergencyNudges), null, 'repeating the SAME tier is still deduped')
 })
 
-test('B-2: a same-turn DOWNGRADE is still deduped (a soft repeat adds nothing)', () => {
-  // The inverse guard: once hard went out in this turn, a soft-tier injection
-  // would be strictly less information for the same context.
+test('B-2 (2026-11-29): a same-turn repeat is NOT swallowed — the pacing record is the only cadence', () => {
+  // The old per-turn throttle dropped every nudge after the first inside one user turn.
+  // Live failure: turn 57 ran ~40 steps, the billed prompt went from ~48K to ~107K
+  // (20% → 55% of the window), and the model received nothing — the kernel had already
+  // advanced its pacing record on injections the throttle dropped, so every later step
+  // read Δ≈0 against a number the model had never been shown. Pacing now lives in the
+  // kernel's single record; the engine's map only reports the highest tier reached.
   const env = makeEnv(15000)
   const session = buildTextSession(12)
   const lastNudgeTurn = new Map<string, NudgeGate>()
   const emergencyNudges = new Map<string, { turn: number; count: number }>()
   lastNudgeTurn.set(session.id, { turn: 1, tier: 1 })
-  assert.equal(buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges), null, 'hard already fired this turn')
+  const outcome = buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges)
+  assert.ok(outcome !== null, 'a second injection on the same turn is allowed')
+  assert.deepEqual(lastNudgeTurn.get(session.id), { turn: 1, tier: 1 }, 'the map still records the highest tier reached')
 })
 
 test('M4: no nudge is produced for a comfortable context', () => {
@@ -273,6 +283,13 @@ test('M4: buildNudgeText renders the distillable tier-2 line with surface seqs',
   const summarySeq = rebuildBlockLedger(session.snapshotEvents())[0]!.summarySeq
   assert.ok(summarySeq !== undefined, 'the checkpoint seq is derivable from the log')
   assert.match(text, new RegExp(`seqs ${summarySeq}`), 'the line carries the surface seq of the block summary node')
+  // The kernel's own T2 example names `startId`/`endId` with block ids (`bN`) —
+  // a shape DSH cannot act on, and a model that copies it gets its call rejected
+  // at the gate. The kernel stopped appending its rule blocks (omitGuidance), so
+  // nothing after the trigger line is worth keeping: the whole stretch must be gone.
+  assert.ok(!text.includes('startId'), 'the kernel bN example does not reach the model')
+  assert.ok(!text.includes('Target tier-1 blocks to distill'), 'the kernel block list does not reach the model')
+  assert.match(text, /compress\(\{ content: \[\{ startSeq: \d+, endSeq: \d+, summary \}\] \}\)/, 'the engine line ships ready-made seq parameters')
 })
 
 test('M4: resolveTokenCount prefers projectedTokens over surfaceTokens over character heuristic', () => {
@@ -350,6 +367,66 @@ test('M4: resolveTokenCount prefers projectedTokens over surfaceTokens over char
   assert.equal(resolveTokenCount(withZeroProjected, coreMessages), 77777, 'zero projectedTokens falls through to surfaceTokens')
 })
 
+// The live session this pins: the host UI read 81.6K of a 262144 window (31%) while the
+// pressure number driving the |Δ| pacing gate was an estimator-grade count of the same
+// surface, roughly half of it, so `|change| 16862 < floor 22500` kept the nudge silent long
+// after the provider had billed past the point where a fold is worth doing. The billed
+// request header is the only number measured in the provider's own vocabulary, so it wins.
+test('M4b: a billed provider request outranks the host estimator and the meter', () => {
+  const session = Session.create('nudge-provider-anchored')
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
+  session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 455, outputTokens: 362, cacheReadTokens: 67179, totalTokens: 67996 },
+  }, { surfaceOp: 'append' })
+  const agent = {
+    session,
+    ctx: {
+      get(name: string) {
+        if (name === 'sessionProjections') return { snapshot: () => ({ values: { contextPressure: { projectedTokens: 30000 } } }) }
+        if (name === 'tokenMeter') return { measure: () => ({ surfaceTokens: 99999 }) }
+        return undefined
+      },
+    },
+  } as unknown as Agent
+  assert.equal(resolveTokenCount(agent, []), 455 + 67179, 'input + cache read of the newest billed request (output excluded)')
+})
+
+// The forward projection: the billed row describes the request that ALREADY ran, so the
+// surface movement since that step has to be added, unconverted (the tokenizer ratio is
+// fitted to the whole prompt — system prompt, tool registry and AGENTS.md included — so
+// multiplying a one-step delta by it fires the gate early). A shrink since the anchor is
+// clamped away: a fold inside the same turn is reported by its own result, not by a
+// negative pressure.
+test('M4c: once a bill exists the figure IS the bill — the anchor never bends it', async () => {
+  const { calibrateRequestPair } = await import('../src/usage.ts')
+  const session = Session.create('nudge-provider-drift')
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
+  session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 1000, cacheReadTokens: 40000 },
+  }, { surfaceOp: 'append' })
+  // PURE BILL caliber (rule 2, tightened 2026-12-01): the anchor exists for pairing the NEXT
+  // bill, never for bending the printed figure. Surface movement of any sign is invisible to
+  // the pressure number — a mixed figure was exactly what printed a fold as growth and a
+  // total smaller than its own breakdown.
+  calibrateRequestPair(session, 41000, 1, 9000)
+  const agent = { session, ctx: new Context() } as unknown as Agent
+  assert.equal(resolveTokenCount(agent, []), 41000, 'the billed number stands, whatever the surface does')
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: 'x'.repeat(4000) }],
+    source: { kind: 'user' },
+  }), { surfaceOp: 'append' })
+  assert.equal(resolveTokenCount(agent, []), 41000, 'more surface content still does not move it')
+})
 test('M4: nudge contextBreakdown reflects the SURFACE, not the compressed-away history (#85.2K-tool regression)', () => {
   // A session with tool pairs; we compress the FIRST pair via a durable
   // transaction. The kernel computes `contextBreakdown` from the FULL log
@@ -383,17 +460,178 @@ test('M4: nudge contextBreakdown reflects the SURFACE, not the compressed-away h
   const state = env.store.stateFor(session)
   assert.ok(state.blocks.some((b) => b.active), 'transaction rebuilt one active block')
 
-  const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session), new Map())
+  const breakdown = (total: number, change: number) => {
+    const events = surfaceEventsOf(session)
+    return computeSurfaceBreakdown(
+      eventsToCoreMessages(events.filter((event) => isCheckpointNode(event) === false), new Map()),
+      events.filter(isCheckpointNode).map(checkpointNodeText),
+      total,
+      change,
+    )
+  }
   // Full-log perspective: the compressed-away pair A is still in the log, so a
   // full-log breakdown would count BOTH tool pairs.
   const allToolTokens = allLogMessages(session)
     .filter((m) => m.contentType === 'tool-result')
     .reduce((sum, m) => sum + defaultCountTokens(m.text ?? ''), 0)
-  const surfaceBreakdown = computeSurfaceBreakdown(state, surfaceMessages, 12345, 100)
+  const surfaceBreakdown = breakdown(12345, 100)
   assert.ok(surfaceBreakdown.tool > 0, 'the surviving surface tool pair is counted')
   assert.ok(surfaceBreakdown.tool < allToolTokens, 'surface tool < full-log tool (compressed pair excluded)')
-  // summaries reflect the active block, not zero.
-  assert.ok(surfaceBreakdown.summaries > 0, 'active block summaries are counted')
+  // summaries come from the checkpoint node the request carries, not from a block list.
+  assert.ok(surfaceBreakdown.summaries > 0, 'the surface checkpoint summary is counted')
+})
+
+test('M4: summaries counts the carriers ON THE SURFACE, not state.blocks (218K vs 106K, live 2026-11-29)', () => {
+  // Measured off a real session log: 252 durable compactions, 215 of whose checkpoint nodes
+  // had been folded away by later folds. `summaries` was summed over
+  // `state.blocks.filter(b => b.active)` and printed `218K summaries` against a billed prompt
+  // of 106K — the breakdown's own sections (253K) exceeded the `total` it was printed next to.
+  // Kernel state keeps a block `active` after a later fold folds away that block's OWN
+  // carrier; only the log-derived registry notices. So the bucket must read the surface.
+  const session = Session.create('breakdown-carrier')
+  appendTurn(session, 1)
+  appendToolCall(session, 'task one', 'c1')
+  appendToolResult(session, longText('r1', 0), 'c1')
+  appendToolCall(session, 'task two', 'c2')
+  appendToolResult(session, longText('r2', 1), 'c2')
+  appendUser(session, longText('ask', 2))
+  const env: ToolEnvironment = { kernel: createCore({}) as CompressionCore, store: new AcpStateStore(), modelContextLimit: 128000 }
+  for (const [start, end, blockId] of [[2, 3, 'b1'], [4, 5, 'b2']] as const) {
+    runCompactionTransaction(session, {
+      start,
+      end,
+      shadowedSeqs: [start, end],
+      summary: [{ type: 'text', text: 'carrier summary ' + blockId + ': ' + longText('decision', 4) }],
+      shadowedTokenCount: 400,
+      provider: 'test-provider',
+      model: 'test-model',
+      kernelBlockId: blockId,
+      effectiveMessageIds: [String(start), String(end)],
+      directMessageIds: [String(start), String(end)],
+    })
+  }
+  const carriers = () => surfaceEventsOf(session).filter(isCheckpointNode)
+  const breakdown = () => {
+    const events = surfaceEventsOf(session)
+    return computeSurfaceBreakdown(
+      eventsToCoreMessages(events.filter((event) => isCheckpointNode(event) === false), new Map()),
+      events.filter(isCheckpointNode).map(checkpointNodeText),
+      0,
+      0,
+    )
+  }
+  assert.equal(carriers().length, 2, 'two checkpoint carriers on the surface')
+  const before = breakdown()
+  assert.ok(before.summaries > 0, 'both carrier summaries are counted while both are visible')
+  const firstCarrier = carriers()[0]!
+  const firstText = checkpointNodeText(firstCarrier)
+  assert.ok(firstText.length > 0, 'the helper reads the checkpoint node text')
+
+  // A host-backend fold over the first carrier's OWN row: its summary text leaves the request
+  // entirely, and no ACP block ledger is written for a foreign fold.
+  const compactionId = randomUUID()
+  const foreignSummary = [{ type: 'text', text: 'host wrote over that row' }]
+  session.append('compaction/start', { compactionId, turn: 1 })
+  session.append('compaction/summary', {
+    compactionId,
+    summary: foreignSummary,
+    shadowedRange: { start: firstCarrier.seq, end: firstCarrier.seq },
+    shadowedSeqs: [firstCarrier.seq],
+    shadowedTokenCount: 120,
+    provider: 'p',
+    model: 'm',
+  })
+  session.append('user/message', createUserMessage({ content: foreignSummary, source: compactCheckpointSource(compactionId) }), {
+    surfaceOp: { op: 'replace', startSeq: firstCarrier.seq as never, endSeq: firstCarrier.seq as never },
+    sourceEventSeqs: [firstCarrier.seq],
+  })
+  session.append('compaction/end', { compactionId, turn: 1 })
+
+  const after = breakdown()
+  assert.ok(
+    after.summaries < before.summaries,
+    `a folded-away carrier stops being billed (${before.summaries} → ${after.summaries})`,
+  )
+  const foldedBlock = env.store.stateFor(session).blocks.find((block) => block.blockId === 'b1')
+  assert.ok(foldedBlock !== undefined, 'the folded block is still in kernel state')
+  assert.equal(
+    foldedBlock.active,
+    true,
+    'and kernel state still calls it active, although its summary text is gone from the request — '
+    + 'that is exactly why state cannot be the source of this bucket',
+  )
+})
+
+test('M4: a tier line never names a block whose carrier node left the surface', async () => {
+  // The tier copy used to print `NudgeDecision.tierTargetBlocks` straight out of kernel state.
+  // Kernel state keeps a block `active` after a later fold folds away that block's OWN carrier node
+  // — the same split that made the summary bucket bill `218K` of vanished text (215 folded-away
+  // carriers in one live session) — so a tier line could hand the model a checkpoint seq the
+  // request no longer carries, and following it costs a rejected compress call.
+  const env = makeEnv(128000)
+  const session = buildTextSession(12)
+  await toolOf(env, 'compress').execute(
+    { content: [{ startSeq: 1, endSeq: 5, summary: NUDGE_TIER_SUMMARY }] } as never,
+    fakeExec(session),
+  )
+  const b1 = env.store.stateFor(session).blocks.find((block) => block.blockId === 'b1')
+  assert.ok(b1 !== undefined, 'the fold left a tier-1 block in kernel state')
+  const carrierSeq = rebuildBlockLedger(session.snapshotEvents())[0]!.summarySeq!
+  assert.ok(
+    surfaceEventsOf(session).some((event) => (event as { seq: number }).seq === carrierSeq),
+    'the carrier node is on the surface to begin with',
+  )
+
+  // A host-backend fold over the carrier's OWN row: the summary text leaves the request and no ACP
+  // ledger entry is written for it, so nothing tells the kernel its block is no longer visible.
+  const compactionId = randomUUID()
+  const foreignSummary = [{ type: 'text', text: 'host wrote over that row' }]
+  session.append('compaction/start', { compactionId, turn: 1 })
+  session.append('compaction/summary', {
+    compactionId,
+    summary: foreignSummary,
+    shadowedRange: { start: carrierSeq, end: carrierSeq },
+    shadowedSeqs: [carrierSeq],
+    shadowedTokenCount: 120,
+    provider: 'p',
+    model: 'm',
+  })
+  session.append('user/message', createUserMessage({ content: foreignSummary, source: compactCheckpointSource(compactionId) }), {
+    surfaceOp: { op: 'replace', startSeq: carrierSeq as never, endSeq: carrierSeq as never },
+    sourceEventSeqs: [carrierSeq],
+  })
+  session.append('compaction/end', { compactionId, turn: 1 })
+
+  const stillActive = env.store.stateFor(session).blocks.find((block) => block.blockId === 'b1')
+  assert.equal(stillActive?.active, true, 'kernel state still lists b1 as active, carrier or not')
+
+  const decision: NudgeDecision = {
+    shouldInject: true,
+    reason: 'tier-2 distillation recommended',
+    compressibleRanges: [],
+    tierTargetBlocks: [b1!],
+    contextUsage: 0.9,
+    tier: 2,
+    breakdown: {
+      usage: 0.9,
+      growth: 0,
+      growthReference: 0,
+      effectiveThreshold: 0,
+      nudgeGrowthTokens: 50000,
+      growthFloor: 20000,
+      hasPendingNudge: 0,
+      overLimit: 1,
+      emergencyOverride: 0,
+      pendingT1: 0,
+      pendingT2: 4750,
+      pendingT3: 0,
+    },
+  }
+  const text = buildNudgeText(decision, false, session, wholeSurfaceRangeView(session))
+  assert.doesNotMatch(text, /Target tier-1 blocks/, 'the kernel bN tier block is swallowed, not left in place')
+  assert.doesNotMatch(text, /tier-1 block\(s\) distillable/, 'no tier line for a carrier nobody is billed for')
+  assert.ok(!/\bb1\b/.test(text), 'the folded-away block is not named anywhere in the nudge')
+  assert.match(text, /efficiency nudge|compress/i, 'the nudge keeps its frame instead of going blank')
 })
 
 test('M4: nudge contextBreakdown is wired to the surface (kernel path uses computeSurfaceBreakdown)', () => {
@@ -402,18 +640,16 @@ test('M4: nudge contextBreakdown is wired to the surface (kernel path uses compu
   // above. Here we assert the bare bodies (no blocks, no compression) produce a
   // sane total that matches the surface sum — a smoke guard that the override
   // does not corrupt the breakdown shape.
-  const env: ToolEnvironment = { kernel: createCore({}) as CompressionCore, store: new AcpStateStore(), modelContextLimit: 128000 }
   const session = buildTextSession(6)
-  const state = env.store.stateFor(session)
   const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session), new Map())
-  const bd = computeSurfaceBreakdown(state, surfaceMessages, 9999, 50)
+  const bd = computeSurfaceBreakdown(surfaceMessages, [], 9999, 50)
   assert.deepEqual(
     Object.keys(bd).sort(),
-    ['code', 'growth', 'summaries', 'system', 'text', 'tool', 'total'],
-    'breaks down into tool/text/code/system/summaries/total/growth',
+    ['change', 'code', 'summaries', 'system', 'text', 'tool', 'total'],
+    'breaks down into tool/text/code/system/summaries/total/change',
   )
   assert.equal(bd.total, 9999)
-  assert.equal(bd.growth, 50)
+  assert.equal(bd.change, 50)
   // No blocks → summaries is zero; text carries the alternating user/assistant plain text.
   assert.equal(bd.summaries, 0)
   assert.ok(bd.text > 0)
@@ -452,10 +688,16 @@ test('M4/P0-2: range table rows are ordered by rewrite-point cost ascending (= l
   const first = rangeTable(session, wholeSurfaceRangeView(session))
   const second = rangeTable(session, wholeSurfaceRangeView(session))
   assert.equal(first, second, 'the same surface renders the same plan twice — no jitter between nudges')
-  const costs = [...first.matchAll(/fold ~(\d+)/g)].map((match) => Number(match[1]))
-  assert.ok(costs.length >= 2, 'the fixture yields several rows: ' + first.split('\n').filter((line) => line.includes('seq ')).length)
-  for (let index = 1; index < costs.length; index += 1) {
-    assert.ok(costs[index]! >= costs[index - 1]!, 'row ' + index + ' is not cheaper than its predecessor: ' + costs.join(', '))
+  // The cost columns are gone (they are priced at call time now, and printed values ran
+  // 2.5–18.7× below the real bill), so the ORDER is the only cost information the table
+  // carries — which is precisely why it stays. Rows are sorted by rewrite-point cost
+  // ascending; on a surface without media surcharge that is the same order as seq
+  // descending, and a regression to oldest-first would flip this assertion.
+  assert.match(first, /latest rewrite point first/, 'the header states the ordering the rows obey')
+  const starts = [...first.matchAll(/seq (\d+)\.\.\d+/g)].map((match) => Number(match[1]))
+  assert.ok(starts.length >= 2, 'the fixture yields several rows: ' + first.split('\n').filter((line) => line.includes('seq ')).length)
+  for (let index = 1; index < starts.length; index += 1) {
+    assert.ok(starts[index]! <= starts[index - 1]!, 'row ' + index + ' is not later than its predecessor: ' + starts.join(', '))
   }
 })
 
@@ -473,7 +715,7 @@ test('M4: range table drops rows below MIN_CONDENSE_SPAN_TOKENS (never electable
   const tiny = 'tiny ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(2)
   for (let i = 0; i < 6; i++) {
     if (i % 2 === 0) appendUser(session, tiny)
-    else session.append('assistant/message', { turn: 1, step: i, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], provider: 'test-provider', model: 'test-model' }) }, { surfaceOp: 'append' })
+    else session.append('assistant/message', { turn: 1, step: i, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], source: { provider: 'test-provider', model: 'test-model' } }) }, { surfaceOp: 'append' })
   }
   const text = rangeTable(session, wholeSurfaceRangeView(session))
   const tokens = [...text.matchAll(/~(\d+)t tool/g)].map((match) => Number(match[1]))
@@ -493,7 +735,273 @@ test('M4: a range table whose every row is below MIN_CONDENSE_SPAN_TOKENS is emp
   const tiny = 'tiny ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(2)
   for (let i = 0; i < 30; i++) {
     if (i % 2 === 0) appendUser(session, tiny)
-    else session.append('assistant/message', { turn: 1, step: i, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], provider: 'test-provider', model: 'test-model' }) }, { surfaceOp: 'append' })
+    else session.append('assistant/message', { turn: 1, step: i, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], source: { provider: 'test-provider', model: 'test-model' } }) }, { surfaceOp: 'append' })
   }
   assert.equal(rangeTable(session, wholeSurfaceRangeView(session)), '', 'every row below the floor → no table at all')
+})
+
+test('F1: a SHRINK is a CHANGE the gate fires on — a negative Δ is not silence', () => {
+  // The gate reads |Δ| against the prompt length shown at the last nudge. A second
+  // compaction backend (or our own fold) dropping 55K off the surface is exactly the news
+  // the model needs: the old one-way clamp printed `+0K since last nudge` and stayed quiet
+  // while occupancy sat at the host's trigger line (live 2026-11-29, ceiling 196608).
+  const env = makeEnv(400000)
+  const session = buildTextSession(10)
+  const config = { ...kernelConfigFor(env), nudge: { ...kernelConfigFor(env).nudge, changeFloorPct: 0.0125 } }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 190_000
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 135_000,
+  })
+  assert.equal(turn.nudge?.shouldInject, true, 'a 55K drop is a change worth reporting: ' + (turn.nudge?.reason ?? ''))
+  assert.match(turn.nudge?.reason ?? '', /CHANGE: 55000t since the last nudge/, 'the reason names the change and its floor')
+  assert.ok(!/\bgrowth\b/.test(turn.nudge?.reason ?? ''), 'the reason speaks change, not growth')
+})
+test('F2: the nudge that fired on a shrink re-stamps there — the same size is not a change', () => {
+  // The debt the clamp existed to patch is gone by construction: the stamp is written only
+  // when a nudge is injected, so it sits at the post-fold size. The surface neither owes a
+  // climb back to the pre-fold watermark nor re-fires on a size that has not moved.
+  const env = makeEnv(400000)
+  const session = buildTextSession(10)
+  const config = { ...kernelConfigFor(env), nudge: { ...kernelConfigFor(env).nudge, changeFloorPct: 0.0125 } }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 190_000
+
+  const shrunk = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 135_000,
+  })
+  assert.equal(shrunk.state.nudge.lastNudgeShownTokens, 135_000,
+    'the stamp sits at the post-fold size, not above it')
+
+  const still = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state: shrunk.state,
+    config,
+    tokenCount: 135_000,
+  })
+  assert.equal(still.nudge?.shouldInject, false, 'an unmoved surface is not a change')
+  assert.match(still.nudge?.reason ?? '', /^idle: 0t since the last nudge < floor/, 'the idle reason names the two-way gate')
+  // Read the floor back out of the reason rather than assuming it: the floor is derived
+  // from the window, so a hardcoded number would test a value nobody used.
+  const floorMatch = /floor (\d+)/.exec(still.nudge?.reason ?? '')
+  assert.ok(floorMatch, 'the reason carries the change floor: ' + (still.nudge?.reason ?? ''))
+  const floor = Number(floorMatch[1])
+  assert.equal(floor, 5_000, 'the floor is limit × changeFloorPct, floored at minCompressRange')
+
+  const grown = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state: still.state,
+    config,
+    tokenCount: 135_000 + floor + 1,
+  })
+  assert.equal(grown.nudge?.shouldInject, true,
+    'one floor past the FOLDED size fires, no climb back to 190K required: ' + (grown.nudge?.reason ?? ''))
+  assert.match(grown.nudge?.reason ?? '', /CHANGE: 5001t/, 'the new step is measured from the folded size')
+  assert.doesNotMatch(grown.nudge?.reason ?? '', /190/, 'the pre-fold watermark is gone from the pacing arithmetic')
+})
+test('F3: the change path fires at ANY occupancy — a percentage is not a need signal', () => {
+  // A review-pass ruling, kept: the reminder keys on context movement in both directions.
+  // A gate keyed on an occupancy percentage made a session genuinely moving at 38% silent —
+  // a MISS caused by a percentage rather than by the absence of work. Movement past the
+  // floor nudges at ANY occupancy; a surface that has not moved stays quiet at any
+  // occupancy. `minContextLimitPct` was deleted with this ruling, not merely unused.
+  const env = makeEnv(100_000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = { ...base, nudge: { ...base.nudge, changeFloorPct: 0.02 } }
+  const state = env.store.stateFor(session)
+  // Seed the record so this is a MOVE and not the first sight of the session (record 0
+  // makes the delta the whole length and always fires — pinned in F6).
+  state.nudge.lastNudgeShownTokens = 38_000
+  const low = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 38_000,
+  })
+  assert.equal(low.nudge?.shouldInject, false,
+    'no movement at 38% stays idle — the floor still refuses a nudge nobody asked for: '
+    + (low.nudge?.reason ?? ''))
+  const grown = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state: low.state,
+    config,
+    tokenCount: 40_001,
+  })
+  assert.equal(grown.nudge?.shouldInject, true,
+    'the same movement now fires at 40% — occupancy does not gate the change path: '
+    + (grown.nudge?.reason ?? ''))
+  assert.match(grown.nudge?.reason ?? '', /CHANGE: 2001t/, 'the reason names the movement it keyed on')
+  const past = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state: grown.state,
+    config,
+    tokenCount: 60_000,
+  })
+  assert.equal(past.nudge?.shouldInject, true,
+    'a further move past 60% is still actionable on its own movement: ' + (past.nudge?.reason ?? ''))
+})
+test('F5: the change floor is window-relative — a small window must not stay silent under the host line', () => {
+  // The floor is `max(minCompressRange, limit × changeFloorPct)`. On a 96K window the old
+  // adaptive-growth clamp made the floor 22500 on EVERY window — a dead zone: a session at
+  // 55% taking 17K steps reaches the host's `thresholdRatio 0.8` without ever being told,
+  // and `compaction-basic` takes the session. ACP must beat that line. Both directions are
+  // pinned deliberately: no missed alarm, no false alarm.
+  const growth = 17_280
+  const run = (limit: number): NudgeDecision | undefined => {
+    const env = makeEnv(limit)
+    const session = buildTextSession(10)
+    const base = kernelConfigFor(env)
+    const config = { ...base, nudge: { ...base.nudge, changeFloorPct: 0.15 } }
+    const state = env.store.stateFor(session)
+    // 55% start, so the grown step still lands BELOW maxContextLimitPct — the pressure
+    // band bypasses the change gate entirely and would not test the floor.
+    const start = Math.round(limit * 0.55)
+    const seeded = env.kernel.processTurn({
+      messages: allLogMessages(session), state, config, tokenCount: start,
+    })
+    return env.kernel.processTurn({
+      messages: allLogMessages(session), state: seeded.state, config, tokenCount: start + growth,
+    })?.nudge
+  }
+  const small = run(96_000)
+  assert.equal(small?.shouldInject, true,
+    `a 17K step on a 96K window is a need, not an idle session (floor must be 14400, not 22500): ${small?.reason ?? 'no nudge decision'}`)
+  assert.match(small?.reason ?? '', /CHANGE: 17280t/, 'the reason still keys on movement alone')
+  const large = run(262_000)
+  assert.equal(large?.shouldInject, false,
+    `the identical step on a 262K window stays quiet — the floor scales with the window: ${large?.reason ?? 'no nudge decision'}`)
+})
+test('F4: inside the emergency line the nudge fires on EVERY step, movement or no movement', () => {
+  // The user ruling this replaces: near the ceiling the next request is about to be
+  // rejected, so silence is the failure. The old band needed a pending above a benefit
+  // floor; a surface chopped by fold barriers could not produce one and sat silent at 84%
+  // of the ceiling (live 2026-11-29). Emergency ignores the movement gate entirely and
+  // repeats — an unmoved surface is still a surface about to be rejected.
+  const env = makeEnv(100_000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = { ...base, nudge: { ...base.nudge, changeFloorPct: 0.02, emergencyThresholdPct: 0.85 } }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 72_000
+  const mid = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 72_000,
+  })
+  assert.equal(mid.nudge?.shouldInject, false,
+    'below the emergency line an unmoved surface stays quiet: ' + (mid.nudge?.reason ?? ''))
+  const hot = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state: mid.state,
+    config,
+    tokenCount: 90_000,
+  })
+  assert.equal(hot.nudge?.shouldInject, true,
+    'past the emergency line the nudge fires even though the surface barely moved: ' + (hot.nudge?.reason ?? ''))
+  assert.match(hot.nudge?.reason ?? '', /EMERGENCY: usage 90%/, 'the reason names the emergency band')
+  const again = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state: hot.state,
+    config,
+    tokenCount: 90_100,
+  })
+  assert.equal(again.nudge?.shouldInject, true,
+    'and it repeats on the next step — every step while inside the line: ' + (again.nudge?.reason ?? ''))
+  assert.match(again.nudge?.reason ?? '', /EMERGENCY/, 'the repeated step keeps the emergency reason: ' + (again.nudge?.reason ?? ''))
+})
+/**
+ * The pressure number a fold leaves behind. `resolveTokenCount` heads with the newest
+ * billed prompt length and projects it forward by the LOCAL surface movement since the
+ * step that produced that request. When the movement is a SHRINK (our fold, the host's
+ * prune, tier-2 distillation), a one-sided clamp used to discard it, so the kernel kept
+ * reading the pre-fold size: the ±Δ pacing gate saw Δ≈0 and stayed silent at 84% of the
+ * host trigger line while the UI showed a number that had already dropped (live
+ * 2026-11-29). The drift is the difference of two same-caliber local estimates, so it
+ * carries in both directions.
+ */
+test('F6-drop: the pure-bill gate is self-consistent across a fold — no invented concept needed', () => {
+  // User rulings (2026-12-01): the figure comes ONLY from provider bills, and a change
+  // past the floor — rise OR fall — is reported, using bills on both sides of the
+  // subtraction. Pure-bill caliber makes the fold sequence self-consistent with no
+  // extra concept: right after a fold, the newest VISIBLE bill is the pre-fold one,
+  // nearly simultaneous with the record set at the last injected nudge, so delta≈0 and
+  // the gate stays silent; when the NEXT bill lands, the real fall is reported honestly.
+  const env = makeEnv(400_000)
+  const session = buildTextSession(10)
+  const lastNudgeTurn = new Map<string, NudgeGate>()
+  const emergencyNudges = new Map<string, { turn: number; count: number }>()
+  const state = env.store.stateFor(session)
+  // The record was set at the last injected nudge — billed against the surface the fold
+  // is about to shrink.
+  state.nudge.lastNudgeShownTokens = 300_000
+
+  // A fresh bill below the record, current (newer than any anchor): a REAL fall.
+  session.append('assistant/message', {
+    turn: 1, step: 1, stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 150_000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+  const billed = lastRequestUsage(session)!
+  calibrateRequestPair(session, billed.tokens, billed.seq, surfaceTokens(session))
+
+  const outcome = buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges)
+  assert.ok(outcome !== null, 'a real 150K fall measured bill-vs-bill is reported, not silenced')
+  const text = outcome!.message.content.map((b) => (b as { text?: string }).text ?? '').join('')
+  assert.match(text, /-150(\.0)?K since last nudge/, 'the figure is the provider bill, verbatim, signed: ' + text.slice(0, 200))
+  assert.equal(env.store.stateFor(session).nudge.lastNudgeShownTokens, 150_000,
+    'the record moved with the injection, so the gate resumes from the real level')
+})
+
+test('M4-drift: a fold leaves the bill verbatim until the next bill takes over', () => {
+  const session = Session.create('drift-signed')
+  for (let i = 1; i <= 6; i++) {
+    appendUser(session, longText(`consumed research pass ${i}`, i))
+  }
+  session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 120000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+
+  const billed = lastRequestUsage(session)
+  assert.ok(billed !== undefined && billed.tokens === 120000, 'the fixture carries a billed row')
+  const foldSeqs: number[] = []
+  for (let seq = 1; seq < billed.seq; seq++) foldSeqs.push(seq)
+
+  const before = surfaceTokens(session)
+  calibrateRequestPair(session, billed.tokens, billed.seq, before)
+  const agent = { session, ctx: new Context() } as unknown as Agent
+  const surfaceMsgs = () => eventsToCoreMessages(surfaceEventsOf(session), new Map())
+  assert.equal(resolveTokenCount(agent, surfaceMsgs()), 120000, 'no movement since the billed step: the billed number stands')
+
+  runCompactionTransaction(session, {
+    start: foldSeqs[0]!,
+    end: foldSeqs[foldSeqs.length - 1]!,
+    shadowedSeqs: foldSeqs,
+    summary: [{ type: 'text', text: 'six consumed research passes folded into one line' }],
+    shadowedTokenCount: 900,
+    provider: 'test-provider',
+    model: 'test-model',
+    kernelBlockId: 'b-drift',
+    effectiveMessageIds: foldSeqs.map(String),
+    directMessageIds: foldSeqs.map(String),
+  })
+
+  const shrunk = surfaceTokens(session)
+  assert.ok(shrunk < before, `the fold must shrink the surface (${before} -> ${shrunk})`)
+  // PURE BILL caliber: between the two bills the figure does not move — it stays the bill the
+  // provider issued, verbatim. The compress tool's result already told the model what the fold
+  // reclaimed; the next bill confirms it in one step. (The old signed-drift figure was exactly
+  // the arithmetic that printed a fold as GROWTH in session e5e60ad5, 2026-11-30.)
+  assert.equal(resolveTokenCount(agent, surfaceMsgs()), 120000, 'between bills the billed number stands')
 })

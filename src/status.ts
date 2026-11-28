@@ -19,22 +19,20 @@ export const statusParameters = {
   },
 }
 
-import { buildStatusReport, defaultCountTokens, type CompressionCore } from './kernel/index.ts'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session } from '@deepseek-ai/dsh-session'
+import { buildStatusReport, defaultCountTokens } from './kernel/index.ts'
+
 import { kernelConfigFor, foldPricingFor } from './config.ts'
 import { resolveTokenCount } from './nudge.ts'
-import { routeFor, type AcpWindow } from './window.ts'
+
 import { attachmentsOfEvent } from './messages.ts'
-import { allLogMessages, buildToolCallIndex, eventsToCoreMessages, isCheckpointNode, isRealUserTurn, surfaceEventsOf } from './messages.ts'
-import { lastRequestInput, peakRequestInput, providerUsage, totalRequestInput } from './usage.ts'
-import { blockRegistry, rebuildBlockLedger, MIN_CONDENSE_SPAN_TOKENS, surfaceSummary } from './region.ts'
+import { allLogMessages, buildToolCallIndex, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from './messages.ts'
+import { billedRatioOf, caliberLabelOf, lastFoldBillOf, lastRequestInput, peakRequestInput, providerUsage, totalRequestInput } from './usage.ts'
+import { rebuildBlockLedger, MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, surfaceCarrierEntries, surfaceSummary } from './region.ts'
 import { sessionEventsOf } from './session-events.ts'
 import { DEFAULT_TOOL_PARAM_TEXTS } from './prompts.ts'
-import { callHint, type ResolvedCallStyle } from './ptc.ts'
+
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { ToolEnvironment, TextOutput, requireAgent, resolveEffectiveWindow } from './shared.ts'
-import { condenseFloorRefusal } from './condense-note.ts'
 import { unwrapEnvelope } from './compress-args.ts'
 
 export interface StatusArgs {
@@ -68,7 +66,6 @@ function applyDetailAlias(args: StatusArgs): StatusArgs {
   }
 }
 
-
 export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, exec: ToolRunContext): Promise<TextOutput> {
   // The model channel may wrap ANY tool's args under `{ arguments: {…} }`;
   // peel it or drilldown params never reach buildStatusReport (live-verified
@@ -101,7 +98,21 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
   // VISIBLE total — no window semantics; drilldown scope/view/tool/sort/limit
   // pass through verbatim); the engine only appends the nudge decision line,
   // the DSH Surface anchor, and — in drilldown mode — the mN-vs-seq note.
-  const report = buildStatusReport(turn.state, statusMessages, defaultCountTokens, args)
+  // `active` is not "still in the request". A block keeps its state entry after a later fold
+  // folds its OWN summary node away (an emergency fold does that whenever it does not guard
+  // live carriers), and the kernel sums every active block's summary — a real session read
+  // `218K summaries` beside a 106K prompt. The engine owns the surface, so it hands the kernel
+  // the ids whose carriers are still on it; the kernel never guesses, and an in-memory host
+  // simply passes nothing and keeps the old arithmetic.
+  const visibleSummaryIds = new Set(
+    surfaceCarrierEntries(session)
+      .map((carrier) => carrier.entry.kernelBlockId)
+      .filter((id): id is string => typeof id === 'string'),
+  )
+  const report = buildStatusReport(turn.state, statusMessages, defaultCountTokens, {
+    ...args,
+    visibleSummaryIds,
+  })
   const lines = [report]
   // Mirror upstream pi (`if (args.scope) return base`): a drilldown request
   // answers with the kernel report alone — the nudge decision line is an
@@ -119,21 +130,19 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     // blocks (only active blocks are distillable). Appending is the
     // kernel-alignment contract: the kernel owns the report text, the engine
     // owns the wiring — this row is wiring, never a rewrite of the report.
-    // `active` alone is NOT "still on the surface": it means "no parent block
-    // consumed it" (region.ts blockRegistry). A plain fold can swallow a summary
-    // node while leaving its block active — emergency folds still do, because
-    // compactForOverflow never calls liveCheckpointCarriersInSpan. On a real
-    // session that drifted this way this row listed 61 blocks, 58 of them pointing
-    // at seqs that no longer exist, under a label telling the model to compress
-    // them. Those seqs resolve to nothing, so the distill attempt is a guaranteed
-    // failure the model cannot diagnose. Only a seq that is on the surface can be
-    // named as a boundary.
-    const surfaceSeqs = new Set<number>(session.surface.nodes as readonly number[])
-    const registry = blockRegistry(session)
-    const checkpointRows = registry
-      .filter((entry) =>
-        entry.active && entry.kernelBlockId !== null && entry.summarySeq !== null && surfaceSeqs.has(entry.summarySeq))
-      .map((entry) => `${entry.kernelBlockId} → seq ${entry.summarySeq}`)
+    // `active` alone is NOT "still on the surface": it means "no parent block consumed it"
+    // (region.ts blockRegistry). A plain fold can swallow a summary node while leaving its
+    // block active — emergency folds still do, because compactForOverflow never calls
+    // liveCheckpointCarriersInSpan. On a real session that drifted this way this row listed 61
+    // blocks, 58 of them pointing at seqs that no longer exist, under a label telling the model
+    // to compress them. Those seqs resolve to nothing, so the distill attempt is a guaranteed
+    // failure the model cannot diagnose. `surfaceCarrierEntries` is the single predicate for
+    // "active AND its carrier node is on the surface"; the nudge's barrier count and the
+    // breakdown above read the same one, so the three surfaces cannot disagree.
+    const carriersOnSurface = surfaceCarrierEntries(session)
+    const checkpointRows = carriersOnSurface
+      .filter((carrier) => carrier.entry.kernelBlockId !== null)
+      .map((carrier) => `${carrier.entry.kernelBlockId} → seq ${carrier.entry.summarySeq}`)
     if (checkpointRows.length > 0) {
       lines.push('', `Checkpoint seqs (active blocks — compress a checkpoint seq to distill it): ${checkpointRows.join(', ')}`)
     }
@@ -145,16 +154,19 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     // did not write exists, and does not go looking for a ref that was never issued
     // (measured live: two rows both reading `b3`, one native 112.9K and one engine
     // 2.2K, before the namespaces were separated).
-    const nativeRows = registry
-      .filter((entry) => entry.native && entry.active && entry.summarySeq !== null && surfaceSeqs.has(entry.summarySeq))
-      .map((entry) => `seq ${entry.summarySeq} (${entry.shadowedTokenCount}t shadowed)`)
+    const nativeRows = carriersOnSurface
+      .filter((carrier) => carrier.entry.native)
+      .map((carrier) => `seq ${carrier.entry.summarySeq} (${carrier.entry.shadowedTokenCount}t shadowed)`)
     if (nativeRows.length > 0) {
       // The kernel report ABOVE numbers every summary message it sees, foreign
       // ones included, so a native block can show up as `b12` there while our own
       // registry issues no ref for it. The model must not read the two bN spaces as
-      // one: that kernel ref still reads the originals through decompress/recall,
-      // but as a compress boundary it is refused ("is not an active block").
-      lines.push('', `Foreign compactions (another backend wrote these — no engine bN ref, not distillable): ${nativeRows.join(', ')}. The kernel report above may number one of them bN in ITS own space: that ref reads the originals (decompress / recall) but is NOT a compress boundary.`)
+      // one: that kernel ref still reads the originals through `recall`, but as a
+      // compress boundary it is refused ("is not an active block"). The row names only
+      // tools this host exposes: `decompress` and `search_context` were merged into
+      // `recall`, and copy that names a retired tool sends the model on a call that
+      // cannot happen — in PTC mode it fails silently (rule 21).
+      lines.push('', `Foreign compactions (another backend wrote these — no engine bN ref, not distillable): ${nativeRows.join(', ')}. The kernel report above may number one of them bN in ITS own space: that ref reads the originals through recall but is NOT a compress boundary.`)
     }
     // Two calibers meet in this report: the pressure/nudge line is
     // provider-anchored (the session projection, where images and files carry
@@ -196,8 +208,15 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     // the log, so it works without a tokenMeter. Rule 9 used to keep window
     // semantics human-side only; measured fold pricing moved them to the model.
     const live = lastRequestInput(session)
+    // Same caliber as `live`/`peak`/`window`: every threshold and size printed here is
+    // converted to the provider-billed count, so a floor, a row size, and a live figure
+    // can be compared without silently mixing two token vocabularies (an earlier pass P3). The
+    // gate itself still runs on the local count — only the printed number converts.
+    const billedRatio = billedRatioOf(session)
+    const billed = (tokens: number): number => Math.round(tokens * billedRatio)
     const peak = peakRequestInput(session)
-    const contextLimit = env.windowFor !== undefined ? (await env.windowFor(agent)).limit : env.modelContextLimit
+    const statusWindow = env.windowFor !== undefined ? await env.windowFor(agent) : undefined
+    const contextLimit = statusWindow?.limit ?? env.modelContextLimit
     const sizeParts: string[] = []
     if (live > 0) sizeParts.push(`live ${live}`)
     if (peak > 0) sizeParts.push(`peak ${peak}`)
@@ -209,7 +228,7 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     if (folds > 0) {
       // A spent resource: more barriers means smaller eligible stretches later,
       // which is how a long session ends up refusing everything. No unlock number is
-      // printed here — the round-4 reviews showed a fold count never measured the
+      // printed here — the a review passs showed a fold count never measured the
       // debt it claimed (a barrier is a note, not a floor-sized hole), and whether
       // the engine may fold below the floor is read from the live rows instead.
       lines.push('', `Fold barriers: ${folds} (each splits the surface and can never be folded again) — fewer, larger folds preserve room for later folds`)
@@ -218,16 +237,47 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
         // surface of many sub-minimum gaps has no plain fold left, and the only move
         // that still works is an EXPLICIT tier-2 distill — a plain condense refuses to
         // fold across carriers. Kept on its own line so it is never read as a range row.
-        lines.push(`  obstacle: when every foldable gap is under the ${MIN_CONDENSE_SPAN_TOKENS}t a normal fold needs (the nudge table prints each row's size), distill the carriers explicitly instead — compress({ content: [{ startSeq: 'b1', endSeq: 'bN', summary }] }) over the carrier seqs acp_status's Checkpoint seqs row shows; the block-id boundaries are the tier-2 distill path, and the originals behind those carriers stay recall-readable (recall({ blockId }) pages them back).`)
+        lines.push(`  obstacle: when every foldable gap is under the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs (the nudge table prints each row's size), distill the carriers explicitly instead — compress({ content: [{ startSeq: 'b1', endSeq: 'bN', summary }] }) over the carrier seqs acp_status's Checkpoint seqs row shows; the block-id boundaries are the tier-2 distill path, and the originals behind those carriers stay recall-readable (recall({ blockId }) pages them back).`)
       }
     }
-    if (contextLimit > 0 && live > 0) sizeParts.push(`window ${contextLimit}`, `room ${Math.max(0, contextLimit - live)}`)
-    // G1 口径标注（M-3）：live/peak/room 都是本引擎 tokenCount 的估算值；provider 侧的
-    // window 压力可能与它有出入（tokenizer 差异、媒体计价），计费请求头才是权威。
-    if (sizeParts.length > 0) lines.push('', `Request input sizes: ${sizeParts.join(' | ')} (estimate — provider-side window pressure may differ; the request header is authoritative)`)
+    if (contextLimit > 0 && live > 0) {
+      // One denominator per number, each named. `live` and `peak` are BILLED provider
+      // counts (the request header), so they get no caliber hedge; the denominator that
+      // used to be printed here was the HOST's trigger line (raw×0.8, or raw−headroom),
+      // which made the same session read 59% against 262144 in the host UI and near-full
+      // here, and the operator had no way to tell which of the two was lying. So: raw
+      // window with its occupancy, the host's own trigger line with its occupancy, and
+      // the room until the host takes the session over.
+      // `rawLimit` is the RAW route capacity and exists even when no reservation was
+      // applied — printing it alone would drop the output reservation (rule 9) from the
+      // denominator and show "room" the provider cannot actually honour. So the printed
+      // window is always our sustainable input budget (`contextLimit`); `rawLimit` only
+      // tells the reader how much of it the reservation and the host trigger line took.
+      const rawWindow = statusWindow?.rawLimit
+      const ceilingApplied = statusWindow?.hostCeilingByRatio !== undefined
+      const pct = (tokens: number, over: number): string => over > 0 ? `${Math.round((tokens / over) * 100)}%` : '?'
+      // ONE denominator for every percentage here: the raw window. The earlier row mixed
+      // denominators and mislabelled them — `host takes the session at 196608 (93% of raw)`
+      // divided by 196608 while claiming raw as the divisor, so the operator read an
+      // occupancy no measurement produced. Absolute token counts stay absolute; only the
+      // percent is window-relative, exactly like the nudge frame line.
+      if (rawWindow !== undefined && rawWindow > contextLimit) {
+        sizeParts.push(`window ${rawWindow} (${pct(live, rawWindow)} used)`)
+        sizeParts.push(ceilingApplied
+          ? `host takes the session at ${contextLimit} (${pct(contextLimit, rawWindow)} of the window)`
+          : `our budget ends at ${contextLimit} (${pct(contextLimit, rawWindow)} of the window)`)
+        const room = Math.max(0, contextLimit - live)
+        sizeParts.push(`room ${room} to that line (${pct(room, rawWindow)} of the window)`)
+      } else {
+        sizeParts.push(`window ${contextLimit} (${pct(live, contextLimit)} used)`, `room ${Math.max(0, contextLimit - live)}`)
+      }
+    }
+    // G1 口径标注（M-3）：上面的 live/peak/window 都是计费与路由的真值；下面两行（折叠
+    // 下限与可折量）是本引擎的 tokenCount 估算，换算系数单独标注，两者不可直接相加。
+    if (sizeParts.length > 0) lines.push('', `Request input sizes: ${sizeParts.join(' | ')} (live/peak are the billed request header; the fold figures below are this engine's estimate, ${caliberLabelOf(session)})`)
     // The working-set floor is what makes a fold REFUSE, but it was only visible inside a nudge —
     // and a nudge only fires above the pressure threshold, so on a mid-pressure session the model
-    // sees neither the range table nor the floor and calls `condense` blind (round-15 review Q5).
+    // sees neither the range table nor the floor and calls `condense` blind (a review pass).
     // Printed from the SAME `foldPricingFor` the gate uses, so the number the model reads is the
     // number the gate applies. The top candidate is deliberately NOT printed: computing it runs
     // `buildCompressibleSeqRanges`, whose orphan strip APPENDS durable prune events, and this tool
@@ -236,15 +286,39 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     const floorTokens = statusPricing.floorTokens
     // M-3 (2026-11-25): payback is REPORTED, not gated — one definitional sentence,
     // no ceilings (they were removed from the election).
-    lines.push('', `Fold payback: a fold's re-prefill is paid ONCE and its saving applies to every later request, so payback = re-prefill / saving in REQUESTS (reported for each range row; the condense election is gated by the working-set floor alone).`)
+    const foldBill = lastFoldBillOf(session)
+    lines.push('', `Fold payback: a printed fold cost is an UPPER bound, not a prediction — a fold re-reads everything after the rewrite point only if the provider's cache gives nothing back, and measured folds bill anywhere from ~0 up to the whole post-fold prompt. payback = fold cost / net saving in REQUESTS (reported for each range row; the condense election is gated by the working-set floor alone).${foldBill === undefined ? '' : ` Last fold in this session: quoted ~${billed(foldBill.quote)}t, actually billed ~${billed(foldBill.billed)}t.`}`)
     if (floorTokens !== undefined && floorTokens > 0) {
-      const close = live > 0 && live < floorTokens * 2
+      const floorShown = billed(floorTokens)
+      const close = live > 0 && live < floorShown * 2
       // The direction matters: a fold leaves EXACTLY the room it does NOT remove, so near the
       // floor a WIDER span is the one that strands the working set — the same reasoning
-      // `condenseFloorRefusal` carries (round-16 review Q1: this line told the model to widen
+      // `condenseFloorRefusal` carries (a review pass: this line told the model to widen
       // into the refusal the guard then produced).
-      lines.push('', `Fold floor: a fold must leave at least ~${floorTokens} live tokens, below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
+      lines.push('', `Fold floor (${caliberLabelOf(session)}): a fold must leave at least ~${floorShown} tokens of REAL conversation (injected rows and the note are not working memory), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
     }
+    // an earlier pass G8: the kernel `ready` figure printed above sums pending tokens across
+    // EVERY compressible fragment, so a barrier-rich surface can read
+    // `ready: T1 816957` on a 98K-token surface while not one compliant fold could
+    // reclaim any of it — the barriers split it into sub-election runs and the widest
+    // candidate strands the working set. Report what ONE condense can actually take,
+    // through the same gates (election minimum, working-set floor net of the host's
+    // re-injection) and the same price function. Read-only by construction: this walk
+    // never touches `buildCompressibleSeqRanges`, whose orphan strip APPENDS prune events.
+    const actionable = actionableFoldVolume(session, 5, statusPricing)
+    lines.push('', actionable.tokens > 0
+      ? `Actionable fold volume (${caliberLabelOf(session)}): ${billed(actionable.tokens)}t — the largest single fold the current guards and the working-set floor allow (${actionable.runs} of ${actionable.candidates} unguarded run(s) clear the gates). The kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`
+      : `Actionable fold volume (${caliberLabelOf(session)}): 0t — no unguarded run clears both the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t election minimum and the working-set floor, so a fold would be refused; the kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`)
+  // The denominator's provenance, shown whenever a host-pressure lookup ran at
+  // all: the ceiling can be the HOST's trigger line, and when it is NOT the
+  // model is being nudged against a budget wider than the one that will actually
+  // take the session. Both cases are worth one line; an explicit
+  // `modelContextLimit` leaves `hostPressureDiag` unset and prints nothing.
+  if (statusWindow?.hostPressureDiag !== undefined) {
+    lines.push('', statusWindow.hostHeadroom === undefined || statusWindow.hostThresholdRatio === undefined
+      ? `Host pressure: no ceiling (${statusWindow.hostPressureDiag}) — the denominator is the ${statusWindow.source} window${statusWindow.outputReserved !== undefined ? ` minus ${statusWindow.outputReserved} output reservation` : ''}, which is NOT necessarily where the host auto-compacts.`
+      : `Host pressure: ceiling = min(raw ${statusWindow.rawLimit ?? contextLimit}×${statusWindow.hostThresholdRatio}, raw − ${statusWindow.outputReserved ?? 0} output − ${statusWindow.hostHeadroom} host headroom) = ${contextLimit}, source ${statusWindow.hostPressureSource} (${statusWindow.hostCeilingByRatio ? 'thresholdRatio is the binding side' : 'headroom is the binding side'}; ${statusWindow.hostPressureDiag}).`)
+  }
   // textOverrides self-check: a composition-row typo has no other visible
   // surface, so acp_status is where it surfaces. One line per diagnostic, and
   // nothing at all when the config is clean (no extra bytes on every request).

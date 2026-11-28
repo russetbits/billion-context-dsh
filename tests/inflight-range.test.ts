@@ -65,7 +65,7 @@ test('a result with no call at all is still pruned (only OPEN calls gain protect
   assert.ok(!session.surface.nodes.includes(orphanSeq), 'the orphan left the surface; an OPEN call keeps its node (test above)')
 })
 
-// Round-5 cross-review (DeepSeek) asked for the companion invariant: protecting an OPEN call
+// an earlier pass cross-review (DeepSeek) asked for the companion invariant: protecting an OPEN call
 // keeps it on the surface for ref mapping, but it must never become an offered fold candidate —
 // Measured here: the pairing resolver already excludes it (rows 1..2 and 4..4 with
 // preserveRecent 0, the open node never covered), so this pins behaviour, not a new guard.

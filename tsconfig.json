@@ -4,8 +4,12 @@
 		"module": "es2022",
 		"moduleResolution": "bundler",
 		"allowImportingTsExtensions": true,
-		"lib": ["es2022"],
-		"types": ["node"],
+		"lib": [
+			"es2022"
+		],
+		"types": [
+			"node"
+		],
 		"strict": true,
 		"noUncheckedIndexedAccess": true,
 		"esModuleInterop": true,
@@ -14,8 +18,16 @@
 		"outDir": "dist",
 		"rootDir": "src",
 		"resolveJsonModule": true,
-		"forceConsistentCasingInFileNames": true
+		"forceConsistentCasingInFileNames": true,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true
 	},
-	"include": ["src/**/*.ts"],
-	"exclude": ["node_modules", "dist", "tests"]
+	"include": [
+		"src/**/*.ts"
+	],
+	"exclude": [
+		"node_modules",
+		"dist",
+		"tests"
+	]
 }

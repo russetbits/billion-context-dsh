@@ -3,7 +3,7 @@
  *
  * The plugin claims the LAST TWO host release lines (peer band `>=0.2.1-0 <0.3.0-0`
  * for the `@deepseek-ai/dsh-*` seam packages, devDep baseline = the previous line,
- * verified on the installed host). What that claim actually rests on is three host
+ * verified on the installed host). What that claim actually rests on is four host
  * facts the engine cannot see at compile time, plus a band that still contains the
  * baseline it was verified against. This file pins them.
  *
@@ -19,6 +19,7 @@ import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { Context } from '@deepseek-ai/cordis'
 import semver from 'semver'
+import { PTC_MARKERS } from '../src/ptc.ts'
 
 const require = createRequire(import.meta.url)
 const HOST_MODULES = process.env.DSH_HOST_MODULES
@@ -114,4 +115,38 @@ test('HC-4: the peer band still contains the devDep baseline and the installed h
     }
   }
   assert.ok(checked.length >= 5, 'the self-check must cover the seam packages, not silently nothing')
+})
+
+test('HC-5: compaction-basic keeps its 0.8 default pressure line — the nudge footer names it', async (t) => {
+  // The nudge footer tells the model WHERE the host takes over ("at the host's own
+  // 0.8 × window line it rewrites over-budget tool results IN PLACE"). That sentence
+  // is only honest while 0.8 is the host's published default; if the host moves the
+  // line, the copy mis-states a deadline the model is acting on. Pinned by reading
+  // the host source, not by reading its config — the plugin never reads or writes
+  // host behavior (a review pass), it only refuses to quote a stale number.
+  const source = hostSource('dsh-compaction-basic')
+  if (source === undefined) { await t.skip('no host tree (set DSH_HOST_MODULES)'); return }
+  const match = /DEFAULT_THRESHOLD_RATIO\s*=\s*([.\d]+)/.exec(source)
+  assert.ok(match !== null, 'compaction-basic no longer defines DEFAULT_THRESHOLD_RATIO by name — find the new constant and update the footer copy')
+  assert.equal(Number(match![1]), 0.8, `host default pressure line moved to ${match![1]} — update the nudge footer sentence and this pin together`)
+})
+
+test('HC-6: the PTC executor still ships the two markers the plugin detects it by', async (t) => {
+  // src/ptc.ts decides whether the session runs in code mode by scanning the
+  // assembled system prompt for two host sentences (`is the only tool you can
+  // call directly`, `## Writing code for run_code`). Detection is the ONLY way
+  // the plugin knows to rewrite the model-visible call shapes into
+  // `await tools.compress({…})`; when either sentence is reworded the detection
+  // silently returns false, the model gets the native tool schema in a mode that
+  // cannot execute it, and — because the host parses an unknown call name as
+  // assistant TEXT (rule 21) — there is no error anywhere to notice. Pin the
+  // marker text to the package that actually emits it.
+  const source = hostSource('dsh-tool-executor-ptc')
+  if (source === undefined) { await t.skip(HOST_MODULES ? `no dsh-tool-executor-ptc under ${HOST_MODULES}` : 'DSH_HOST_MODULES is not set — the installed host is not probed'); return }
+  // Read the markers from src/ptc.ts itself: the probe must follow a rename of
+  // the constants, and a marker list that goes empty would pass vacuously.
+  assert.ok(PTC_MARKERS.length >= 2, `src/ptc.ts detection is built on ${PTC_MARKERS.length} marker(s) — a one-marker scan cannot tell code mode apart from a stray sentence`)
+  for (const marker of PTC_MARKERS) {
+    assert.ok(source.includes(marker), `the PTC executor no longer emits "${marker}" — src/ptc.ts detection goes blind and every ACP call in code mode becomes silent assistant text`)
+  }
 })

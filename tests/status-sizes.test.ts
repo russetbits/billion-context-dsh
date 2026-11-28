@@ -49,7 +49,7 @@ function request(session: Session, turn: number, text: string, usage: Usage): vo
     turn,
     step: 1,
     stream: [],
-    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], provider: 'p', model: 'm' }),
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
     usage,
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn, step: 1 })
@@ -70,7 +70,32 @@ test('acp_status shows live, peak, window and room in one row', async () => {
   assert.ok(definition, 'acp_status registered')
   const result = await definition.execute({}, execStub(session))
   const text = (result as { text: string }).text
-  assert.match(text, /Request input sizes: live 4000 \| peak 62000 \| window 128000 \| room 124000/, 'the row names all four numbers')
+  // The row must name all four numbers. The occupancy percent is part of the copy since
+  // the live session where the same session read 59% in the host UI and near-full in our
+  // panel — one denominator per number, each labeled, so the regex allows the annotation.
+  assert.match(text, /Request input sizes: live 4000 \| peak 62000 \| window 128000 \(\d+% used\) \| room 124000/, 'the row names all four numbers')
+  assert.match(text, /live\/peak are the billed request header/, 'the row says live/peak are billed, not an estimate')
+})
+
+// The mislabelled row this pins: `host takes the session at 196608 (93% of raw)` divided
+// by 196608 while naming raw as the divisor, so the operator read an occupancy no
+// measurement produced. Every percentage in this row divides by the RAW window.
+test('the window row prints ONE denominator: raw window for every percentage', async () => {
+  const session = Session.create('sizes-single-caliber')
+  request(session, 1, longText('u1', 1), { inputTokens: 118563, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 })
+  const definition = makeTools({
+    ...makeEnv(196608),
+    windowFor: async () => ({
+      limit: 196608, rawLimit: 262144, source: 'auto', provider: 'p', model: 'm',
+      hostCeilingByRatio: 0.8, hostPressureSource: 'provider', hostThresholdRatio: 0.8, hostHeadroom: 65536, outputReserved: 0,
+    }),
+  } as ToolEnvironment).find((candidate) => candidate.name === 'acp_status')
+  assert.ok(definition, 'acp_status registered')
+  const text = (await definition!.execute({}, execStub(session)) as { text: string }).text
+  assert.match(text, /window 262144 \(45% used\)/, 'occupancy divides by the raw window')
+  assert.match(text, /host takes the session at 196608 \(75% of the window\)/, 'the host line is placed on the SAME denominator')
+  assert.match(text, /room 78045 to that line \(30% of the window\)/, 'room is stated against the line and as a share of the window')
+  assert.doesNotMatch(text, /of raw/, 'no second denominator hiding behind the "of raw" label')
 })
 
 test('the row degrades quietly when the session has no billed request yet', async () => {

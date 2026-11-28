@@ -362,7 +362,7 @@ test('M3: decompress malformed or unknown bN forms are not found, not normalised
 
   const decompress = toolOf(env, 'recall')
   // Unknown ref, zero-padded ref, and uppercase are all NOT the canonical bN.
-  // Round-14 review Q6: compaction ids are UUIDs, and `b01` is a legal UUID prefix, so the
+  // a review pass: compaction ids are UUIDs, and `b01` is a legal UUID prefix, so the
   // compaction-id prefix fallback used to resolve such a probe to a REAL block with probability
   // 1/16^len — that was the one-off flake. `resolveBlockId` now refuses every canonical `bN`
   // form outright, so this loop is deterministic by construction.
@@ -888,8 +888,38 @@ test('M3: compress reports a clear error when neither form carries content', asy
   const session = buildTextSession(4)
   const compress = toolOf(env, 'compress')
   const result = await compress.execute({ arguments: 'not even json' } as never, fakeExec(session))
-  assert.match((result as { text: string }).text, /missing content/, 'no content in either form yields the guidance message')
+  const text = (result as { text: string }).text
+  assert.match(text, /no fold payload/, 'no payload in either form yields the guidance message')
+  assert.match(text, /content: \[\{ startSeq, endSeq, summary \}\]/u, 'the guidance must name the explicit form')
+  assert.match(text, /condense: \{ summary:/u, 'the guidance must ALSO name the engine-elected form — the old copy only showed one verb and the model kept retrying the wrong one')
   assert.equal(rebuildBlockLedger(session.snapshotEvents()).length, 0, 'no block lands without content')
+})
+
+// ── an earlier pass R2: multi-layer envelope rescue (end-to-end) ────────────────────
+// 126 of 691 live compress calls arrive wrapped in a `{"arguments": …}` envelope,
+// and the depth histogram runs to THREE layers with JSON strings at each level. The
+// old single-layer peel rescued the shallowest 76 and turned the rest into refusals
+// the model retried verbatim. Unit coverage of the shape repairs themselves lives in
+// tests/arg-repair.test.ts (the schema gate rejects those shapes before `execute`
+// can see them — by design, because the gate's field-level message is the better
+// signal for a genuinely missing field).
+
+test('M3-R2: a THREE-deep envelope with JSON strings at every level still lands', async () => {
+  const env = makeEnv()
+  const session = buildTextSession(12)
+  const compress = toolOf(env, 'compress')
+  const payload = {
+    content: [{
+      startSeq: 1,
+      endSeq: 3,
+      summary: 'Authentication: JWT access tokens with 15 minute expiry, refresh tokens in Redis with 30 day TTL, login flow in src/auth/login.ts, bcrypt at cost 12.',
+    }],
+  }
+  const wrapped = { arguments: JSON.stringify({ arguments: JSON.stringify(payload) }) }
+  const result = await compress.execute(wrapped as never, fakeExec(session))
+  const text = (result as { text: string }).text
+  assert.match(text, /Compressed 1 block/u, text.slice(0, 240))
+  assert.equal(rebuildBlockLedger(session.snapshotEvents()).length, 1, 'exactly one block lands')
 })
 
 test('M3: compress schema gate rejects a range entry missing summary (required field)', async () => {
@@ -1103,8 +1133,7 @@ test('M3: compressing an all-empty round folds only the multi-call subs (issue #
         { type: 'tool-call', id: 'a', name: 'bash', arguments: longText('cmd-a', 0) },
         { type: 'tool-call', id: 'b', name: 'bash', arguments: longText('cmd-b', 1) },
       ],
-      provider: 'test-provider',
-      model: 'test-model',
+      source: { provider: 'test-provider', model: 'test-model' },
     }),
   }, { surfaceOp: 'append' })                                // seq 2
   appendEmptyToolResult(session, 'a', 1, 1)                  // seq 3

@@ -12,7 +12,7 @@ session `the bricked session`（Obsidian 面试笔记，中文密集）在两次
 
 | | 用途 | 词汇 | 现状 |
 |---|---|---|---|
-| **准确性数字** | nudge 百分比、`acp_status` 账本展示、压缩结果文案、kernel 决策 | 越准越好：`defaultCountTokens`（CJK 1 字符/token）→ `createBpeTokenizer` / `config.countTokens` 模型系数 | 规则 1，未变 |
+| **准确性数字** | nudge 百分比、`acp_status` 账本展示、压缩结果文案、kernel 决策 | 越准越好：`defaultCountTokens`（CJK 1 字符/token）→ 引擎侧 `config.countTokens` 注入自定义计数器（树中无 BPE tokenizer；`createBpeTokenizer` 是内化时未带入的上游旧名，已不存在） | 规则 1，未变 |
 | **一致性数字（影子价格）** | 写入宿主事件的 `shadowedTokenCount`，宿主账本据此加减 | **必须是宿主计价词汇**（扁平 `ceil(chars/4)+4`/块、`+4`/消息） | 本 PR 修复 |
 
 **影子价格不是"token 数量"，是"账本货币"**。宿主 token-meter 的 `foldSurfaceProjection`（`dsh-token-meter/lib/types/surface-projection.js`）把每个 `compaction/summary`/`compaction/prune` 的 `shadowedTokenCount` 当作 claim，对下一个 surface replace 消费：`messageTokens += estimateMessage(新节点) − claim.tokens`。投影是**有界状态**（"never retains per-node prices"），**无法重建被替换范围的实际价值**——它只信任 claim。claim 与宿主自己的计价不一致 → 账本漂移（占用率低估）；中文一多 → 扣穿变负 → schema 拒绝 → session 卡死。
@@ -39,19 +39,18 @@ const claim = seqs.reduce((sum, seq) => sum + bySeq.get(seq)!, 0)
 
 **计价基准 = 节点的固定启发价，不是路由价（issue #103）**：DSH 0.1.2 起 `measure()` 的 `TokenSurfaceNode` 是双字段——`tokens`（请求压力价：`route-pricing.js` `priceSurface` 按测量到的路由重定价，图片块带上路由声明的视觉价，触发/保留/选区都读它）与 `heuristicTokens`（固定启发价，0.1.2 文档明确 *"The shadow-price protocol prices replacements with this value"*）。宿主账本累计 append 用的仍是 `estimateMessage` 固定启发价；0.1.2 之前只有单 `tokens` 字段，它本身就是固定启发价。所以 claim 读 `node.heuristicTokens ?? node.tokens`——两个形状都落在账本基准上。0.2.19 的 bug：图片路由计价配置下 sum 路由 `node.tokens` → claim 虚报图片视觉价 → `deltaTokens = summary − claim` 扣穿 → `messageTokens` 负（issue #103：截图 session 压缩后每轮 zod `"Too small: expected number to be >=0"`，负数持久进 `session_projcache` → session 永久卡死，需手动清缓存）。#54 修的是估算器词汇不匹配（CJK），#103 是同一账本被**第二条通道**扣穿——图片路由重定价；两者同形：claim 必须说账本记账用的那个价格。**刻意不改**：nudge 的 `surfaceTokens` 回退（规则 2）读路由价——那是显示/触发词汇，不是事件货币，保持现状。
 
-### 3.2 兜底（默认）：本地镜像（fallback DEFAULT 必须是镜像，绝不 `defaultCountTokens`）
+### 3.2 兜底（默认）：宿主自己发布的估算器（fallback DEFAULT 必须说宿主词汇，绝不 `defaultCountTokens`）
 
-`estimateHostContent`/`estimateHostMessage`/`hostPriceEvent`（`src/host-tokens.ts`）逐行复刻 `@deepseek-ai/dsh-token-meter/lib/types/estimate.js`：
+`hostPriceEvent`/`shadowedHostTokens`（`src/host-tokens.ts`）直接 value-import `@deepseek-ai/dsh-token-meter/estimate` 的 `estimateMessage` 与 `estimateStructuralBlock`——宿主 meter 服务与 context-breakdown 投影用的就是同一个模块，宿主改启发式时 claim 自动跟着走。该 subpath 在 peer band 内的每个已发布版本上都存在（registry 元数据核过 0.1.7-alpha.2 → 0.2.3-alpha.3），宿主 `dsh` 本身把该包列为直接依赖，所以 `package.json` 把 `@deepseek-ai/dsh-token-meter` 也声明成了 peer，并加进 `tests/peer-range.test.ts` 的 seam 集合。
 
-- `CHARS_PER_TOKEN = 4`、`BLOCK_OVERHEAD = 4`、`ROLE_OVERHEAD = 4`
-- text/reasoning：`ceil(len/4) + 4`
-- tool-call：`ceil(name/4) + ceil(arguments/4) + 4`
-- tool-result：递归 `estimateContent(block.content) + 4`——**content 为字符串时按可迭代对象逐字符**，每字符落入 default 分支（`4 + ceil(JSON.stringify(char)/4)` = 5/字符）
-- default（未知块）：`4 + ceil(JSON.stringify(block)/4)`，`JSON.stringify` 作用于**宿主原对象**
-- `estimateMessage = estimateContent(content) + 4`
-- `hostPriceEvent = deriveEventMessage(event) === null ? 0 : estimateMessage(message)`——`deriveEventMessage` 从 `@deepseek-ai/dsh-session` 导入（user/message → `event.data`；assistant/message 空 content → null；tool/result → `event.data.message`；其余 → null）
+这里原先是一段逐行复刻。复刻已经在当前宿主线上漂了两处，而测试一直是绿的——只有 meter 拿不到时才走兜底，日常调用几乎都命中 meter：
 
-**为什么镜像必须是默认**：`hideSurfaceSeqs` 的调用方（`deferCompressPairHide` 微任务、`stripOrphanedSurfaceToolMessages`、`buildCompressibleSeqRanges` nudge 路径）**没有 agent ctx**，拿不到 meter。镜像就是宿主词汇（已修复 #54）；meter 只是增强。
+- 宿主 `estimateContent` 没有 `tool-result` 分支：该块按整块 JSON 结构计价，而不是递归 `content`。复刻给出 19 / 9，宿主对同样两块给出 18 / 25。
+- 宿主 `estimateMessage` 对 `role === system` 走 `estimateSystemMessage`（总字符 + role framing，不加每块 overhead）。复刻一律加 overhead，把同一条 system 消息报成 9（宿主是 5）。
+
+两条都在 `tests/shadow-price.test.ts` 的 L3 里钉住（这次钉的是宿主函数的返回值，不是复刻的输出）。仍然成立的宿主语义，供复核：`CHARS_PER_TOKEN = 4`、`BLOCK_OVERHEAD = 4`、`ROLE_OVERHEAD = 4`；text/reasoning `ceil(len/4)+4`（CJK 同样按 4 字符/token，这就是 #54 的根因）；tool-call `ceil(name/4)+ceil(arguments/4)+4`；未知块 `4 + ceil(JSON.stringify(block)/4)`；`hostPriceEvent = deriveEventMessage(event) === null ? 0 : estimateMessage(message)`（user/message → `event.data`；assistant/message 空 content → null；tool/result → `event.data.message`；其余 → null）。
+
+**为什么兜底必须是默认**：`hideSurfaceSeqs` 的调用方（`deferCompressPairHide` 微任务、`stripOrphanedSurfaceToolMessages`、`buildCompressibleSeqRanges` nudge 路径）**没有 agent ctx**，拿不到 meter。兜底说的就是宿主词汇（已修复 #54）；meter 只是增强。
 
 ### 3.3 三处写入点 + 一处同 PR 崩溃修复
 

@@ -1,7 +1,7 @@
 /**
  * M2 — per-session ACP kernel state.
  *
- * The in-memory map holds the exact acp-kernel `CompressionState` while a
+ * The in-memory map holds the exact kernel `CompressionState` while a
  * session is live. Durability does not rely on a sidecar file: every durable
  * compression writes a `compaction/summary` event whose shadowed range and
  * summary re-derive the block ledger (`rebuildBlockLedger` in region.ts), so a
@@ -33,7 +33,13 @@ function rebuildKernelBlocks(events: readonly SessionEvent[]): CompressionBlock[
   let next = 1
   for (const entry of ledger) {
     let kernelBlockId: string
-    if (entry.kernelBlockId !== undefined && /^b\d+$/.test(entry.kernelBlockId)) {
+    if (entry.native === true) {
+      // A block written by another backend never entered the kernel's block store, so
+      // it must NOT take a number from the `bN` sequence (two rows reading `b3` is the
+      // live collision this guards). It gets its own namespace id and the `opaque`
+      // flag below: coverage yes, recommendation never.
+      kernelBlockId = `native-${entry.blockId}`
+    } else if (entry.kernelBlockId !== undefined && /^b\d+$/.test(entry.kernelBlockId)) {
       kernelBlockId = entry.kernelBlockId
       const num = Number(kernelBlockId.slice(1))
       if (Number.isInteger(num)) next = Math.max(next, num + 1)
@@ -64,24 +70,30 @@ function rebuildKernelBlocks(events: readonly SessionEvent[]): CompressionBlock[
     // or the checkpoint node (tier > 1; multi-tool-call assistant messages in
     // legacy blocks lose bare-seq coverage — a documented legacy limitation).
     const direct = entry.directMessageIds ?? [...entry.shadowedSeqs.map(String)]
-    const effective = entry.effectiveMessageIds
-      ?? (entry.tier > 1
-        ? (entry.summarySeq === undefined ? [...entry.shadowedSeqs.map(String)] : [String(entry.summarySeq)])
-        : [...entry.shadowedSeqs.map(String)])
+    const effective = entry.native === true
+      // A foreign block is opaque: only the rows IT shadowed count as consumed here.
+      // Its checkpoint node is not ours to fold, but it is not part of OUR coverage
+      // either — the host guard already keeps checkpoint nodes out of every span.
+      ? [...entry.shadowedSeqs.map(String)]
+      : entry.effectiveMessageIds
+        ?? (entry.tier > 1
+          ? (entry.summarySeq === undefined ? [...entry.shadowedSeqs.map(String)] : [String(entry.summarySeq)])
+          : [...entry.shadowedSeqs.map(String)])
     blocks.push({
       blockId,
       runId: `r${blocks.length + 1}`,
-      tier: entry.tier,
+      tier: entry.native === true ? 1 : entry.tier,
       summary: entry.summary,
       ...(entry.topic === undefined ? {} : { topic: entry.topic }),
       directMessageIds: [...direct],
       effectiveMessageIds: [...effective],
-      directBlockIds: parentKernelIds.get(entry.blockId) ?? [],
+      directBlockIds: entry.native === true ? [] : (parentKernelIds.get(entry.blockId) ?? []),
+      ...(entry.native === true ? { opaque: true } : {}),
       compressedTokens: entry.shadowedTokenCount,
       createdAt: entry.createdAt,
       survivedCount: 0,
       generation: 'young',
-      active: !consumed.has(entry.blockId),
+      active: entry.native === true ? true : !consumed.has(entry.blockId),
     })
   }
   return blocks

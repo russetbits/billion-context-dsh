@@ -198,7 +198,7 @@ test('split ④: with no protected row inside, the result is byte-identical to b
   const text = await call(session, env, 'split-clean-1', {
     content: [{ startSeq: q0, endSeq: a0, summary: SUMMARY }],
   })
-  assert.match(text, /^Compressed 1 block\(s\), ~\d+ tokens reclaimed\./, 'the ORIGINAL success line, with no split clause')
+  assert.match(text, /^Compressed 1 block\(s\), ~\d+ tokens reclaimed/, 'the ORIGINAL success line, with no split clause')
   assert.doesNotMatch(text, /split around/)
   // Byte-level regression anchor: a range with NO protected row inside stores the
   // model's note exactly as written — not one byte of coverage line.

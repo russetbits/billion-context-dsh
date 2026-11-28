@@ -44,7 +44,11 @@ import {
   runCompactionTransaction,
 } from '../src/region.ts'
 import { parseBoundary } from '../src/compress-args.ts'
-import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
+import { SUMMARY_FRAME_PREFIX, allLogMessages } from '../src/messages.ts'
+import { engineLogMessages } from '../src/nudge.ts'
+import { coveredMessageIds } from '../src/kernel/state.ts'
+import { sessionEventsOf } from '../src/session-events.ts'
+import { kernelConfigFor } from '../src/config.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { buildTextSession } from './helpers.ts'
 
@@ -224,4 +228,98 @@ test('NB-6: an engine summary with NO ledger payload (legacy write) keeps its sy
   assert.equal(registry.length, 1)
   assert.equal(registry[0]!.native, false, 'a framed payload-less block is OURS')
   assert.equal(registry[0]!.kernelBlockId, 'b1', 'it keeps the synthesised ref a legacy session needs')
+})
+
+test('NB-7: ONE shared full-log feed; the foreign span joins it as an OPAQUE block', () => {
+  // The kernel is fed the whole log so distillation can anchor every block. Dropping
+  // the foreign rows there (the first fix for the phantom `ready: T1 816957`) made the
+  // nudge feed diverge from the compress feed and let `syncBlocks` deactivate OUR blocks
+  // (an earlier pass). The foreign span now enters `state.blocks` as an opaque block instead.
+  const { session } = mixedBackendFixture('native-projection', true)
+  assert.equal(engineLogMessages(session).length, allLogMessages(session).length,
+    'the kernel feed stays the FULL log — one projection for both paths')
+  const state = makeEnv().store.stateFor(session)
+  const foreign = state.blocks.filter((block) => block.opaque === true)
+  assert.equal(foreign.length, 1, 'the foreign compaction is registered as exactly one opaque block')
+  assert.ok(!/^b\d+$/.test(foreign[0]!.blockId), 'an opaque block consumes no bN: ' + foreign[0]!.blockId)
+  assert.deepEqual(foreign[0]!.effectiveMessageIds, ['6', '7', '8'],
+    'its coverage is the rows the foreign backend shadowed')
+  assert.equal(state.blocks.filter((block) => /^b\d+$/.test(block.blockId)).length, 3,
+    'the engine blocks keep b1..b3 — the foreign block took no number from the sequence')
+  const covered = coveredMessageIds(state)
+  assert.ok(covered.has('6') && covered.has('7') && covered.has('8'),
+    'the foreign rows leave the compressible geometry through coverage, not through a filtered feed')
+})
+
+test('NB-8: a foreign fold over OUR folded stretch does not deactivate our block', () => {
+  // G5's real hazard: with the foreign rows deleted from the feed, `syncBlocks` read our
+  // block's messages as missing and deactivated it — tier, lineage and the checkpoint
+  // anchor of a fold the model can still recall all gone, because ANOTHER backend touched
+  // the same bytes. The originals stay in the log, so the block must stay active.
+  const session = buildTextSession(24, 'native-overlap')
+  const tx = runCompactionTransaction(session, {
+    start: 2,
+    end: 4,
+    shadowedSeqs: [2, 3, 4],
+    summary: [{ type: 'text', text: 'Summary of seqs 2..4 written by the model with enough engineering detail.' }],
+    shadowedTokenCount: 500,
+    provider: 'p',
+    model: 'm',
+    kernelBlockId: 'b1',
+    topic: 'span',
+  })
+  const ownEntry = rebuildBlockLedger(sessionEventsOf(session)).find((entry) => entry.kernelBlockId === 'b1')
+  const checkpointSeq = ownEntry?.summarySeq ?? 2
+  // The foreign backend then folds the SAME stretch — its replace lands on our
+  // checkpoint node, and its ledger shadows the originals our block anchors on.
+  const foreignId = randomUUID()
+  const foreignSummary: ContentBlock[] = [{ type: 'text', text: 'Foreign summary over the same stretch.' }]
+  session.append('compaction/start', { compactionId: foreignId, turn: 1 })
+  session.append('compaction/summary', {
+    compactionId: foreignId,
+    summary: foreignSummary,
+    shadowedRange: { start: checkpointSeq, end: checkpointSeq },
+    shadowedSeqs: [2, 3, 4],
+    shadowedTokenCount: 500,
+    provider: 'p',
+    model: 'm',
+    llmStreamCall: { model: 'basic-model' },
+    usage: { inputTokens: 100, outputTokens: 10 },
+  })
+  session.append('user/message', createUserMessage({
+    content: foreignSummary,
+    source: compactCheckpointSource(foreignId),
+  }), {
+    surfaceOp: { op: 'replace', startSeq: checkpointSeq as never, endSeq: checkpointSeq as never },
+    sourceEventSeqs: [checkpointSeq] as never,
+  })
+  session.append('compaction/end', { compactionId: foreignId, turn: 1 })
+
+  const env = makeEnv()
+  const state = env.store.stateFor(session)
+  const turn = env.kernel.processTurn({
+    messages: engineLogMessages(session),
+    state,
+    config: kernelConfigFor(env),
+    tokenCount: 4000,
+  })
+  const ours = turn.state.blocks.find((block) => block.blockId === 'b1')
+  assert.ok(ours !== undefined, 'our block is still in the kernel state')
+  assert.ok(ours!.active, 'our block survives a foreign fold over the same stretch')
+  assert.ok(turn.state.blocks.some((block) => block.opaque === true), 'and the foreign fold is visible as opaque')
+})
+
+test('NB-9: the opaque block never enters the tier recommendation (native polarity)', () => {
+  // An opaque block must not be distillable: we cannot rewrite another backend's
+  // summary, and recommending its rows would quote reclaimable bytes the surface keeps
+  // paying (the live `ready: T1 816957` was exactly this inflation).
+  const { session } = mixedBackendFixture('native-polarity', true)
+  const state = makeEnv().store.stateFor(session)
+  const foreign = state.blocks.filter((block) => block.opaque === true)
+  const foreignSummary = foreign[0]!.summary
+  assert.ok(foreignSummary.length > 0, 'the foreign summary exists but is never a distill target')
+  const engineSummaries = state.blocks
+    .filter((block) => !block.opaque)
+    .map((block) => block.summary)
+  assert.ok(!engineSummaries.includes(foreignSummary), 'the foreign summary is not mixed into the engine blocks')
 })

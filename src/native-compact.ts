@@ -4,17 +4,21 @@
  * The host's `compaction-basic` stays alive on purpose: the preset realm mounts it
  * as the ONLY provider of the realm-local `compaction` service, and
  * `command-compact` waits on that same service, so disposing it broke all four
- * presets and `/compact` (live-verified 2026-11-27 — see `disableRealmBasics` in
- * src/index.ts). It therefore keeps compressing as a fallback whenever our own
+ * presets and `/compact` (live-verified 2026-11-27 — see the retirement note in
+ * `disableBasicOnce` in src/index.ts). It therefore keeps compressing as a fallback whenever our own
  * pressure path has not fired, and its summary is written in English because
  * `COMPACTION_INSTRUCTION` hardcodes `Write terse bullets, not prose paragraphs`
- * English prose (`@deepseek-ai/dsh-compaction-basic/lib/index.js:274`).
+ * English prose (`@deepseek-ai/dsh-compaction-basic`, the `COMPACTION_INSTRUCTION`
+ * template).
  *
  * `llm/stream` is a WATERFALL, not a read-only observer —
- * `@deepseek-ai/dsh-llm/lib/index.js:2442` `ctx.waterfall(this, "llm/stream", options,
- * () => adapterStream(options, prepared))` — so the ONE interception point for that
+ * `@deepseek-ai/dsh-llm`'s `streamWithRegistration` runs
+ * `ctx.waterfall(this, "llm/stream", options, () => adapterStream(options, prepared))`
+ * — so the ONE interception point for that
  * instruction is here: match the request the host builds (the compaction
- * instruction is appended as the FINAL user message, `:330-337`), swap the prose,
+ * instruction is appended as the FINAL user message — the `deepFreeze`d element of
+ * `const messages = [...input.messages, deepFreeze({ … })]` in that same package),
+ * swap the prose,
  * and hand the modified options to `next`.
  *
  * Only the prose is swapped. The section HEADINGS stay byte-identical English
@@ -94,11 +98,7 @@ export function nativeCompactionMessageIndexOf(messages: NativeCompactionRequest
   return null
 }
 
-/** The instruction text, or `null` when this request is not a compaction call. */
-export function nativeCompactionInstructionOf(request: NativeCompactionRequest): string | null {
-  const index = nativeCompactionMessageIndexOf(request.messages)
-  return index === null ? null : textOf(request.messages[index]!.content)
-}
+/** The instruction text lives in a carrier; `textOf` is how it is read back out. */
 
 function textOf(content: unknown): string | null {
   if (typeof content === 'string') return content
@@ -115,37 +115,22 @@ function textOf(content: unknown): string | null {
 }
 
 /**
- * Swap the instruction for the Chinese rewrite, leaving everything else in the
- * request byte-identical (provider, model, tools, history, and the replayed
- * conversation prefix — the host builds that prefix deliberately so the provider's
- * warm cache is reused, `:314-315`).
+ * The ONE rewrite path: {@link applyNativeCompactionLanguage}. An older sibling here
+ * returned a copied request instead of mutating it; the cordis waterfall hands every
+ * listener the same payload array, so a copied request is a value no later listener or
+ * the adapter ever reads — the pure form could never take effect and was removed rather
+ * than kept as a test-only twin of the live path.
  *
- * Returns `null` when there is nothing to swap, so the caller passes the original
- * options through untouched.
- */
-export function rewriteNativeCompactionRequest<T extends NativeCompactionRequest>(
-  request: T,
-  instruction: string,
-): { readonly messages: readonly unknown[] } | null {
-  const index = nativeCompactionMessageIndexOf(request.messages)
-  if (index === null) return null
-  const messages = request.messages.slice()
-  // Each branch of withInstruction produces a carrier legal for ITS own shape: a
-  // string carrier stays a string, a block carrier keeps its ContentBlock[] (only
-  // one block's text changed). The cast is that observation, not a bypass.
-  messages[index] = withInstruction(messages[index]!, instruction) as (typeof messages)[number]
-  return { ...request, messages }
-}
-
-/**
  * Replace the instruction INSIDE the live request object.
  *
  * The cordis waterfall hands every listener the SAME payload array element
- * (`@deepseek-ai/cordis/lib/index.js:317` — `next()` re-invokes the following
- * listener with `args` unchanged), so a listener cannot swap `options` itself; it
+ * (`@deepseek-ai/cordis`'s `waterfall()` dispatch — `next()` calls
+ * `Reflect.apply(callback, thisArg, [...args, next])`, so the argument array is
+ * never rebuilt between listeners), so a listener cannot swap `options` itself; it
  * can only mutate what `options` points at. The host builds `options` as a plain
  * object with a plain `messages` array and freezes only the instruction message it
- * appends (`dsh-compaction-basic/lib/index.js:331`), so replacing ONE array element
+ * appends (`@deepseek-ai/dsh-compaction-basic`'s
+ * `const messages = [...input.messages, deepFreeze({ … })]`), so replacing ONE array element
  * is both possible and the minimal edit: every later listener and the adapter
  * itself read the same array and see the swap.
  *

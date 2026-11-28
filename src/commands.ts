@@ -30,13 +30,15 @@ import {
   liveCheckpointCarriersInSpan,
   shadowedSeqsOf,
   sliceDecompressPage,
+  surfaceTokens,
   DEFAULT_DECOMPRESS_PAGE,
   DEFAULT_DECOMPRESS_PAGE_CHARS,
 } from './region.ts'
+import { setCalibrationAnchor } from './usage.ts'
 import { allLogMessages, eventsToCoreMessages, extractEventText, surfaceEventsOf } from './messages.ts'
 import { shadowedTokensViaMeter } from './host-tokens.ts'
 import { eventAtOf, sessionEventsOf } from './session-events.ts'
-import { defaultConfig } from './kernel/index.ts'
+
 import { routeFor, windowSourceLabel } from './window.ts'
 import { PRESETS } from './presets.ts'
 
@@ -54,9 +56,17 @@ async function statusText(env: ToolEnvironment, agent: Agent): Promise<string> {
   // The window line reveals the output-reservation subtraction: the displayed
   // limit is the SUSTAINABLE input budget the percentage above is measured
   // against, and the raw window stays visible so an operator can see both.
+  const hostNote = window.hostHeadroom === undefined || window.hostThresholdRatio === undefined
+    // No ceiling: say WHY instead of printing nothing. "self" means ACP answers
+    // 'compaction' on this plane; "no provider in this realm" means the host
+    // backend lives somewhere the lookup cannot reach — opposite remedies.
+    ? window.hostPressureDiag === undefined
+      ? ''
+      : `, host ceiling not applied (${window.hostPressureDiag})`
+    : `, host ceiling ${window.hostCeilingByRatio ? 'by thresholdRatio' : 'by headroom'} = min(raw×${window.hostThresholdRatio}, raw−${window.outputReserved ?? 0}−${window.hostHeadroom}), source ${window.hostPressureSource ?? '?'}`
   const windowLine = window.rawLimit !== undefined && window.outputReserved !== undefined
-    ? `  context window: ${limit} (raw ${window.rawLimit} − ${window.outputReserved} output reservation; ${windowSourceLabel(window)})`
-    : `  context window: ${limit} (${windowSourceLabel(window)})`
+    ? `  context window: ${limit} (raw ${window.rawLimit} − ${window.outputReserved} output reservation${hostNote}; ${windowSourceLabel(window)})`
+    : `  context window: ${limit} (${windowSourceLabel(window)}${hostNote})`
   const lines = [
     `ACP status — session ${session.id}`,
     `  blocks: ${ledger.length}`,
@@ -74,7 +84,7 @@ async function statusText(env: ToolEnvironment, agent: Agent): Promise<string> {
     const pct = (value?: number): string => `${Math.round((value ?? 0) * 100)}%`
     lines.push(
       `  preset: ${env.preset} (${PRESETS[env.preset].label})`
-      + ` [min ${pct(ov?.minContextLimitPct ?? env.nudgeMinContextLimitPct)} · max ${pct(ov?.maxContextLimitPct ?? env.nudgeMaxContextLimitPct)} · emergency ${pct(ov?.emergencyThresholdPct ?? env.nudgeEmergencyThresholdPct)}]`,
+      + ` [move ${pct(ov?.changeFloorPct ?? env.nudgeChangeFloorPct)} · max ${pct(ov?.maxContextLimitPct ?? env.nudgeMaxContextLimitPct)} · emergency ${pct(ov?.emergencyThresholdPct ?? env.nudgeEmergencyThresholdPct)}]`,
     )
   }
   // A failed probe falls back to the 128K default AND is cached for the
@@ -109,7 +119,7 @@ async function statusText(env: ToolEnvironment, agent: Agent): Promise<string> {
   return lines.join('\n')
 }
 
-function compressText(env: ToolEnvironment, agent: Agent, args: string[]): string {
+function compressText(_env: ToolEnvironment, agent: Agent, args: string[]): string {
   if (args.length < 3) {
     return '/acp-prune compress <startSeq> <endSeq> <summary...>'
   }
@@ -167,7 +177,7 @@ function compressText(env: ToolEnvironment, agent: Agent, args: string[]): strin
     return `/acp-prune compress:${liveCarrierRejectionNote(start, end, carriers)}`
   }
   // Price the reclaimed tokens in the HOST's token vocabulary (rule 12):
-  // prefer the live meter's per-node prices, fall back to the exact mirror.
+  // prefer the live meter's per-node prices, fall back to the host's own estimator.
   const shadowedTokens = shadowedTokensViaMeter(session, shadowed, agent.ctx)
   // Provenance follows the LIVE route, not `agent.options`: after a mid-session
   // model switch the latter is a stale snapshot (the PREVIOUS route), so the
@@ -182,6 +192,12 @@ function compressText(env: ToolEnvironment, agent: Agent, args: string[]): strin
     provider,
     model,
   })
+  // Same anchor discipline as the compress tool (handleCompress) and the two automatic
+  // folds: this transaction replaced the surface, so the newest billed row — which this
+  // replace may have shadowed — describes a prompt that no longer exists. Without this,
+  // a session folded from the command line kept reporting its pre-fold pressure until the
+  // next request re-billed.
+  setCalibrationAnchor(session, surfaceTokens(session))
   return `Compressed seqs ${start}..${end} (${shadowed.length} messages) as block ${compactionId.slice(0, 8)}${swapped ? ` (args ${rawStart}..${rawEnd} were reversed — swapped)` : ''}`
 }
 
@@ -281,7 +297,7 @@ function settingsWriteFailure(error: unknown): string {
 function formatSettingsValue(key: SettingsKey, value: AcpSettings[SettingsKey]): string {
   if (value === undefined) {
     if (key === 'modelContextLimit') return 'auto'
-    if (key === 'nudgeMinContextLimitPct') return '0.45 (kernel)'
+    if (key === 'nudgeChangeFloorPct') return '0.10 (kernel)'
     return '—'
   }
   return String(value)

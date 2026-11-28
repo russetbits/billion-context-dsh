@@ -118,7 +118,7 @@ mN 修复完成后，按「与 pi 语义对齐」讨论追加两项范围表改�
 
 - C1 byRef 链成立（assignRefs `refs.ts:79` 写 byRef[ref]=id；drilldown ref 来自 byRaw[id]，键空间一致）
 - C2 id 生成与 split('#') 同构 parseSeq
-- C3 checkpoint 不进 drilldown（引擎 isCheckpointEvent 过滤，`tools.ts:616-619`）→ 无 mN→checkpoint 错位；`blockRefForSummarySeq` 只对 checkpoint 返回 bN，mN 普通消息 seq 不误触发 tier 2/3
+- C3 checkpoint 不进 drilldown（引擎 `isCheckpointNode` 过滤（`src/messages.ts:715`，同时认旧宿主的 `source.plugin === 'compact'` 与 0.1.7+ 的 `{ kind: 'compact-checkpoint' }` 两种形状），落在 `src/status.ts:93-95`（acp_status 的 messages）与 `src/recall.ts:266`（检索语料））→ 无 mN→checkpoint 错位；`blockRefForSummarySeq` 只对 checkpoint 返回 bN，mN 普通消息 seq 不误触发 tier 2/3
 - C5 mN 跨 turn 确定性重分配（refs 只增不减、first-wins）
 - C7 compress schema 已是 number|string，无需改
 - C9 /acp-prune 命令纯 seq，无需改

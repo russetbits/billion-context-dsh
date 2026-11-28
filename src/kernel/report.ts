@@ -1,4 +1,4 @@
-import { clampPrefix } from "./truncate.ts";
+
 import { isToolMessage } from "./message-kind.ts";
 import { BLOCKED_REF, refForRaw } from "./refs.ts";
 import { countMessageTokens } from "./tokenize.ts";
@@ -90,6 +90,7 @@ function collectVisible(
   messages: CoreMessage[],
   state: CompressionState,
   countTokens: (t: string) => number,
+  visibleSummaryIds?: Set<string>,
 ): { visible: VisibleMessageInfo[]; summaryTokens: number } {
   const coveredIds = new Set<string>();
   for (const block of state.blocks) {
@@ -98,7 +99,12 @@ function collectVisible(
   }
   let summaryTokens = 0;
   for (const block of state.blocks) {
-    if (block.active) summaryTokens += summaryTokensOf(block, countTokens);
+    if (!block.active) continue;
+    // Only a block whose summary is still IN the request occupies the window. A carrier folded
+    // away by a later fold is history the host has stopped paying for (a durable-replace host
+    // can fold a block's own summary node away while state still marks it active).
+    if (visibleSummaryIds !== undefined && !visibleSummaryIds.has(block.blockId)) continue;
+    summaryTokens += summaryTokensOf(block, countTokens);
   }
   const visible: VisibleMessageInfo[] = [];
   // Tool RESULTS carry no toolName of their own — resolve them through
@@ -166,6 +172,17 @@ export interface StatusReportOptions {
   sort?: "size" | "time" | "tool" | "age";
   limit?: number;
   meta?: StatusReportMeta;
+  /**
+   * The block ids whose summary text is STILL in the host's request.
+   *
+   * The kernel has no surface of its own — a host that durably rewrites history (a `replace`
+   * op, not an in-memory splice) can fold a block's OWN summary node away while the block stays
+   * `active` in state. Summing every active block then bills text nobody is charged for: a DSH
+   * session printed `218K summaries` next to a 106K prompt, and the sections summed past their
+   * own total. Absent means the host makes no such distinction — every active block is still
+   * visible, which is what an in-memory host (pi, OpenCode) actually has.
+   */
+  visibleSummaryIds?: Set<string>;
 }
 
 export function buildStatusReport(
@@ -199,6 +216,7 @@ export function buildStatusReport(
     messages,
     state,
     countTokens,
+    options.visibleSummaryIds,
   );
 
   if (scope === "uncompressed") {
@@ -494,4 +512,3 @@ function renderCompressedDrilldown(
   }
   return lines.join("\n");
 }
-

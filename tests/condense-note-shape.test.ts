@@ -83,7 +83,7 @@ test('condense folds a thin note and warns about the missing fields', async () =
   const definition = makeTools(env()).find((candidate) => candidate.name === 'compress')
   const result = await definition!.execute({ condense: { summary: MINIMAL } } as never, execStub(session) as never)
   const text = (result as { text: string }).text
-  assert.match(text, /condense folds \d+t/, 'the fold lands — the shape check is advisory')
+  assert.match(text, /condense folds ~?\d+t/, 'the fold lands — the shape check is advisory')
   assert.match(text, /missing recommended field\(s\)/, 'and the missing fields are named in the result')
 })
 
@@ -110,7 +110,7 @@ test('a note that is a second copy of the stretch is refused before anything lan
 })
 
 test('the ratio is note tokens over the tokens the fold removes', () => {
-  assert.equal(noteWeightRatio('anything', 0), Number.POSITIVE_INFINITY, 'a span with nothing to remove cannot carry ANY note (round-11 Q7)')
+  assert.equal(noteWeightRatio('anything', 0), Number.POSITIVE_INFINITY, 'a span with nothing to remove cannot carry ANY note (a review pass)')
   const note = longText('brief', 4)
   const ratio = noteWeightRatio(note, defaultCountTokens(note))
   assert.ok(ratio > 0.95 && ratio <= 1.05, `a note the size of its span reads as ~1: ${ratio}`)

@@ -126,7 +126,7 @@ export function computeProtectedRefs(
   // out (needed by tests that compress the tail). Production defaultConfig
   // uses 5, so the last user message is always protected in practice.
   // Note: we scan the raw messages array (not `visible`) here so the last
-  // user message is still found even when a decompress tool result was
+  // user message is still found even when a log-read tool result was
   // skipped above — user intent is always protected regardless of recent
   // tool results.
   if (preserveN > 0) {

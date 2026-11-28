@@ -6,6 +6,18 @@ import { Session } from '@deepseek-ai/dsh-session'
 import AcpCompactionEngine from '../src/index.ts'
 import { DEFAULT_CONTEXT_WINDOW, detectContextWindow, liveRoute, probeModelWindow, projectedContextWindow } from '../src/window.ts'
 
+/**
+ * `/acp-prune status` shows a one-sentence diag naming whatever the
+ * host-pressure lookup found (asserted in tests/host-pressure.test.ts). These
+ * tests pin the window ARITHMETIC, so drop the diag before comparing whole
+ * shapes — otherwise every new probe sentence would edit a dozen assertions
+ * that have nothing to do with it.
+ */
+function withoutDiag(window: { hostPressureDiag?: string } & Record<string, unknown>): Record<string, unknown> {
+  const { hostPressureDiag: _dropped, ...rest } = window
+  return rest
+}
+
 interface FakeLlm {
   resolveModelInfo: (provider: string, model: string) => Promise<{ context?: { contextWindow?: number }; defaultMaxTokens?: number }>
 }
@@ -81,7 +93,7 @@ test('window: explicit modelContextLimit wins and never probes', async () => {
     resolveModelInfo: async () => { calls += 1; return { context: { contextWindow: 1000000 } } },
   }))
   const window = await engine.windowFor(agent)
-  assert.deepEqual(window, { limit: 50000, source: 'explicit' })
+  assert.deepEqual(withoutDiag(window), { limit: 50000, source: 'explicit' })
   assert.equal(calls, 0, 'explicit config disables the probe')
 })
 
@@ -176,7 +188,7 @@ test('window: auto detection falls back to the default window when the probe fai
     resolveModelInfo: async () => { throw new Error('no window') },
   }))
   const window = await engine.windowFor(throwing)
-  assert.deepEqual(window, {
+  assert.deepEqual(withoutDiag(window), {
     limit: DEFAULT_CONTEXT_WINDOW,
     source: 'default',
     provider: 'test-provider',
@@ -185,7 +197,7 @@ test('window: auto detection falls back to the default window when the probe fai
   })
   const undisclosed = fakeAgent(new Context())
   const window2 = await engine.windowFor(undisclosed)
-  assert.deepEqual(window2, {
+  assert.deepEqual(withoutDiag(window2), {
     limit: DEFAULT_CONTEXT_WINDOW,
     source: 'default',
     provider: 'test-provider',
@@ -218,7 +230,7 @@ test('window: autoModelContextLimit false skips the probe', async () => {
     resolveModelInfo: async () => { calls += 1; return { context: { contextWindow: 1000000 } } },
   }))
   const window = await engine.windowFor(agent)
-  assert.deepEqual(window, {
+  assert.deepEqual(withoutDiag(window), {
     limit: DEFAULT_CONTEXT_WINDOW,
     source: 'default',
     provider: 'test-provider',
@@ -244,7 +256,7 @@ test('window: autoModelContextLimit false skips the projection too (even when it
   const engine = new AcpCompactionEngine(new Context(), { autoModelContextLimit: false })
   const agent = fakeAgent(ctx)
   const window = await engine.windowFor(agent)
-  assert.deepEqual(window, {
+  assert.deepEqual(withoutDiag(window), {
     limit: DEFAULT_CONTEXT_WINDOW,
     source: 'default',
     provider: 'test-provider',
@@ -284,7 +296,7 @@ test('window: auto path subtracts the output cap from the probed window', async 
     resolveModelInfo: async () => ({ context: { contextWindow: 96000 }, defaultMaxTokens: 16384 }),
   }))
   const window = await engine.windowFor(agent)
-  assert.deepEqual(window, {
+  assert.deepEqual(withoutDiag(window), {
     limit: 79616,
     source: 'auto',
     provider: 'test-provider',
@@ -307,7 +319,7 @@ test('window: projection path subtracts the output cap and caches the cap lookup
   const agent = fakeAgent(ctx)
   const first = await engine.windowFor(agent)
   const second = await engine.windowFor(agent)
-  assert.deepEqual(first, {
+  assert.deepEqual(withoutDiag(first), {
     limit: 79616,
     source: 'projection',
     provider: 'test-provider',
@@ -325,7 +337,7 @@ test('window: no subtraction when the host discloses no cap', async () => {
     resolveModelInfo: async () => ({ context: { contextWindow: 96000 } }),
   }))
   const window = await engine.windowFor(agent)
-  assert.deepEqual(window, { limit: 96000, source: 'auto', provider: 'test-provider', model: 'test-model' })
+  assert.deepEqual(withoutDiag(window), { limit: 96000, source: 'auto', provider: 'test-provider', model: 'test-model' })
 })
 
 test('window: a cap >= window is degenerate and subtracts nothing', async () => {
@@ -334,7 +346,7 @@ test('window: a cap >= window is degenerate and subtracts nothing', async () => 
     resolveModelInfo: async () => ({ context: { contextWindow: 16000 }, defaultMaxTokens: 16384 }),
   }))
   const window = await engine.windowFor(agent)
-  assert.deepEqual(window, { limit: 16000, source: 'auto', provider: 'test-provider', model: 'test-model' })
+  assert.deepEqual(withoutDiag(window), { limit: 16000, source: 'auto', provider: 'test-provider', model: 'test-model' })
 })
 
 test('window: explicit modelContextLimit is never subtracted (the operator owns the denominator)', async () => {
@@ -344,7 +356,7 @@ test('window: explicit modelContextLimit is never subtracted (the operator owns 
     resolveModelInfo: async () => { calls += 1; return { context: { contextWindow: 96000 }, defaultMaxTokens: 16384 } },
   }))
   const window = await engine.windowFor(agent)
-  assert.deepEqual(window, { limit: 80000, source: 'explicit' })
+  assert.deepEqual(withoutDiag(window), { limit: 80000, source: 'explicit' })
   assert.equal(calls, 0, 'explicit config disables the probe and therefore the subtraction')
 })
 

@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, type CompressionCore, type NudgeDecision } from '../src/kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpStateStore } from '../src/state.ts'
 import { buildNudge, buildNudgeText, rangeTable, type NudgeEnvironment } from '../src/nudge.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
@@ -44,6 +45,34 @@ function makeEnv(limit: number): ToolEnvironment {
     store: new AcpStateStore(),
     modelContextLimit: limit,
   }
+}
+
+function fakeExec(session: import('@deepseek-ai/dsh-session').Session): ToolRunContext {
+  return {
+    callId: 'call-acp',
+    name: 'compress',
+    arguments: {},
+    signal: new AbortController().signal,
+    agent: fakeAgent(session),
+  } as unknown as ToolRunContext
+}
+
+/**
+ * A tier target that exists on the real surface: the engine only names a `bN` in a tier line when
+ * that block's OWN checkpoint node is still carried by the request, so a hand-built block object
+ * with no durable record behind it is no longer enough to reach the tier copy.
+ */
+async function realTierTarget(limit: number, summary: string) {
+  // foldFloorPct 0: this fixture tests tier COPY, not fold pricing — a default 8K–16K floor would
+  // refuse the very tier-1 compression the fixture needs to exist.
+  const env = { ...makeEnv(limit), foldFloorPct: 0 } as ToolEnvironment
+  const session = buildTextSession(12)
+  const compress = makeTools(env).find((tool) => tool.name === 'compress')
+  assert.ok(compress !== undefined, 'the compress tool is registered')
+  await compress!.execute({ content: [{ startSeq: 1, endSeq: 5, summary }] } as never, fakeExec(session))
+  const block = env.store.stateFor(session).blocks.find((entry) => entry.blockId === 'b1')
+  assert.ok(block !== undefined, 'the fold left a tier-1 block in the live kernel state')
+  return { env, session, block: block! }
 }
 
 function fakeDecision(pct: number, emergency: boolean): NudgeDecision {
@@ -121,7 +150,7 @@ test('M4/prompts 2: default normal nudge — efficiency note + tip, guidance mov
   // Tip at end (M-3: the ENGINE tip replaces the kernel one — the merged tip carries
   // the two call shapes in one line and names the LIST contract, which is what the
   // host's oneOf admission now accepts).
-  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine tip at end (before the frame closes)')
+  assert.ok(text.endsWith('💡 Default: compress({ condense: { summary } }) — lets the engine pick the span (the oldest eligible prefix). An exact span: compress({ content: [{ startSeq, endSeq, summary }] }); pass a LIST of them to batch several spans in one call.'), 'engine tip at end')
 })
 
 test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText path (seq table replaces ref table)', () => {
@@ -133,7 +162,7 @@ test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText pa
   // Kernel frame + tip verbatim；B6 起哲学/规则段被摘掉（改住系统提示）
   assert.ok(text.includes('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'kernel EFFICIENCY_NOTE frame')
   assert.ok(!text.includes('HOW TO COMPRESS'), 'B6：规则段不在 nudge')
-  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine batch tip at end (before the frame closes)')
+  assert.ok(text.endsWith('💡 Default: compress({ condense: { summary } }) — lets the engine pick the span (the oldest eligible prefix). An exact span: compress({ content: [{ startSeq, endSeq, summary }] }); pass a LIST of them to batch several spans in one call.'), 'engine batch tip at end')
   // Ref-ID rangesStr replaced by the surface-seq table. The title KEEPS the
   // kernel header format ("N, oldest first") with the seq dialect appended —
   // the kernel mN range rows are what must be gone.
@@ -148,14 +177,15 @@ test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText pa
 
 test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the standalone Note segment is gone', () => {
   // M-3 merged the Note and 💡 segments (they repeated the same contract): the
-  // tip now carries both shapes AND the array requirement in ONE line, so the
-  // tail is one line instead of two overlapping ones. Pinned against REAL
+  // tip now carries both shapes AND the content-shape contract in ONE line, so
+  // the tail is one line instead of two overlapping ones. Pinned against REAL
   // rendered output on both prompt paths; the tip stays the closing line.
   const session = buildTextSession(12)
   const kernelPath = buildNudgeText(fakeDecision(50, false), false, session, wholeSurfaceRangeView(session))
   assert.ok(kernelPath.includes('lets the engine pick the span'), 'the condense shape is spelled out')
-  assert.ok(kernelPath.includes('content must be an ARRAY'), 'the array requirement survives in the tip')
-  assert.ok(kernelPath.includes('batches explicit ranges'), 'the content shape is still spelled out')
+  assert.ok(kernelPath.includes('pass a LIST of them'), 'the content-shape contract survives in the tip')
+  assert.ok(!kernelPath.includes('a plain-string content is rejected'), 'no leftover claim that a non-array content is refused outright (an earlier pass admission)')
+  assert.ok(kernelPath.includes('batch several spans'), 'the content shape is still spelled out')
   assert.ok(!kernelPath.includes('two shapes work'), 'the standalone Note segment is gone (M-3)')
   assert.ok(kernelPath.includes('💡'), 'a tip still closes the nudge')
 
@@ -164,10 +194,10 @@ test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the stand
     resolvePrompts({ nudge: { tip: '自定义尾注' } }),
   )
   assert.ok(templatePath.includes('自定义尾注'), 'host tip replaces the contract line it owns')
-  assert.ok(templatePath.endsWith('自定义尾注\n</system-reminder>'), 'host tip still closes the nudge (before the frame closes)')
+  assert.ok(templatePath.endsWith('自定义尾注'), 'host tip still closes the nudge')
 })
 
-test('M4/prompts 3: default emergency nudge — ⚠️ frame + HOW_TO_COMPRESS_RULES + seq example', () => {
+test('M4/prompts 3: default emergency nudge — ⚠️ frame + seq example, NO philosophy/rule blocks (B6)', () => {
   const session = buildTextSession(4)
   const text = buildNudgeText(fakeDecision(96, true), true, session, wholeSurfaceRangeView(session))
   // Frame: emergency style（B6 起哲学/规则段摘出，只留动作指令）
@@ -191,11 +221,10 @@ test('M4/prompts 4: range table snapshot (with ranges) and zero-range early retu
     rangeTable(paged, wholeSurfaceRangeView(paged)),
     `
 Surface: 12 nodes, seqs 1..12
-Ranges (1, cheapest rewrite point first — condense always folds the OLDEST eligible prefix, so write your note for that stretch):
-  - seq 1..7 · 7msg ~7227t tool0% · fold ~5164 · payback 0.7
-Best batch here: 1 row(s) in ONE call → ~7227t less on every later request, one re-prefill of ~5164t — pays back in 0.7 req. The fold column prices each row ALONE; the batch pays one re-prefill for all of them.
-fold = re-prefilling every token AFTER the rewrite point, paid ONCE; batch rows into ONE call. A fold that removes an injected instruction copy or the skill catalog pays the host's RE-INJECTED copy too — it lands after the rewrite point, so that part is not a saving (a condense naming such a span reports it). DEFAULT MOVE: compress({ condense: { summary } }) — the engine folds the oldest eligible prefix (one block per span — the first carries the full note, later blocks carry a pointer), so you never hand-assemble boundaries.
-Use compress({ content: [{ startSeq, endSeq, summary }] }) only for an exact span or several disjoint ones; stale seqs mean re-run acp_status. A row marked N spilled has its bytes on a FILE — folding it loses nothing; a row marked below floor strands the working set — fold a row that STILL LEAVES the floor. Only fold spans you have fully consumed: carry their open TODOs and artifact paths into the summary, or leave them live.`
+Ranges (1, latest rewrite point first — folding a later row re-reads less; condense folds the OLDEST eligible prefix):
+  - seq 1..7 · 7msg ~7227t tool0%
+Best batch here: 1 row(s) in ONE call → ~7227t less on every later request; one fold pays the re-prefill once for the whole batch.
+A fold re-prefills every token AFTER its rewrite point, once — priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed — carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor — a "below floor" row strands the working set. Folding late is worse: at the host's 0.8× line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.`
   )
 })
 
@@ -213,7 +242,7 @@ test('M4/prompts 5: tool descriptions render the defaults byte-identical', () =>
   const descriptions = Object.fromEntries(makeTools(makeEnv(128000)).map((t) => [t.name, t.description]))
   assert.equal(
     descriptions['compress'],
-"Replace older conversation ranges with dense summaries you write. Seqs are SURFACE references (the acp_status \"Surface:\" row or the nudge table); a drilldown row ref (mN) is auto-mapped, and a block ref (bN) used as a boundary DISTILLS that block (tier 2/3).\nTwo shapes, one per call — never both:\n  condense (DEFAULT): compress({ condense: { summary } }) — the engine elects the cheapest eligible shape of the CURRENT surface (prefix, an inward cut, one range, or a multi-span batch crossing no wall) and folds it in ONE replace. You name no boundary; the result names what it folded.\n  content (EXPLICIT): compress({ content: [{ startSeq, endSeq, summary, topic?, verifiedReadings? }] }) — one block per entry, several disjoint spans in ONE call. Use it for an exact span, a bN distillation, or when condense refused and pointed at a different span.\nnote: a brief for the work AHEAD, not a narrative of what happened — \"## Task\" (near-verbatim, required in practice) plus \"## Now\" (what you are doing and the next step) carry the fold; \"## Plan\" / \"## Pointers\" / \"## Verification\" / \"## Dead ends\" are advisory. information beats brevity: keep file paths, commands, error strings, identifiers and exact values verbatim.\njudgment: fold what is consumed, keep what is still in use.\nmoments: stage or subtask completion whose details you have fully consumed and will not re-check, strategy switches, intermediate milestones, and wrapping up failed exploration\nre-verify: Before compressing, ask: will I need to re-verify any detail from this range in this task? If yes, keep it live.\ndead-end: turn dead-end exploration into a conclusion (what was tried, why it failed, the next step) — not a blow-by-blow\nonly-record: keep the summary the ONLY record: self-contained, so a later reader (or you, after a recall) can continue without the original\nverifiedReadings: readings that came back green and a later step depends on (e.g. [\"closedloop 414/414\"]) — stored on the block, so a resumed session does not re-run the suite\ncost: a fold re-prefills every token AFTER its rewrite point ONCE, so fold the LATEST consumed stretch and batch spans you would fold anyway — folding small spans one at a time pays one re-prefill each. Never fold what the current step still uses or will need to cite verbatim.\nNothing is compressed automatically: this call is the only way a range leaves the surface. A rejected call names exactly what to change — read it instead of guessing.",
+"Replace older conversation ranges with dense summaries you write. Seqs are SURFACE references (the acp_status \"Surface:\" row or the nudge table); a drilldown row ref (mN) is auto-mapped, and a block ref (bN) used as a boundary DISTILLS that block (tier 2/3).\nTwo shapes, one per call — never both:\n  condense (DEFAULT): compress({ condense: { summary } }) — the engine elects the cheapest eligible shape of the CURRENT surface (prefix, an inward cut, one range, or a multi-span batch crossing no wall) and folds it in ONE replace. You name no boundary; the result names what it folded.\n  content (EXPLICIT): compress({ content: [{ startSeq, endSeq, summary, topic?, verifiedReadings? }] }) — one block per entry, several disjoint spans in ONE call. Use it for an exact span, a bN distillation, or when condense refused and pointed at a different span.\nnote: a brief for the work AHEAD, not a narrative of what happened — \"## Task\" (near-verbatim, required in practice) plus \"## Now\" (what you are doing and the next step) carry the fold; \"## Plan\" / \"## Pointers\" / \"## Verification\" / \"## Dead ends\" are advisory. information beats brevity: keep file paths, commands, error strings, identifiers and exact values verbatim.\njudgment: fold what is consumed, keep what is still in use.\nmoments: stage or subtask completion whose details you have fully consumed and will not re-check, strategy switches, intermediate milestones, and wrapping up failed exploration\nre-verify: Before compressing, ask: will I need to re-verify any detail from this range in this task? If yes, keep it live.\ndead-end: turn dead-end exploration into a conclusion (what was tried, why it failed, the next step) — not a blow-by-blow\nonly-record: keep the summary the ONLY record: self-contained, so a later reader (or you, after a recall) can continue without the original\nverifiedReadings: readings that came back green and a later step depends on (e.g. [\"closedloop 414/414\"]) — stored on the block, so a resumed session does not re-run the suite\ncost: a fold re-reads every token AFTER its rewrite point at most once, so fold the LATEST consumed stretch and batch spans you would fold anyway — folding small spans one at a time pays one re-prefill each. Never fold what the current step still uses or will need to cite verbatim.\nNothing is compressed automatically: this call is the only way a range leaves the surface. A rejected call names exactly what to change — read it instead of guessing.",
   )
   assert.equal(descriptions['recall'], 'Recall content the visible context no longer carries — ONE tool, two mutually exclusive forms. SEARCH: recall({ query: "CONTEXT_WINDOW_EXCEEDED" }) scores the compressed-block summaries, the folded originals AND the still-visible surface, and prints one ref per hit (block bN, a still-visible seq, or the block that owns a folded seq) — when a summary lacks a detail you need (exact values, error strings, decisions, verbatim code), SEARCH the compressed blocks FIRST — never guess or reconstruct from memory, then read only that block to recover the original. READ: recall({ blockId: "b1" }) dumps a block\'s original messages read-only (the bN ref acp_status lists, or a compaction id / prefix from a search hit; large blocks page — pass offset/pageLimit and follow the continue hint, and locate the page you need with a query first), and recall({ seq: 42 }) returns ONE event\'s original text (pass chars to read past the 20000-char cut; works after a fold because the log keeps the bytes). One call is one form: query + blockId/seq in the same call is refused. Examples: recall({ query: "AUTH_TOKEN_TTL" }) · recall({ blockId: "b1", offset: 0, pageLimit: 50 }).')
   assert.equal(descriptions['acp_status'], 'Context status: overview of the current context — CONTEXT BREAKDOWN (tool/text/summaries token shares of the visible total), COMPRESSED BLOCKS ledger, and the nudge decision. No args = overview. Percentages are shares of the visible content, not the context window. Note: the block refs in COMPRESSED BLOCKS (bN, e.g. b1) work in BOTH tools — recall({ blockId: "bN" }) reads the block, and compress accepts bN as a boundary to DISTILL that block (tier 2/3); plain spans use the Surface: seq range. Drilldown: detail:"compressed" for the per-block list, detail:"visible" for the merged foldable ranges, detail:"messages" for every visible message; no detail = overview. tool narrows to one tool name (detail:"messages" only), sort reorders (size/time/tool; age for compressed), limit caps rows (default 30). Drilldown row refs are kernel ids (mN) — feed them straight to compress as startSeq/endSeq (auto-mapped to the live surface seq); bN also works as a compress boundary (it distills that block), Surface: seqs cover plain spans.')
@@ -351,7 +380,12 @@ test('M4/P0-3: Appendix-A note doctrine ships in the compress description, conde
   assert.ok(compress.includes('information beats brevity'), 'the information-first doctrine is stated')
   assert.ok(compress.includes('fold what is consumed, keep what is still in use'), 'the consumed-vs-live judgment line')
   const compressTool = makeTools(makeEnv(128000)).find((t) => t.name === 'compress')
-  const condenseCopy = String((compressTool!.parameters as { properties: { condense?: { description?: string } } }).properties.condense?.description ?? '')
+  const condenseNode = (compressTool!.parameters as {
+    properties: { condense?: { description?: string; oneOf?: Array<{ description?: string }> } }
+  }).properties.condense
+  // `condense` is a oneOf node now (object form + leaked-markup text recovery), so
+  // the documented copy lives on branch 0.
+  const condenseCopy = String(condenseNode?.oneOf?.[0]?.description ?? condenseNode?.description ?? '')
   assert.ok(condenseCopy.includes('BRIEF FOR THE WORK AHEAD'), 'the condense parameter description ships the Appendix-A frame')
   assert.ok(condenseCopy.includes('## Task') && condenseCopy.includes('## Pointers'), 'condense description carries the Appendix-A shape (Task/Pointers named)')
   assert.ok(condenseCopy.includes('information beats brevity'), 'condense description states the information-first doctrine')
@@ -416,17 +450,18 @@ test('M4/prompts 10: empty guidance removes the line cleanly (frame + newline + 
   // B6：默认 frame 不再内嵌哲学段（哲学住系统提示）
   const frame = 'Efficiency nudge: compress consumed ranges early to keep context lean — not an overflow warning. A stronger alert appears only if the context is actually full.'
   const text = buildNudgeText(fakeDecision(7, false), false, session, wholeSurfaceRangeView(session), prompts)
-  assert.equal(text, `<system-reminder>\n${frame}\n${rangeTable(session, wholeSurfaceRangeView(session))}\n</system-reminder>`)
+  assert.equal(text, `${frame}\n${rangeTable(session, wholeSurfaceRangeView(session))}`)
   assert.ok(!text.includes('HOW TO COMPRESS'))
   assert.ok(!text.includes('Compress all ranges'))
 })
 
-test('M4/prompts 11: tier line renders (0 tokens) when pending is missing (B2 fallback)', () => {
+test('M4/prompts 11: tier line renders (0 tokens) when pending is missing (B2 fallback)', async () => {
+  const { session, block } = await realTierTarget(128000, 'a compressed span standing in for a tier-1 summary the tier line must name')
   const decision: NudgeDecision = {
     shouldInject: true,
     reason: 'tier-2 distillation recommended',
     compressibleRanges: [],
-    tierTargetBlocks: [{ blockId: 'b1', tier: 1, effectiveMessageIds: ['m1'], compressedTokens: 4750, summary: 's', active: true, directMessageIds: [], directBlockIds: [], createdAt: 1, survivedCount: 0, generation: 'young' }],
+    tierTargetBlocks: [block],
     contextUsage: 0.9,
     tier: 2,
     // pendingT2 deliberately absent at runtime: NudgeBreakdown requires it
@@ -445,7 +480,6 @@ test('M4/prompts 11: tier line renders (0 tokens) when pending is missing (B2 fa
       pendingT3: 0,
     } as never,
   }
-  const session = buildTextSession(12)
   const text = buildNudgeText(decision, false, session, wholeSurfaceRangeView(session))
   assert.match(text, /Tier 2: 1 tier-1 block\(s\) distillable \(0 tokens\)/)
   assert.doesNotMatch(text, /\( tokens\)/)
@@ -552,7 +586,7 @@ test('M4/prompts 15: engine construction fails fast on a template typo', () => {
 })
 
 /**
- * Round-12 review Q9.6: the whitelist for `rangeTable.line` listed the retired `rewriteCost`
+ * a review pass.6: the whitelist for `rangeTable.line` listed the retired `rewriteCost`
  * slot while the default template renders `{foldCost}` — a user copying the default string into
  * a custom `prompts.rangeTable.line` (or writing `{foldCost}` themselves) threw at startup.
  */

@@ -1,14 +1,14 @@
 # billion-context-dsh
 
-> **🔧 Maintained fork** — this is the DSH-specific adapter line, maintained under [matrikslee/billion-context-dsh](https://github.com/matrikslee/billion-context-dsh) and tracking the DSH host release line. The unified upstream [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context) covers pi / OpenCode / Claude Code and other hosts; kernel bugs still go upstream.
+> **🔧 Maintained fork** — this is the DSH-specific adapter line, maintained under [matrikslee/billion-context-dsh](https://github.com/matrikslee/billion-context-dsh) and tracking the DSH host release line. The unified upstream [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context) covers pi / OpenCode / Claude Code and other hosts; the compression core lives in this repo as `src/kernel/`, so a kernel defect is an ordinary change here — there is no kernel upstream to file against.
 
 > **⚠️ Beta notice** — this project (v0.2.30) and the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) are both in **public beta**: do not use in engineering / production environments.
 
-**Model-driven context management (Active Context Pruning / ACP) for the DeepSeek Harness.** The model decides *when* and *what* to compress — not a hard limit. Ported from [billion-context-pi](https://github.com/ranxianglei/billion-context-pi) (by [ranxianglei](https://github.com/ranxianglei), MIT); the compression core [acp-kernel](https://github.com/ranxianglei/acp-kernel) is reused verbatim.
+**Model-driven context management (Active Context Pruning / ACP) for the DeepSeek Harness.** The model decides *when* and *what* to compress — not a hard limit. Ported from [billion-context-pi](https://github.com/ranxianglei/billion-context-pi) (by [ranxianglei](https://github.com/ranxianglei), MIT); the compression core started as [acp-kernel](https://github.com/ranxianglei/acp-kernel) and is now this repo's own source (`src/kernel/`, no dependency, no pin).
 
 ## 📚 Documentation
 
-**[→ Documentation Index](README.md)** — installation guide, porting analysis, verification report (incl. the v0.1.1 long-session battle report), and video production guide.
+**[→ Documentation Index](README.md)** — installation guide, porting analysis, and the verification report (including the v0.1.1 long-session battle report).
 
 ## 🎬 Video — ACP 原理与哲学
 
@@ -21,6 +21,6 @@
 ## 🔗 Quick links
 
 - **Repository**: [github.com/matrikslee/billion-context-dsh](https://github.com/matrikslee/billion-context-dsh)
-- **npm**: [billion-context-dsh@0.2.25](https://www.npmjs.com/package/billion-context-dsh)
-- **Releases**: [GitHub Releases](https://github.com/Tyan66666/billion-context-dsh/releases)（全量历史、变更记录与致谢）
+- **npm**: [billion-context-dsh](https://www.npmjs.com/package/billion-context-dsh)（版本以仓库 tag 为准，不在此钉死）
+- **Releases**: [matrikslee/billion-context-dsh/releases](https://github.com/matrikslee/billion-context-dsh/releases) — 本 fork 自己的发布；转手前的历史（含上游 issue/PR 编号）在 [Tyan66666/billion-context-dsh](https://github.com/Tyan66666/billion-context-dsh)
 - **Upstream**: [billion-context-pi](https://github.com/ranxianglei/billion-context-pi) · [acp-kernel](https://github.com/ranxianglei/acp-kernel) · [opencode-acp](https://github.com/ranxianglei/opencode-acp) · [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)

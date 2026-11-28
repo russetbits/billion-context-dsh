@@ -309,7 +309,13 @@ test('E-9: the payback number is printed in the range table, in acp_status copy 
   const table = rangeTable(session, wholeSurfaceRangeView(session), undefined, undefined, {
     floorTokens: 0,
   })
-  assert.match(table, /payback \d+\.\d/, 'every range row carries its payback: ' + table)
+  // The per-row fold/payback columns are gone: a fold price is only true at the moment it
+  // is paid. The table is rendered once per user turn and never refreshed, and measured
+  // quotes ran 2.5–18.7× below what the next request actually billed (live: 8,062t quoted
+  // against 150,542t). What rows keep is geometry, which cannot drift — bytes added after
+  // the render sit past every row's END, so they add the same delta to every row and the
+  // ordering survives. The refusal below still reports the payback it measured at call time.
+  assert.doesNotMatch(table, /payback|fold ~/m, 'no drift-prone cost figure per row: ' + table)
 
   const pick = elect(session, env, 5, { floorTokens: 16384 }) as CondensePick
   assert.ok(!('reason' in pick))
@@ -406,7 +412,7 @@ test('E-12 (M-1): the election names its REAL geometry — and the result report
   const definition = makeTools(env).find((candidate) => candidate.name === 'compress')
   const result = await definition!.execute({ condense: { summary: NOTE } } as never, execStub(session, 'e12') as never)
   const text = (result as { text: string }).text
-  assert.match(text, new RegExp('condense folds \\d+t \\(seqs ' + starts[0] + '\\.\\.\\d+ in ' + landed.spans.length + ' ranges\\)'), 'the result reports the REAL seqs it folded: ' + text)
+  assert.match(text, new RegExp('condense folds ~?\\d+t \\(seqs ' + starts[0] + '\\.\\.\\d+ in ' + landed.spans.length + ' ranges\\)'), 'the result reports the REAL seqs it folded: ' + text)
 })
 
 // ---------------------------------------------------------------- barrier
@@ -450,14 +456,14 @@ const activeBlocks = (session: Session) => blockRegistry(session).filter((entry)
  * qualify — the tails are unreachable and every foldable run is under the note-carrying
  * minimum (the capacity gate).
  */
-async function fragmentedFixture(id: string, blocks: number): Promise<Session> {
+async function fragmentedFixture(id: string, blocks: number, tailChars = 48000): Promise<Session> {
   const session = Session.create(id)
   const env = makeEnv()
   appendTurn(session, 1)
   for (let index = 0; index < blocks; index += 1) await foldOneGap(session, env, index)
   for (let index = 0; index < 5; index += 1) {
-    if (index % 2 === 0) appendUser(session, prose('tail' + index, 48000))
-    else appendAssistant(session, prose('tail' + index, 48000))
+    if (index % 2 === 0) appendUser(session, prose('tail' + index, tailChars))
+    else appendAssistant(session, prose('tail' + index, tailChars))
   }
   return session
 }
@@ -552,6 +558,23 @@ test('E-16: the distilled block is anchored — recall reads the new summary by 
   assert.ok(readText.length > 0 && !/no such block|unknown block/i.test(readText), 'the new block is readable: ' + readText.slice(0, 160))
 })
 
+test('E-20 (2026-11-29): the cross-barrier distill starts on a CARRIER, never on a plain row', async () => {
+  const env = makeEnv()
+  // A floor no ordinary geometry clears, so the distill fallback is the only survivor.
+  // Its candidate rewrite points are the carriers themselves (the durable span must end
+  // on a block ref and start where a carrier lives); starting on an arbitrary plain row
+  // was what let it re-prefill the whole surface while reclaiming the oldest stretch
+  // only (live 2026-11-29: ~13,416t reclaimed against ~127,253t of cold re-prefill).
+  const session = await fragmentedFixture('election-cross-carrier-start', 5)
+  const pick = elect(session, env, 5, { floorTokens: liveOf(session) })
+  assert.ok(!('reason' in pick), 'the distill still elects: ' + JSON.stringify(pick))
+  const landed = pick as CondensePick
+  assert.equal(landed.kind, 'distill')
+  assert.ok(landed.distilledBlocks >= 2, 'it is still a merge: ' + landed.distilledBlocks)
+  const carrierSeqs = new Set(blockRegistry(session).filter((entry) => entry.active).map((entry) => entry.summarySeq))
+  assert.ok(carrierSeqs.has(landed.spans[0]!.start), `the span starts on a live carrier (${landed.spans[0]!.start} in {${[...carrierSeqs].join(',')}})`)
+})
+
 // ---------------------------------------------------------------- batch
 /** ONE foldable gap above the minimum, behind a 40K protected tail: the only batch
  *  the nudge can offer pays back 40000/15000 = 2.67 requests. */
@@ -572,27 +595,30 @@ test('E-17 (M-3): a slow-payback batch IS recommended — payback is reported, n
   const table = rangeTable(session, wholeSurfaceRangeView(session), undefined, undefined, {
     floorTokens: 0,
   })
-  assert.ok(table.includes('fold ~'), 'the rows are still listed: ' + table)
+  assert.ok(/seq \d+\.\.\d+/.test(table), 'the rows are still listed: ' + table)
   assert.match(table, /Best batch here/, 'the batch is recommended regardless of payback: ' + table)
-  assert.match(table, /pays back in \d+\.\d req/, 'and its payback is stated: ' + table)
+  assert.doesNotMatch(table, /pays back in/, 'no payback is quoted in the table — it is priced at call time: ' + table)
   assert.ok(!/compress\.maxPaybackRequests/.test(table), 'the deleted ceiling is not quoted any more')
 })
 
-test('E-18: a batch inside the ceiling is recommended, with the payback the tool itself computes', () => {
+test('E-18: the batch is offered with its reclaim, and the payback is computed but NOT printed', () => {
   const env = makeEnv()
   const session = batchFixture()
   const pricing = { floorTokens: 0 }
   const table = rangeTable(session, wholeSurfaceRangeView(session), undefined, undefined, pricing)
   assert.match(table, /Best batch here/, 'the batch is offered: ' + table)
-  const shown = /pays back in (\d+\.\d) req/.exec(table)
-  assert.ok(shown, 'the batch states its payback: ' + table)
+  assert.match(table, /~\d+t less on every later request/, 'what the batch saves IS printed — that figure cannot drift: ' + table)
+  assert.doesNotMatch(table, /pays back in/, 'the table quotes no payback at all: ' + table)
 
-  // SAME NUMBER as the election: one source of truth for the judgement.
+  // The payback is still computed, because the RESULT line prices the fold that was
+  // actually executed — that is the only point at which the number is true. Removing it
+  // from the table must not delete the arithmetic; a fold whose cost nobody ever reports
+  // leaves the model with nothing to learn from.
   const pick = elect(session, env, 5, pricing)
-  assert.ok(!('reason' in pick), 'the election takes the same shape: ' + JSON.stringify(pick))
+  assert.ok(!('reason' in pick), 'the election takes the shape: ' + JSON.stringify(pick))
   const landed = pick as CondensePick
-  assert.ok(Math.abs(landed.paybackRequests - Number(shown[1])) < 0.1,
-    'nudge and condense agree on the payback: ' + landed.paybackRequests + ' vs ' + shown[1])
+  assert.ok(Number.isFinite(landed.paybackRequests), 'payback still exists on the pick: ' + landed.paybackRequests)
+  assert.ok(landed.foldCostTokens > 0, 'and the batch is still priced: ' + landed.foldCostTokens)
 })
 
 test('E-19 (M-3): foldPricingFor carries the floor alone — no gate knobs left', () => {
@@ -644,7 +670,7 @@ test('M1-1: a walled surface folds BOTH sides of the wall in one call, several b
   const result = await definition!.execute({ condense: { summary: NOTE } } as never, execStub(session, 'm1') as never)
   const text = (result as { text: string }).text
   assert.match(text, /Compressed \d+ block/, 'the batch lands: ' + text)
-  assert.match(text, new RegExp('condense folds \\d+t \\(seqs \\d+\\.\\.\\d+ in ' + landed.spans.length + ' ranges\\)'),
+  assert.match(text, new RegExp('condense folds ~?\\d+t \\(seqs \\d+\\.\\.\\d+ in ' + landed.spans.length + ' ranges\\)'),
     'the result names the multi-span batch: ' + text)
   assert.match(text, /pays back (in [\d.]+|immediately)/, 'the payback is batch-level: ' + text)
 })
@@ -768,13 +794,13 @@ test('M1-4 (M-3): a batch that covers an active carrier is REPORTED as a distill
 test('P-a: the floor-gate refusal disambiguates surface live from request-input live', () => {
   const pick = {
     spans: [{ start: 1, end: 4, endBlock: null, carriers: [], tokens: 9000 }],
-    tokens: 9000, noteTokens: 900, keptTokens: 7495, floorTokens: 16384,
+    tokens: 9000, noteTokens: 900, keptTokens: 7495, workingSetTokens: 7495, workingSetTotal: 20000, floorTokens: 16384,
     belowFloor: true, aboveFloorAvailable: false, guardedRowCount: 3, eligibleRangeCount: 3,
     carrierCount: 0, foldCostTokens: 9000, paybackRequests: 1,
     gates: { capacity: false },
   } as never
   const withNumber = condenseFloorRefusal(pick, 16384, 168955)
-  assert.match(withNumber, /~7495 live \(surface estimate; request input live is ~168955 — the difference is the fixed head: system prompt, tool registry, injected rows\)/,
+  assert.match(withNumber, /~7495 tokens of REAL conversation stay on the surface \(surface estimate; request input live is ~168955 — the difference is the fixed head: system prompt, tool registry, injected rows\)/,
     'the request-input live is named next to the surface estimate: ' + withNumber)
   const withoutNumber = condenseFloorRefusal(pick, 16384)
   assert.match(withoutNumber, /the request-input live shown by acp_status additionally counts the fixed head \(system prompt, tool registry, injected rows\)/,
@@ -786,7 +812,7 @@ test('P-b: the no-candidate tail line reads as "remain + guard-protected", not "
   const reason = condenseNoCandidateReason({
     startIndex: 0,
     endIndex: 5,
-    nearest: { startSeq: 10, endSeq: 20, tokens: 9000, keptTokens: 2000, foldCostTokens: 9000, failed: ['capacity'] },
+    nearest: { startSeq: 10, endSeq: 20, tokens: 9000, keptTokens: 2000, workingSet: 2000, foldCostTokens: 9000, failed: ['capacity'] },
     surfaceTotal: 100000,
     floorTokens: 16384,
     payback: null,

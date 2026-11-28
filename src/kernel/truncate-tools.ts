@@ -1,7 +1,6 @@
 import { clampPrefix, clampWindow } from "./truncate.ts";
 import type { Config, CoreMessage } from "./types.ts";
 import { SUMMARY_HEADER, isRenderedSummaryMessage } from "./prune.ts";
-import { isRetrievedMessage } from "./ccr.ts";
 
 export interface TruncateOptions {
   minOutputTokens?: number;
@@ -76,7 +75,6 @@ export function truncateLargeToolOutputs(
           m.contentType === "text" &&
           (m.role === "user" || m.role === "assistant") &&
           !isRenderedSummaryMessage(m) &&
-          !isRetrievedMessage(m) &&
           !m.text?.startsWith(SUMMARY_HEADER),
       )
     : [];

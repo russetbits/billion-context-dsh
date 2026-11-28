@@ -8,13 +8,13 @@
 // hybrid quality (CJK segmentation, fuzzy gates, stemming) and the async
 // algorithm misuse guard.
 //
-// 15 tests deferred — they need search internals the published package does
-// not expose: tokenize/charBigrams/tfMap (src/search/tokenizer.ts) and stem
-// (src/search/stemmer.ts) are bundled but unexported; createSemanticAlgorithm
-// (src/search/algorithms/semantic.ts) is not even included in the published
-// bundle (host opt-in, tree-shaken from dist). Restore when acp-kernel ships
-// a `./search` subpath export (cf. the ./wire precedent in 0.0.29) — tracked
-// in issue #30.
+// 15 tests were dropped at vendoring time — they exercised search internals the
+// published package kept inside its bundle (tokenize/charBigrams/tfMap in
+// src/kernel/search/tokenizer.ts, stem in src/kernel/search/stemmer.ts, and
+// createSemanticAlgorithm in src/kernel/search/algorithms/semantic.ts, which the
+// published bundle tree-shook away entirely). Those files are our own source now, so
+// restoring them needs direct imports rather than a new package export — nobody has
+// rewritten them yet (was issue #30).
 // ─────────────────────────────────────────────────────────────────────────
 
 import test from "node:test";

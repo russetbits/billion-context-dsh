@@ -73,7 +73,7 @@ test('a surface smaller than the floor is never guarded — the floor needs room
   // floor protects a working set that could have been kept, not a wish.
   const definition = makeTools(envWith(262144)).find((candidate) => candidate.name === 'compress')
   const result = await definition!.execute({ condense: { summary: NOTE } } as never, execStub(session) as never)
-  assert.match((result as { text: string }).text, /condense folds \d+t/, 'no refusal when the floor exceeds the whole surface')
+  assert.match((result as { text: string }).text, /condense folds ~?\d+t/, 'no refusal when the floor exceeds the whole surface')
   assert.equal(session.snapshotEvents().filter((event) => event.type === 'compaction/summary').length, 1)
 })
 
@@ -82,7 +82,7 @@ test('a model-named range is guarded by the same floor as an elected one', async
   const definition = makeTools(envWith(16000, 0.5)).find((candidate) => candidate.name === 'compress')
   const result = await definition!.execute({ content: [{ startSeq: 1, endSeq: 3, summary: NOTE }] } as never, execStub(session) as never)
   const text = (result as { text: string }).text
-  assert.match(text, /under the working-set floor/, 'the explicit range cannot slip past the guard')
+  assert.match(text, /under the fold floor/, 'the explicit range cannot slip past the guard')
   assert.match(text, /widen blindly/i, 'refusal explains that widening is not automatically valid')
   assert.equal(session.snapshotEvents().filter((event) => event.type === 'compaction/summary').length, 0, 'nothing written')
 })
@@ -133,7 +133,7 @@ test('a below-floor condense is refused with the branch that fits the row set', 
     execStub(session) as never,
   )
   const text = (result as { text: string }).text
-  assert.match(text, /under the working-set floor/, 'the explicit range is refused for the floor')
+  assert.match(text, /under the fold floor/, 'the explicit range is refused for the floor')
   assert.match(text, /force:true/, 'the escape hatch is named')
   assert.equal(session.snapshotEvents().filter((event) => event.type === 'compaction/summary').length, 0, 'nothing written')
   void nodes
@@ -147,7 +147,7 @@ test('force folds it anyway — overflow pressure is a legitimate override', asy
     execStub(session) as never,
   )
   const text = (result as { text: string }).text
-  assert.match(text, /condense folds \d+t/, 'the forced fold lands')
+  assert.match(text, /condense folds ~?\d+t/, 'the forced fold lands')
   assert.equal(session.snapshotEvents().filter((event) => event.type === 'compaction/summary').length, 1, 'one summary written')
 })
 
@@ -158,7 +158,7 @@ test('the refusal names WHICH gate failed and its arithmetic', () => {
   // REPORTED in the head line but gate nothing, so no gate branch can be invented.
   const base = {
     spans: [{ start: 1, end: 4, endBlock: null, carriers: [], tokens: 9000 }],
-    tokens: 9000, noteTokens: 900, keptTokens: 2000, floorTokens: 8000,
+    tokens: 9000, noteTokens: 900, keptTokens: 2000, workingSetTokens: 2000, workingSetTotal: 20000, floorTokens: 8000,
     belowFloor: true, aboveFloorAvailable: false, guardedRowCount: 3, eligibleRangeCount: 2,
     carrierCount: 0, foldCostTokens: 9000, paybackRequests: 1,
     gates: { capacity: false },
@@ -173,7 +173,7 @@ test('the refusal names WHICH gate failed and its arithmetic', () => {
   // refused for another reason only via the every-gate-passes branch.
   const passing = condenseFloorRefusal({
     ...base, gates: { capacity: true }, belowFloor: false,
-    keptTokens: 12000, foldCostTokens: 27000, paybackRequests: 3,
+    keptTokens: 12000, workingSetTokens: 12000, foldCostTokens: 27000, paybackRequests: 3,
   } as never, 8000)
   assert.match(passing, /every gate passes/, 'a capacity-passing shape is not invented a floor failure')
 })

@@ -25,8 +25,7 @@ function appendNamedCall(session: Session, text: string, callId: string, name: s
         { type: 'text', text },
         { type: 'tool-call', id: callId, name, arguments: '{}' },
       ],
-      provider: 'test-provider',
-      model: 'test-model',
+      source: { provider: 'test-provider', model: 'test-model' },
     }),
   }, { surfaceOp: 'append' })
 }

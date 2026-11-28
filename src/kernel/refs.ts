@@ -12,10 +12,6 @@ const REF_PATTERN = /^m0*(\d{1,7})$/;
 
 export const BLOCKED_REF = "BLOCKED";
 
-export function emptyRefMap(): MessageRefMap {
-  return { byRaw: {}, byRef: {} };
-}
-
 export function indexToRef(index: number): string {
   if (!Number.isInteger(index) || index < MIN_INDEX || index > MAX_INDEX) {
     throw new RangeError(
@@ -35,10 +31,6 @@ export function refToIndex(ref: string): number | null {
 
 export function refForRaw(map: MessageRefMap, rawId: string): string | null {
   return map.byRaw[rawId] ?? null;
-}
-
-export function rawForRef(map: MessageRefMap, ref: string): string | null {
-  return map.byRef[ref] ?? null;
 }
 
 export interface AssignRefsResult {

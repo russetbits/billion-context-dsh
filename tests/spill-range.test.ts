@@ -89,7 +89,7 @@ test('the spill gate is keyed on the JSON shape, not on where the key sits', () 
   appendUser(session, longText('u1', 1))
   // Nested one level down and pretty-printed with other keys first: both are
   // serialized results the host can legitimately emit, and the gate must catch
-  // them (round-4 Q5 — a gate that requires the key right after the brace is
+  // them (a review pass — a gate that requires the key right after the brace is
   // brittle). Documenting the key is still not a spill.
   appendToolCall(session, longText('a1', 3), 'e1')
   appendToolResult(session, JSON.stringify({ ok: true, result: { spillPath: '/tmp/nested.log' } }), 'e1')
@@ -118,7 +118,7 @@ test('the range table marks spilled rows and says they are re-readable', () => {
   assert.match(table, /bytes on a FILE/, 'the footer states why the mark matters (M-3 wording)')
 })
 
-// Round-11 review Q3: a decorated wrapper (the pre-0.2.0 host shape) carries an UPPERCASE S
+// a review pass: a decorated wrapper (the pre-0.2.0 host shape) carries an UPPERCASE S
 // in stdoutSpillPath/stderrSpillPath, and its stdout value can itself contain braces — the
 // delimited slice used to stop at that inner `}`, so the parse failed AND the fallback
 // searched a substring that no longer held the key. Both read as "no spill" on a real spill.
@@ -143,19 +143,19 @@ test('an undelimited wrapper and a decorated header quoting the key claim nothin
   appendUser(session, longText('u1', 1))
   appendToolCall(session, longText('a2', 3), 'c1')
   // Truncated with NO closing brace at all: an undelimited wrapper cannot prove the bytes went
-  // to a file, and a false mark makes the model fold real in-context bytes (round-10 S3). A
+  // to a file, and a false mark makes the model fold real in-context bytes (an earlier pass S3). A
   // missed mark costs one row marker; a false mark costs the content.
   appendToolResult(session, 'Command exited 1\n{"stdoutSpillPath":"/tmp/dsh-job-cut/stdout.log"', 'c1')
   appendToolCall(session, longText('a3', 4), 'c2')
   // `[stderr]` is a decorated header, not an array document (`[{`): prose after it that merely
-  // QUOTES the key must not mark the row (round-11 review Q3.2).
+  // QUOTES the key must not mark the row (a review pass.2).
   appendToolResult(session, '[stderr]\nDocs note that "stdoutSpillPath": "/tmp/quoted-only.log" names a file; nothing was spilled here.', 'c2')
   const results = session.snapshotEvents().filter((event) => event.type === 'tool/result')
   assert.deepEqual(spillPathsOfEvent(results[0]!), [], 'an undelimited wrapper claims nothing — the conservative side is the safe side')
   assert.deepEqual(spillPathsOfEvent(results[1]!), [], 'a [word] header plus quoted prose is not an array document')
 })
 
-// ── round-15 review Q1/Q2: the host writes spills as PROSE on its hottest tools ────
+// ── a review pass: the host writes spills as PROSE on its hottest tools ────
 // The tail SHAPE of two live bash results (each a 3 MB stdout), measured 2026-11-15: BOTH
 // sentences, no JSON key at all, so the key probe alone marked zero rows. The names below are
 // SYNTHETIC — the same shape the host writes (`dsh-subprocess-<6 chars>`, `dsh-spill-<6 chars>`, a
@@ -187,7 +187,7 @@ test('the host prose notice marks a real spill on both of its forms', () => {
 })
 
 test('a GLOB or a parenthesis inside a real spill directory is not a spill either', () => {
-  // Round-17 review Q6: when `]` joined the character classes, `)` and `*` were dropped from the
+  // a review pass: when `]` joined the character classes, `)` and `*` were dropped from the
   // last segment, so `/tmp/dsh-spill-123/glob-*.txt` inside a real notice marked the row. A host
   // spill file name never contains `*` or `)`, and neither does any path it can print — a name with
   // them is a user glob or a shell artifact, so it must not promise bytes that were never written.
@@ -210,7 +210,7 @@ test('a GLOB or a parenthesis inside a real spill directory is not a spill eithe
 
 test('prose that only QUOTES the notice, or names no spill directory, is not a spill', () => {
   // grep over dsh-tool-bash/lib/index.js and dsh-spill-policy/lib/index.js prints the SOURCE:
-  // template placeholders and prose, never a concrete spill path (round-15 MISSED 2).
+  // template placeholders and prose, never a concrete spill path (an earlier pass MISSED 2).
   const quoted = toolResults(oneResult('spill-quote', 'index.js:144: `\n[output truncated; full output: ${spillPath}]`\nindex.js:9: LOCATION = " Full formatted result stored at: "'))
   const outside = toolResults(oneResult('spill-outside', '(Omitted 12 bytes. Full formatted result stored at: /tmp/whatever/plain.txt. Use read)'))
   const globbed = toolResults(oneResult('spill-glob', '[output truncated; full output: /tmp/dsh-spill-…/glob-star.txt]'))
@@ -238,15 +238,15 @@ test('the plural spillPaths array is read structurally and from truncated JSON',
   appendToolCall(session, longText('a4', 4), 'j3')
   appendToolResult(session, '{"note": "spillPaths is a key in the payload, no file was written"}', 'j3')
   const results = toolResults(session)
-  assert.deepEqual(spillPathsOfEvent(results[0]!), ['/tmp/dsh-job-p/spill.log', '/tmp/dsh-job-p/stderr.log'], 'array elements are paths the parent key vouches for (round-15 Q2)')
+  assert.deepEqual(spillPathsOfEvent(results[0]!), ['/tmp/dsh-job-p/spill.log', '/tmp/dsh-job-p/stderr.log'], 'array elements are paths the parent key vouches for (a review pass)')
   assert.deepEqual(spillPathsOfEvent(results[1]!), ['/tmp/dsh-job-q/out.log'], 'truncated JSON: the array scan still finds the element')
   assert.deepEqual(spillPathsOfEvent(results[2]!), [], 'prose naming the plural key inside an object is still not a spill')
 })
 
-// ── round-16 review Q3: the prose gate's three edges ─────────────────────────────
+// ── a review pass: the prose gate's three edges ─────────────────────────────
 test('a prose notice inside a JSON string field is still found after parsing', () => {
   // The host escapes newlines inside a string field, so the notice only becomes matchable
-  // AFTER JSON.parse; the recursive call must keep the tool-result flag (round-16 Q3.1).
+  // AFTER JSON.parse; the recursive call must keep the tool-result flag (a review pass.1).
   const body = JSON.stringify({ kind: 'foreground', output: 'line a\nline b\n[output truncated; full output: /tmp/dsh-subprocess-QQ/dsh-subprocess-9-1-abc-stdout.log]' })
   const results = toolResults(oneResult('spill-json-prose', body))
   assert.deepEqual(
@@ -258,12 +258,12 @@ test('a prose notice inside a JSON string field is still found after parsing', (
 
 test('a path followed immediately by another bracketed marker stops at the first bracket', () => {
   const results = toolResults(oneResult('spill-bracket', '[output truncated; full output: /tmp/dsh-spill-ZZ/session-q/6a1f8d3c0b47-bash.txt][stderr] tail lines'))
-  assert.deepEqual(spillPathsOfEvent(results[0]!), ['/tmp/dsh-spill-ZZ/session-q/6a1f8d3c0b47-bash.txt'], 'the greedy class must not eat the `]` of the next marker (round-16 Q3.2)')
+  assert.deepEqual(spillPathsOfEvent(results[0]!), ['/tmp/dsh-spill-ZZ/session-q/6a1f8d3c0b47-bash.txt'], 'the greedy class must not eat the `]` of the next marker (a review pass.2)')
 })
 
 test('a large tool result with no spill marker costs the scan nothing and marks nothing', () => {
   const filler = 'processing line\n'.repeat(40_000)
   assert.ok(!filler.includes('/dsh-'), 'fixture has no spill directory substring')
   const results = toolResults(oneResult('spill-noop', filler))
-  assert.deepEqual(spillPathsOfEvent(results[0]!), [], 'the `/dsh-` substring gate skips the regex scans (round-16 Q3.3)')
+  assert.deepEqual(spillPathsOfEvent(results[0]!), [], 'the `/dsh-` substring gate skips the regex scans (a review pass.3)')
 })

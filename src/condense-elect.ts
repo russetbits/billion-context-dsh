@@ -1,69 +1,21 @@
-/** Condense ELECTION: geometry, ONE capacity gate, pick/miss + refusal assembly. */
-
 /**
- * M3 — the three model tools: compress / recall / acp_status, registered
- * through `ctx.tools` (defineTool).
+ * Condense ELECTION: foldable geometry, the working-set floor gate, the pick and
+ * the refusal wording that names which gate fired.
  *
- * compress is the heart of ACP: the model writes the summary and the tool
- * lands it as a durable surface replacement (no second LLM summarization
- * call). recall is the ONE way back into the log — either a SEARCH over the
- * block summaries, the shadowed originals and the still-visible surface
- * (`query`), or a READ of original bytes (`blockId` / `seq`); the two forms
- * are mutually exclusive, so the model face carries one schema instead of two.
- * acp_status reports the block ledger and pressure.
- * @module billion-context-dsh/tools
+ * Engine-picked folds must never cross the walls a model-driven fold may cross
+ * (active user turn, instruction row, skill catalog), so the wall rules live
+ * here rather than in the tool surface.
  */
 
-import { defineTool, ToolArgsError, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { buildStatusReport, defaultCountTokens, searchBlocks, type CompressionCore, type MessageRole, type SearchDoc } from './kernel/index.ts'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { AcpStateStore } from './state.ts'
-import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
-import { resolveTokenCount } from './nudge.ts'
-import { routeFor, type AcpWindow } from './window.ts'
-import {
-  AlreadyCompressedRangeError,
-  buildCompressibleSeqRanges,
-  blockIdOfKernelRef,
-  blockRefForSummarySeq,
-  belowWorkingSetFloor,
-  MIN_CONDENSE_SPAN_TOKENS,
-  blockRegistry,
-  compactionIdsOfKernelBlocks,
-  expandShadowedSeqs,
-  guardedSurfaceSeqsOf,
-  reinjectAllowanceOf,
-  type KernelRangeView,
-  type SeqCompressibleRange,
-  isExactSurfaceSpan,
-  rebuildBlockLedger,
-  resolveSurfaceRange,
-  runCompactionTransaction,
-  liveCheckpointCarriersInSpan,
-  shadowedSeqsOf,
-  stripOrphanedSurfaceToolMessages,
-  summarySeqOfKernelBlock,
-  openToolCallIds,
-  protectedSurfaceSeqs,
-  sliceDecompressPage,
-  surfaceSuffixTokens,
-  surfaceSummary,
-  DEFAULT_DECOMPRESS_PAGE,
-  DEFAULT_DECOMPRESS_PAGE_CHARS,
-  foldSpanPricing,
-  type FoldPricing,
-  type ResolvedSurfaceRange,
-} from './region.ts'
-import { allLogMessages, attachmentsOfEvent, buildToolCallIndex, classifySurfaceEvent, eventsToCoreMessages, extractEventText, isAgentInstructionsRow, isCheckpointNode, isRealUserTurn, isSkillCatalogRow, surfaceEventsOf, toolCallsOf, withSummaryFramePrefix } from './messages.ts'
-import { shadowedTokensViaMeter } from './host-tokens.ts'
-import { lastRequestInput, peakRequestInput, providerUsage, recordCompressCost, totalRequestInput } from './usage.ts'
-import { eventAtOf, sessionEventsOf } from './session-events.ts'
-import { DEFAULT_PROMPTS, DEFAULT_RESOLVED, DEFAULT_TOOL_PARAM_TEXTS, type ResolvedPrompts } from './prompts.ts'
-import { callHint, type ResolvedCallStyle } from './ptc.ts'
-import type { SettingsCommandSurface } from './settings.ts'
-import type { PresetName } from './presets.ts'
-import { condenseNoCandidateReason, MAX_NOTE_WEIGHT_RATIO, TYPICAL_HANDOFF_NOTE_TOKENS, FORCED_BATCH_MIN_ADVANTAGE, noteWeightRatio } from './condense-note.ts'
+import { type CompressionCore } from './kernel/index.ts'
+
+import type { Session } from '@deepseek-ai/dsh-session'
+
+import { buildCompressibleSeqRanges, belowSurfaceFloor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, guardedSurfaceSeqsOf, reinjectForSpans, reinjectWithin, type KernelRangeView, type SeqCompressibleRange, resolveSurfaceRange, protectedSurfaceSeqs, surfaceSuffixTokens, workingSetSuffixTokens, workingSetTokensInSpan, type FoldPricing } from './region.ts'
+
+import { billedRatioOf, caliberLabelOf } from './usage.ts'
+
+import { condenseNoCandidateReason, MAX_NOTE_WEIGHT_RATIO, TYPICAL_HANDOFF_NOTE_TOKENS, FORCED_BATCH_MIN_ADVANTAGE } from './condense-note.ts'
 
 export interface CondenseSpan {
   readonly start: number
@@ -85,6 +37,14 @@ export interface CondensePick {
   /** Note tokens that stay resident after the fold — one note per submitted range. */
   readonly noteTokens: number
   readonly keptTokens: number
+  /**
+   * Working-set (REAL, non-injected) tokens remaining after this fold — the figure
+   * the floor is judged against (a review pass). `keptTokens` stays the CAPACITY
+   * figure: injected rows and the note occupy every later request too.
+   */
+  readonly workingSetTokens: number
+  /** The non-injected surface total this pick's floor was judged against. */
+  readonly workingSetTotal: number
   readonly floorTokens: number
   readonly belowFloor: boolean
   /**
@@ -155,6 +115,9 @@ export interface CondenseMiss {
     readonly end: number
     readonly tokens: number
     readonly keptTokens: number
+    /** REAL tokens left by the closest shape — the quantity the floor gate failed on. */
+    readonly workingSetTokens: number
+    readonly workingSetTotal: number
     readonly floorTokens: number
     readonly foldCostTokens: number
     readonly paybackRequests: number
@@ -203,8 +166,8 @@ export function condenseNoteBudget(tokens: number): number {
  * and all three scale with the range count, not with how much the fold removes.
  *
  * WHY SO FEW RANGES — this is the load-bearing fact of the whole design:
- * `applyCompression` creates ONE BLOCK PER RANGE (`applySingleRange`,
- * node_modules/acp-kernel/dist/index.js), so submitting one range per block and
+ * `applyCompression` creates ONE BLOCK PER RANGE (`applySingleRange` in
+ * `src/kernel/compress.ts`), so submitting one range per block and
  * one per gap would turn a 50-block session into 95 blocks AND copy the single
  * model-written note 95 times (~85K resident tokens). The fold would cost more
  * than it saves. ONE range distilling every carrier collapses 50 blocks into 1.
@@ -336,6 +299,21 @@ export function pickCondenseSpan(
   // "white fold" risk). Payback stays COMPUTED for display, never compared.
   const suffix = surfaceSuffixTokens(session)
   const surfaceTotal = suffix[0] ?? 0
+  // a review pass: two calibers. `surfaceTotal`/`keptTokens` are the CAPACITY view
+  // (every row, injected ones and the note included — that is what a later request
+  // carries). The FLOOR compares against the working set: only rows the classifier
+  // calls `real`, so an injected catalog cannot satisfy the floor while the real
+  // context gets folded away.
+  const wsSuffix = workingSetSuffixTokens(session)
+  const wsTotal = wsSuffix[0] ?? 0
+  const workingSetAfter = (from: number, to: number): number =>
+    Math.max(0, wsTotal - Math.max(0, (wsSuffix[from] ?? 0) - (wsSuffix[to + 1] ?? 0)))
+  /** Working set left by a MULTI-SPAN batch: every span's real bytes are removed. */
+  const workingSetAfterSpans = (spans: readonly CondenseSpan[]): number => {
+    let removed = 0
+    for (const span of spans) removed += workingSetTokensInSpan(session, span.start, span.end)
+    return Math.max(0, wsTotal - removed)
+  }
   const indexOfSeq = new Map<number, number>()
   for (let index = 0; index < nodes.length; index += 1) indexOfSeq.set(nodes[index]!, index)
   const nodeTokens = (index: number): number => Math.max(0, (suffix[index] ?? 0) - (suffix[index + 1] ?? 0))
@@ -409,6 +387,20 @@ export function pickCondenseSpan(
     return low < wallPositions.length ? wallPositions[low]! : Number.POSITIVE_INFINITY
   }
   const blockedItem = (item: CondenseTimelineItem): boolean => guarded.has(item.start) || guarded.has(item.end)
+  /**
+   * What the host puts back when a candidate span covers the injected row it treats as
+   * current (instruction baseline / skill catalog). Every geometry below charges it on
+   * BOTH sides of the trade: it lands inside the one-time re-prefill and it is not a
+   * saving, so the capacity gate must see the kept size WITH it and the cost column must
+   * carry it (an earlier pass P1 — the candidate geometry used to price the bare suffix, while
+   * the elected pick added the allowance, so the gate and the verdict disagreed).
+   */
+  const reinjectOf = (startSeq: number, endSeq: number): number => {
+    const from = indexOfSeq.get(startSeq)
+    const to = indexOfSeq.get(endSeq)
+    if (from === undefined || to === undefined || to < from) return 0
+    return reinjectWithin(session, from, to)
+  }
 
   interface Geometry {
     readonly startSeq: number
@@ -424,6 +416,8 @@ export function pickCondenseSpan(
     readonly tokens: number
     readonly noteTokens: number
     readonly keptTokens: number
+    /** REAL tokens still on the surface after this shape folds (the floor's quantity). */
+    readonly workingSet: number
     readonly foldCostTokens: number
     /** Timeline item span, or -1 for a span CUT inside the first range. */
     readonly firstItem: number
@@ -437,10 +431,16 @@ export function pickCondenseSpan(
     capacity: boolean
   } => ({
     // Two capacity conditions in one gate: the stretch must be able to CARRY a handoff
-    // note at all (the stored-weight cap would reject a smaller one at write time),
-    // and folding it must leave the working set above the floor.
+    // note at all (the stored-weight cap would reject a smaller one at write time), and
+    // the fold must leave the whole visible surface above the floor. The floor compares
+    // the CAPACITY figure (`keptTokens` — kept rows, the host's re-injected copy, and
+    // the note this fold writes back), which is the same quantity the range rows and the
+    // fold plan are priced with: judging the floor on `real` rows only let a surface made
+    // almost entirely of summaries and injected copies pass, which made the
+    // cross-barrier distillation — the most expensive rewrite point on the surface — the
+    // only shape ever available (2026-11-29 ruling).
     capacity: tokens >= MIN_CONDENSE_SPAN_TOKENS
-      && !belowWorkingSetFloor(surfaceTotal, keptTokens, floorTokens),
+      && !belowSurfaceFloor(surfaceTotal, keptTokens, floorTokens),
     // Payback period, derived from the geometry alone (no session-length forecast):
     // the re-prefill is paid ONCE and the saving applies to every later request, so
     // the fold starts paying for itself after `cost / saving` requests. Compared as a
@@ -454,15 +454,6 @@ export function pickCondenseSpan(
   const prefixStart = items.find((item) => !blockedItem(item))?.start
   const cumulative: number[] = [0]
   for (const item of items) cumulative.push(cumulative[cumulative.length - 1]! + item.tokens)
-  const spanCountOf = (from: number, to: number): number => {
-    let lastCarrier = -1
-    for (let index = from; index <= to; index += 1) if (items[index]!.block !== null) lastCarrier = index
-    if (lastCarrier < 0) return 1
-    // A gap AFTER the last carrier cannot join the main range (its terminal arm must
-    // stay a block ref), so it becomes its own span — exactly what condenseRangesOf
-    // does, and the note budget must match it.
-    return lastCarrier === to ? 1 : 2
-  }
   const geometries: Geometry[] = []
   for (let first = 0; first < items.length; first += 1) {
     const head = items[first]!
@@ -474,11 +465,14 @@ export function pickCondenseSpan(
       // The run may not reach or cross a wall.
       if (tail.index >= limit) break
       const tokens = cumulative[last + 1]! - cumulative[first]!
-      const spanCount = spanCountOf(first, last)
       const noteTokens = condenseNoteBudget(tokens)
-      const keptTokens = Math.max(0, surfaceTotal - tokens - noteTokens)
+      const reinjectTokens = reinjectOf(head.start, tail.end)
+      // CAPACITY caliber: what a later request still carries — kept rows, the
+      // host's re-injected copy, and the note this fold adds back.
+      const keptTokens = Math.max(0, surfaceTotal - tokens + reinjectTokens + noteTokens)
+      const startIndex = indexOfSeq.get(head.start) ?? head.index
       const endIndex = indexOfSeq.get(tail.end) ?? tail.index
-      const foldCostTokens = suffix[endIndex + 1] ?? 0
+      const foldCostTokens = (suffix[endIndex + 1] ?? 0) + reinjectTokens
       const gates = gatesOf(tokens, keptTokens)
       geometries.push({
         startSeq: head.start,
@@ -487,6 +481,7 @@ export function pickCondenseSpan(
         tokens,
         noteTokens,
         keptTokens,
+        workingSet: workingSetAfter(startIndex, endIndex),
         foldCostTokens,
         firstItem: first,
         lastItem: last,
@@ -515,6 +510,8 @@ export function pickCondenseSpan(
       try {
         resolved = resolveSurfaceRange(session, head.start, endSeq)
       } catch {
+        // No balanced+anchorable span ends here (rule 4) — this candidate simply
+        // does not exist; the loop moves on to the next end edge.
         continue
       }
       const from = indexOfSeq.get(resolved.start)
@@ -522,8 +519,10 @@ export function pickCondenseSpan(
       if (from === undefined || to === undefined || to < from) continue
       const tokens = Math.max(0, (suffix[from] ?? 0) - (suffix[to + 1] ?? 0))
       const noteTokens = condenseNoteBudget(tokens)
-      const keptTokens = Math.max(0, surfaceTotal - tokens - noteTokens)
-      const foldCostTokens = suffix[to + 1] ?? 0
+      const reinjectTokens = reinjectWithin(session, from, to)
+      const keptTokens = Math.max(0, surfaceTotal - tokens + reinjectTokens + noteTokens)
+      const workingSet = workingSetAfter(from, to)
+      const foldCostTokens = (suffix[to + 1] ?? 0) + reinjectTokens
       const gates = gatesOf(tokens, keptTokens)
       if (failedOf(gates).length > 0) continue
       // Keep growing: the LARGEST cut that still passes the capacity gate is the one
@@ -538,6 +537,7 @@ export function pickCondenseSpan(
         tokens,
         noteTokens,
         keptTokens,
+        workingSet,
         foldCostTokens,
         firstItem: -1,
         lastItem: -1,
@@ -575,35 +575,69 @@ export function pickCondenseSpan(
     // block into itself would only lose its originals for no gain.
     if (carriers.length < 2) return undefined
     const lastCarrier = carriers[carriers.length - 1]!
-    const first = items.findIndex((item) => !blockedItem(item))
-    if (first < 0 || lastCarrier.index <= first) return undefined
-    // The run may not cross a wall (a real user turn, a current instruction copy, the
-    // active turn) — nothing here may fold those.
-    if (firstWallAfter(items[first]!.index) <= items[lastCarrier.index]!.index) return undefined
-    const slice = items.slice(first, lastCarrier.index + 1)
-    const spans = condenseRangesOf(slice)
-    if (spans.length === 0 || spans[spans.length - 1]!.endBlock === null) return undefined
-    const folded = spans.reduce((total, span) => total + span.tokens, 0)
-    const noteTokens = condenseNoteBudget(folded)
-    const keptTokens = Math.max(0, surfaceTotal - folded - noteTokens)
-    const endSeq = spans[spans.length - 1]!.end
-    const endIndex = indexOfSeq.get(endSeq)
-    const foldCostTokens = endIndex === undefined ? 0 : (suffix[endIndex + 1] ?? 0)
-    return {
-      geometry: {
-        startSeq: spans[0]!.start,
-        endSeq,
-        isPrefix: spans[0]!.start === prefixStart,
-        tokens: folded,
-        noteTokens,
-        keptTokens,
-        foldCostTokens,
-        firstItem: first,
-        lastItem: lastCarrier.index,
-        failed: [],
-      },
-      spans,
+    // Every unblocked row before the last carrier is a candidate rewrite point. The
+    // durable replace lands at the FIRST span's start, so everything from there to the
+    // last span's end — including the gap rows this shape deliberately keeps visible —
+    // is re-prefilled once. Always taking the oldest eligible row is what made this
+    // fallback the most expensive fold on the surface (measured 2026-11-29: ~13,416t
+    // reclaimed against ~127,253t of cold prefill on the next request). Scan from the
+    // NEWEST eligible start and keep the cheapest legal candidate. A wall anywhere in
+    // [start, lastCarrier] also bars every earlier start, so the first wall hit ends
+    // the scan; a start that needs more carriers than the slice holds just walks back.
+    const candidates: { geometry: Geometry; spans: CondenseSpan[] }[] = []
+    // The candidate rewrite point is a CARRIER, not any row: `condenseRangesOf` starts
+    // its span at the carrier it distils, so walking plain rows backwards would move
+    // nothing while pretending to. Each carrier from the second-to-last backwards gives
+    // a strictly later rewrite point, and a wall inside [start, lastCarrier] bars every
+    // earlier carrier too — hence the break.
+    for (let carrierIndex = carriers.length - 2; carrierIndex >= 0; carrierIndex -= 1) {
+      const startItem = carriers[carrierIndex]!
+      if (firstWallAfter(startItem.index) <= lastCarrier.index) break
+      const slice = items.slice(startItem.index, lastCarrier.index + 1)
+      const spans = condenseRangesOf(slice)
+      if (spans.length === 0 || spans[spans.length - 1]!.endBlock === null) continue
+      const folded = spans.reduce((total, span) => total + span.tokens, 0)
+      if (folded < MIN_CONDENSE_SPAN_TOKENS) continue
+      const noteTokens = condenseNoteBudget(folded)
+      const endSeq = spans[spans.length - 1]!.end
+      const reinjectTokens = reinjectOf(spans[0]!.start, endSeq)
+      const keptTokens = Math.max(0, surfaceTotal - folded + reinjectTokens + noteTokens)
+      const workingSet = workingSetAfterSpans(spans)
+      // The rewrite point is the FIRST span's start, not the last span's end. `suffix[endIndex + 1]`
+      // equals the real price only when the folded bytes are contiguous (true for one plain
+      // run, where start − tokens == end + 1); for a distillation it under-reads the rows it
+      // never folded.
+      const costStartIndex = indexOfSeq.get(spans[0]!.start)
+      const foldCostTokens = costStartIndex === undefined
+        ? 0
+        : Math.max(0, (suffix[costStartIndex] ?? 0) - folded + noteTokens) + reinjectTokens
+      candidates.push({
+        geometry: {
+          startSeq: spans[0]!.start,
+          endSeq,
+          isPrefix: spans[0]!.start === prefixStart,
+          tokens: folded,
+          noteTokens,
+          keptTokens,
+          workingSet,
+          foldCostTokens,
+          firstItem: startItem.index,
+          lastItem: lastCarrier.index,
+          failed: [],
+        },
+        spans,
+      })
     }
+    // Same order as the normal election: cheapest per reclaimed token first (payback is a
+    // SORT KEY, never a gate — M-3), then the larger reclaim. A later rewrite point is
+    // cheaper to re-prefill but reclaims less, so the ratio, not the absolute cost, is
+    // what decides: taking the newest carrier on a surface with a huge tail would fold
+    // almost nothing while paying almost the same re-prefill. Candidates below the
+    // note-carrying minimum are skipped above — a distill note that small is refused
+    // downstream, so the model would pay the note rewrite for nothing.
+    const chosen = candidates.sort((a, b) =>
+      paybackOf(a.geometry) - paybackOf(b.geometry) || b.geometry.tokens - a.geometry.tokens)[0]
+    return chosen
   }
 
   /**
@@ -663,11 +697,13 @@ export function pickCondenseSpan(
     const folded = spans.reduce((total, span) => total + span.tokens, 0)
     if (folded <= 0) return undefined
     const noteTokens = condenseNoteBudget(folded)
-    const keptTokens = Math.max(0, surfaceTotal - folded - noteTokens)
+    const batchReinject = reinjectOf(spans[0]!.start, spans[spans.length - 1]!.end)
+    const keptTokens = Math.max(0, surfaceTotal - folded + batchReinject + noteTokens)
+    const workingSet = workingSetAfterSpans(spans)
     // Batch merge price (measured 2026-11-27, probe-batch fixture): a multi-span
     // batch's durable replace rewrites the surface at the EARLIEST span's start
     // edge, so the one re-prefill is everything after that edge minus what the
-    // fold removes — `suffix[firstStartIdx] - folded`. The single-span identity
+    // fold removes — `suffix[firstStartIndex] - folded`. The single-span identity
     // (`suffix[endIndex + 1]`) holds because startIdx - tokens = endIndex+1 for a
     // contiguous span; multi-span batches were under-quoted by the kept rows
     // (walls, guarded rows) sitting between the spans.
@@ -676,7 +712,7 @@ export function pickCondenseSpan(
     // suffix entry the re-prefill price is UNKNOWN, not zero — a 0 would let the
     // candidate pass the payback and cost gates on a number the engine never priced.
     if (firstStartIndex === undefined) return undefined
-    const foldCostTokens = Math.max(0, (suffix[firstStartIndex] ?? 0) - folded)
+    const foldCostTokens = Math.max(0, (suffix[firstStartIndex] ?? 0) - folded) + batchReinject
     return {
       geometry: {
         startSeq: spans[0]!.start,
@@ -685,6 +721,7 @@ export function pickCondenseSpan(
         tokens: folded,
         noteTokens,
         keptTokens,
+        workingSet,
         foldCostTokens,
         firstItem: first,
         // The batch covers the LAST RUN's tail, not the whole item array (F6,
@@ -848,6 +885,9 @@ export function pickCondenseSpan(
             payback,
             eligibleRangeCount: ranges.length,
             guardedRowCount: guarded.size,
+            // an earlier pass G9: the refusal prints the SAME caliber the rows next to it
+            // print, so a floor and a run size are comparable in one sentence.
+            caliber: { ratio: billedRatioOf(session), label: caliberLabelOf(session) },
           }),
       candidates: ranges.slice(0, 6),
       ...(nearest === undefined || payback === null
@@ -858,6 +898,8 @@ export function pickCondenseSpan(
               end: nearest.endSeq,
               tokens: nearest.tokens,
               keptTokens: nearest.keptTokens,
+              workingSetTokens: nearest.workingSet,
+              workingSetTotal: wsTotal,
               floorTokens,
               foldCostTokens: nearest.foldCostTokens,
               paybackRequests: payback,
@@ -915,29 +957,37 @@ export function pickCondenseSpan(
     ? 'distill'
     : chosenKind
   const folded = spans.reduce((total, span) => total + span.tokens, 0)
-  // The host re-injects a baseline instruction copy and a skill catalog whenever
-  // the fold removes the row it considers current (see `reinjectAllowanceOf`).
-  // Those bytes land AFTER the rewrite point, so they are re-prefilled once AND
-  // stay resident: charging them to `folded` is what made the live quote read
-  // 71,244t saved / 49,341t cost while the next request billed 116,731 uncached.
-  const reinjectTokens = reinjectAllowanceOf(session, spans.flatMap((span) => {
+  // The host re-injects one copy per IDENTITY whenever a span removes the copy it
+  // considers current (see `reinjectForSpans`). Those bytes land AFTER the rewrite point,
+  // so they are re-prefilled once AND stay resident: charging them to `folded` is what
+  // made the live quote read 71,244t saved / 49,341t cost while the next request billed
+  // 116,731 uncached.
+  const reinjectTokens = reinjectForSpans(session, spans.reduce<Array<{ fromIndex: number; toIndex: number }>>((acc, span) => {
     const fromIndex = indexOfSeq.get(span.start)
     const toIndex = indexOfSeq.get(span.end)
-    return fromIndex === undefined || toIndex === undefined ? [] : nodes.slice(fromIndex, toIndex + 1)
-  }))
+    if (fromIndex === undefined || toIndex === undefined) return acc
+    acc.push({ fromIndex, toIndex })
+    return acc
+  }, []))
   const noteTokens = condenseNoteBudget(folded)
-  const kept = Math.max(0, surfaceTotal - folded + reinjectTokens - noteTokens)
+  // CAPACITY caliber (what a later request carries): kept rows + the host's re-injected
+  // copies + the note this fold writes back. The FLOOR is judged against `workingSet`
+  // instead — real conversation only (a review pass).
+  const kept = Math.max(0, surfaceTotal - folded + reinjectTokens + noteTokens)
+  const workingSet = workingSetAfterSpans(spans)
   // Batch merge price (measured 2026-11-27, probe-batch fixture): the durable
   // replace of a MULTI-span batch rewrites the surface at the EARLIEST span's
   // start edge (the checkpoint node of the first range lands there), so the
   // one re-prefill is everything after that edge minus what the fold removes:
-  // `suffix[firstStartIdx] - folded`. For a single contiguous span this reduces
+  // `suffix[firstStartIndex] - folded`. For a single contiguous span this reduces
   // exactly to the old `suffix[endIndex + 1]` (startIdx - tokens = endIndex+1),
   // which is why single-row pricing was never wrong — only batches were, by the
   // kept rows (barriers, guarded walls) sitting BETWEEN the spans.
   const firstStartIndex = indexOfSeq.get(spans[0]!.start)
+  // The geometry's own cost already carries its reinject allowance (an earlier pass P1), so the
+  // unknown-start branch must NOT add the pick-level allowance a second time.
   const foldCostTokens = firstStartIndex === undefined
-    ? chosen.foldCostTokens + reinjectTokens
+    ? chosen.foldCostTokens
     : Math.max(0, (suffix[firstStartIndex] ?? 0) - folded) + reinjectTokens
   const gates = gatesOf(folded, kept)
   return {
@@ -945,8 +995,10 @@ export function pickCondenseSpan(
     tokens: folded,
     noteTokens,
     keptTokens: kept,
+    workingSetTokens: workingSet,
+    workingSetTotal: wsTotal,
     floorTokens,
-    belowFloor: belowWorkingSetFloor(surfaceTotal, kept, floorTokens),
+    belowFloor: belowSurfaceFloor(surfaceTotal, kept, floorTokens),
     aboveFloorAvailable: passing.length > 0,
     guardedRowCount: guarded.size,
     eligibleRangeCount: ranges.length,

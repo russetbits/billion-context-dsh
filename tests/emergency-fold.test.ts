@@ -16,7 +16,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { createCore, type CompressionCore, type NudgeDecision } from '../src/kernel/index.ts'
 import AcpCompactionEngine, { resolveAcpConfig } from '../src/index.ts'
-import { buildNudge, emergencyActionRider } from '../src/nudge.ts'
+import { buildNudge, EMERGENCY_ACTION_RIDER_NATIVE } from '../src/nudge.ts'
+import { ptcText } from '../src/ptc.ts'
 import { rebuildBlockLedger } from '../src/region.ts'
 import { eventsToCoreMessages, surfaceEventsOf, SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
@@ -64,18 +65,24 @@ function compactionSummaryCount(session: Session): number {
 
 // ── layer 1: the hard nudge rider ────────────────────────────────────────────
 
-const NUDGE_ENV_BASE = {
-  kernel: createCore({}) as CompressionCore,
-  store: new AcpStateStore(),
-  // Tests here exercise rider copy and thresholds, not fold pricing: an 8K
-  // window would clamp the working-set floor to its minimum and starve the
-  // range table the emergency example needs.
-  foldFloorPct: 0,
+// A FRESH store per test: buildTextSession defaults to the id 'test-session', so a shared
+// store would carry one test's pacing record into the next — with a record-based gate that
+// is not a nuisance but a different decision (a second test at the same size would read
+// Δ=0 and stay silent).
+function nudgeBase() {
+  return {
+    kernel: createCore({}) as CompressionCore,
+    store: new AcpStateStore(),
+    // Tests here exercise rider copy and thresholds, not fold pricing: an 8K
+    // window would clamp the working-set floor to its minimum and starve the
+    // range table the emergency example needs.
+    foldFloorPct: 0,
+  }
 }
 
 test('D: the emergency nudge carries the ACTION REQUIRED rider (snapshot assertion)', () => {
   // 12 messages ≈ 12.4K of a 13000 window ≈ 95% — above the 85% emergency line.
-  const env = { ...NUDGE_ENV_BASE, modelContextLimit: 13000 }
+  const env = { ...nudgeBase(), modelContextLimit: 13000 }
   const session = buildTextSession(12)
   const outcome = buildNudge(fakeAgent(session, new Context()), env, new Map<string, NudgeGate>(), new Map())
   assert.ok(outcome !== null, 'a nudge is produced at 90% pressure')
@@ -89,7 +96,7 @@ test('D: the emergency nudge carries the ACTION REQUIRED rider (snapshot asserti
 
 test('D: the non-emergency nudge does NOT carry the action rider', () => {
   // 12 messages ≈ 12.4K of a 15000 window ≈ 83% — hard tier, below emergency.
-  const env = { ...NUDGE_ENV_BASE, modelContextLimit: 15000 }
+  const env = { ...nudgeBase(), modelContextLimit: 15000 }
   const session = buildTextSession(12)
   const outcome = buildNudge(fakeAgent(session, new Context()), env, new Map<string, NudgeGate>(), new Map())
   assert.ok(outcome !== null, 'a nudge is produced at 83% pressure')
@@ -98,9 +105,11 @@ test('D: the non-emergency nudge does NOT carry the action rider', () => {
   assert.doesNotMatch(text, /ACTION REQUIRED THIS STEP/, 'advisory tiers stay advisory')
 })
 
-test('D: the PTC rider names the run_code call shape', () => {
-  assert.match(emergencyActionRider('ptc'), /await tools\.compress\(\{ condense: \{ summary \} \}\) from inside `run_code`/)
-  assert.doesNotMatch(emergencyActionRider('native'), /await tools\./)
+test('D: the emergency rider names the run_code call shape in a PTC session', () => {
+  // buildNudgeText emits EMERGENCY_ACTION_RIDER_NATIVE through ptcText, so this is the
+  // live render path for both conventions — not a hand-written PTC copy that nothing reads.
+  assert.match(ptcText(EMERGENCY_ACTION_RIDER_NATIVE, 'ptc'), /Call await tools\.compress\(\{ condense: \{ summary \} \}\)/)
+  assert.doesNotMatch(EMERGENCY_ACTION_RIDER_NATIVE, /await tools\./, 'the native copy must not carry the SDK call shape')
 })
 
 // ── layer 2/3: the no-action degrade fold ────────────────────────────────────

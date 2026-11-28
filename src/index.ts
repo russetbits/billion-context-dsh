@@ -50,6 +50,7 @@ import { buildNudge, EMERGENCY_NUDGE_MAX_PER_TURN, meterMediaPriceResolver, reso
 import { ACP_SYSTEM_PROMPT_ORDER } from './system-prompt.ts'
 import { applyTextOverrides, renderSystemPrompt, resolvePrompts, textOverrideWarningLines, type AcpPrompts, type ResolvedPrompts, type TextOverrides } from './prompts.ts'
 import { DEFAULT_CONTEXT_WINDOW, probeModelWindow, projectedContextWindow, routeFor, type AcpWindow } from './window.ts'
+import { hostPressureCeiling, hostPressureDiag, hostPressureFacts, hostPressureFor, liveRequestMaxTokens, type HostPressureMode } from './host-pressure.ts'
 import {
   buildCompressibleSeqRanges,
   deferCompressPairHide,
@@ -77,6 +78,8 @@ import { foldPricingFor, kernelConfigFor } from './config.ts'
 import {
   DEFAULT_OVERFLOW_INFLATION,
   lastRequestUsage,
+  lastRequestBreakdown,
+  recordFoldOutcome,
   pairedInflation,
   calibrateRequestPair,
   requestOverhead,
@@ -95,12 +98,12 @@ import {
  * is unreachable on a small window — the e2e overflow-recovery scenario runs at
  * modelContextLimit 2000, so a hard 4096 made the emergency path refuse every
  * fold and disabled overflow recovery exactly where it matters most. Same class
- * of mistake the cross-review flagged for the degrade threshold (round-4 Q2).
+ * of mistake the cross-review flagged for the degrade threshold (a review pass).
  */
 const MIN_OVERFLOW_FOLD_TOKENS = 4096
 const OVERFLOW_FOLD_WINDOW_RATIO = 0.1
 /**
- * How many disjoint spans one overflow recovery may fold inside a SINGLE retry (round-11
+ * How many disjoint spans one overflow recovery may fold inside a SINGLE retry (an earlier pass
  * review Q5). The retry budget is separate and stays at the host default of 1: extra passes
  * cost barriers and re-prefill, never a retry. 3 is a ceiling against a pathological surface
  * where every span is barely above the minimum — the loop already stops as soon as the
@@ -122,7 +125,7 @@ import {
   type LegacySettingsService,
   type SettingsCommandSurface,
 } from './settings.ts'
-import { PRESETS, PRESET_NAMES, isPresetName, resolvePreset, type NudgePreset, type PresetName } from './presets.ts'
+import { resolvePreset, type PresetName } from './presets.ts'
 
 export { AcpStateStore } from './state.ts'
 export { kernelConfigFor, type KernelConfigInput } from './config.ts'
@@ -234,32 +237,6 @@ export interface LoaderLike {
   entries(): Iterable<LoaderEntryLike>
 }
 
-/**
- * The isolate-realm fallback of `compaction-basic` is invisible to
- * `loader.entries()` — 实测（2026-11-27，`@deepseek-ai/cordis-plugin-loader` 1.2.0 +
- * `dsh-web-app/presets/cordis.patch.yml`）：cordis preset 把 compaction 组挂在 agent
- * preset mount 出来的独立 `EntryTree`（`dsh-agent-preset-registry` 的 `PresetTree`）里，
- * 主 loader 树的 `entries()` 永远枚举不到那棵树。但 cordis 的服务注册表是全局唯一的
- * （`ctx.reflect.store`，`cordis/lib/index.js` `provide()`）：每个 isolate realm 用一个
- * realm 私有 Symbol 作键（`compaction#compaction` 之类），impl 就存在同一个 store 里，
- * 且 `impl.ctx.fiber.entry` 直接给出对应的 loader Entry。所以 realm 内的 basic 走
- * store 扫描禁用，不走 loader。
- *
- * 判别（全部实测自 `cordis-plugin-loader/lib/index.js` `Realm.access` 与
- * `cordis/lib/index.js` `provide()`）：
- * - 服务名 `impl.name === 'compaction'`（`dsh-compaction` 的 `Service(ctx, "compaction")`）；
- * - 提供它的 entry 是 basic：`impl.ctx.fiber.entry?.options?.id === 'compaction-basic'`；
- * - 键不是根平面的 compaction symbol（根平面由 `loader.entries()` 路径负责，那里才
- *   有持久化的 patch 行；realm 的 basic 是 preset 组合的 fallback，禁掉即可）。
- */
-const ISOLATE_SYMBOL = Symbol.for('cordis.isolate')
-
-interface ReflectStoreEntry {
-  name: string
-  isolate?: symbol
-  ctx: { fiber?: { entry?: LoaderEntryLike } }
-}
-
 export interface AcpConfig {
   /**
    * The context window used for pressure decisions, in tokens. When omitted,
@@ -272,8 +249,25 @@ export interface AcpConfig {
   readonly modelContextLimit?: number
   /** Auto-resolve the real context window: host session projection first, then the LLM runtime probe. Default true. */
   readonly autoModelContextLimit: boolean
+  /**
+   * How ACP's pressure denominator relates to the HOST backend's own trigger
+   * line. `detect` (default) reads the live realm's compaction provider and
+   * caps the denominator at the host's trigger — the host is the fallback that
+   * actually takes the session, so pressure must never look healthier than it
+   * sees. `mirror` skips the lookup and uses the host's documented defaults
+   * (for hosts whose provider is unreachable but known to run). `off` keeps the
+   * window-minus-output-cap behavior.
+   *
+   * An explicit `modelContextLimit` always wins over all three: the operator
+   * owns that denominator.
+   */
+  readonly hostPressureMode: HostPressureMode
+  /** Override the host backend's `headroomTokens` when the read value or the mirror is wrong. */
+  readonly hostHeadroomTokens?: number
+  /** Override the host backend's `thresholdRatio` (a fraction in (0, 1]). */
+  readonly hostThresholdRatio?: number
   /** Nudge window lower bound (usage fraction; validation only — the growth-driven trigger has no percentage floor). Kernel default 0.45 — same as billion-context-pi. */
-  readonly nudgeMinContextLimitPct?: number
+  readonly nudgeChangeFloorPct?: number
   /**
    * Nudge window upper bound — over-limit guarantee line: above this the
    * kernel injects a nudge regardless of growth or cadence. Engine default
@@ -305,7 +299,7 @@ export interface AcpConfig {
    */
   readonly preset?: PresetName
   /**
-   * Any other acp-kernel Config override (billion-context-pi's `coreOverrides`
+   * Any other kernel Config override (billion-context-pi's `coreOverrides`
    * escape hatch). Merge order per section: kernel defaults → the engine pct
    * knobs above → these keys land LAST, so a same-name key here wins.
    */
@@ -322,6 +316,17 @@ export interface AcpConfig {
    * is provider-anchored and unaffected by this function.
    */
   readonly countTokens?: (text: string) => number
+  /**
+   * Working-set floor as a fraction of the effective window: a fold that leaves less
+   * than this stays flagged in the nudge range table and is refused by `condense` and
+   * by an explicit `content` range unless `force: true`. Composition-row key ONLY —
+   * deliberately not one of the six hot settings keys, because it is a PRICING input
+   * that appears in numbers already shown to the model (range-row fold costs, the
+   * `below floor` marks, the elected-span refusal); hot-editing it would make the tool
+   * contradict its own earlier quotes. Absent ⇒ the engine default
+   * `DEFAULT_FOLD_FLOOR_PCT` (0.15, clamped to 8K–16K); `0` disables the guard.
+   */
+  readonly foldFloorPct?: number
   /** Register the four model tools on `ctx.tools`. Default true. */
   readonly autoTools: boolean
   /** Register the `/acp-prune` command on `ctx.commands`. Default true. */
@@ -362,22 +367,30 @@ export interface AcpConfig {
    */
   readonly emergencyFoldAfterTurns?: number
   /**
-   * Take over the host's own automatic compaction. A host composition that
-   * ALSO loads `compaction-basic` keeps running that engine's own
+   * Optionally hand over the ROOT-PLANE compaction service. A host composition
+   * that ALSO loads `compaction-basic` at the root keeps running that engine's own
    * `agent/pre-step` auto-compaction (its `auto` flag defaults to true), which
    * silently replaces the model's `compress` summaries with a host-written one
    * — measured on a live session: 121 messages / 77,280 tokens folded into a
    * 32-character summary that dropped every user constraint it covered.
-   * `disableBasic` (default true) disables that loader entry at runtime, so ACP
-   * owns the only compression path and no message is ever summarized by a
-   * writer that does not know the note contract. The reach is deliberately
-   * narrow — ROOT PLANE composition rows ONLY: a preset realm's basic is the only
-   * provider of its realm-local `compaction` service, so it is never touched and
-   * `/compact` plus realm auto-compaction keep working (the wider version broke
-   * all four presets, live-verified 2026-11-27). Set false to leave even the root
-   * row alone — then the composition patch is the only thing that decides. The
-   * mount NEVER fails over this: an unreachable loader/entry logs one warning and
-   * the plugin runs unchanged.
+   * **This is OFF by default (a review pass, policy: 插件适配宿主，不要修改
+   * 或者注入代码改变宿主的行为，以最大化兼容性).** The plugin never reaches into
+   * another bundle's loader entry: who owns the root `ctx.compaction` is decided by
+   * the composition patch, which is the host's own mechanism. On the shipped web
+   * line `dsh-web-app/cordis.patch.yml` already disables the root basic and mounts
+   * basic realm-local inside each preset's `isolate: { compaction: true }` group, so
+   * the host backend stays mounted as the DEFAULT FALLBACK (automatic pressure
+   * compaction, `/compact`, the overflow recovery ACP declines by answering
+   * `next()`), and ACP contributes its tools, nudge, priced folds and overflow
+   * recovery from the host plane. Operators who want the root handoff explicitly set
+   * `disableBasic: true` here or disable the row in their own `cordis.patch.yml`;
+   * note the ownership rule both ways — one realm hosts one `ctx.compaction`
+   * provider, and a `provide()` collision disposes the LOSING fiber. The reach is
+   * deliberately narrow when enabled: ROOT PLANE composition rows ONLY — a preset
+   * realm's basic is the only provider of its realm-local `compaction` service, so it
+   * is never touched (the wider version broke all four presets, live-verified
+   * 2026-11-27). The mount NEVER fails over this: an unreachable loader/entry logs
+   * one warning and the plugin runs unchanged.
    */
   readonly disableBasic: boolean
   /**
@@ -410,9 +423,10 @@ export interface AcpConfig {
   /**
    * Language of the HOST backend's summary. `compaction-basic` deliberately stays
    * alive (the preset realm mounts it as its only `compaction` provider, and
-   * `/compact` waits on that service — see `disableRealmBasics`), so its
+   * `/compact` waits on that service — see the retirement note in `disableBasicOnce`), so its
    * `COMPACTION_INSTRUCTION` keeps writing English prose
-   * (`dsh-compaction-basic/lib/index.js:274`) for every fallback fold.
+   * (`@deepseek-ai/dsh-compaction-basic`'s `COMPACTION_INSTRUCTION` template) for every
+   * fallback fold.
    * `nativeCompactLanguage: 'zh'` swaps that instruction's prose to Chinese on the
    * `llm/stream` waterfall — the one interception point, since the instruction is
    * appended as the final user message of a request the host builds
@@ -434,7 +448,13 @@ const DEFAULT_CONFIG: AcpConfig = {
   maxOverflowRetries: 1,
   // ACP is the only summarizer: the host's own `compaction-basic` engine would
   // otherwise fold on its own schedule with a summary contract it never read.
-  disableBasic: true,
+  // Default OFF — the plugin never changes the host composition (a review pass).
+  disableBasic: false,
+  // Default ON: the host backend is the fallback that actually takes the
+  // session, so its trigger line is the real ceiling and ACP's pressure must
+  // never read more generous than the host sees. `off` restores the
+  // window-minus-output-cap denominator for profiles that disable basic.
+  hostPressureMode: 'detect',
   // Nudge thresholds: engine defaults 0.70/0.85 — deliberately below the
   // kernel/billion-context-pi 0.75/0.95. 0.95 leaves no room to act before
   // the API rejects, and the host's compaction-basic line (thresholdRatio
@@ -469,7 +489,19 @@ export function resolveAcpConfig(config: Partial<AcpConfig> = {}): AcpConfig {
   // in a Partial config survives the `{ ...DEFAULT_CONFIG, ...config }` spread
   // as `undefined`, and the request-error listener must never read that as
   // "budget 0" (recovery silently disabled while the config says default).
-  return { ...resolved, maxOverflowRetries, emergencyFoldAfterTurns: normalizeEmergencyFoldAfterTurns(resolved.emergencyFoldAfterTurns), toolResultPruneChars: normalizeToolResultPruneChars(resolved.toolResultPruneChars) }
+  return { ...resolved, maxOverflowRetries, emergencyFoldAfterTurns: normalizeEmergencyFoldAfterTurns(resolved.emergencyFoldAfterTurns), toolResultPruneChars: normalizeToolResultPruneChars(resolved.toolResultPruneChars), ...(resolved.foldFloorPct === undefined ? {} : { foldFloorPct: normalizeFoldFloorPct(resolved.foldFloorPct) }) }
+}
+
+/**
+ * The fold floor is a fraction, and a garbage value here is not benign: a string
+ * or NaN would make every floor comparison NaN and the working-set guard would
+ * simply stop refusing anything. Fail fast at construction instead.
+ */
+function normalizeFoldFloorPct(value: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`foldFloorPct must be a number between 0 and 1 (got ${String(value)})`)
+  }
+  return value
 }
 
 /**
@@ -517,7 +549,7 @@ function resolvePresetThresholds(base: AcpConfig, config: Partial<AcpConfig>): A
   // while letting the preset fill anything the caller left unset.
   return {
     ...base,
-    nudgeMinContextLimitPct: config.nudgeMinContextLimitPct ?? preset.nudgeMinContextLimitPct,
+    nudgeChangeFloorPct: config.nudgeChangeFloorPct ?? preset.nudgeChangeFloorPct,
     nudgeMaxContextLimitPct: config.nudgeMaxContextLimitPct ?? preset.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: config.nudgeEmergencyThresholdPct ?? preset.nudgeEmergencyThresholdPct,
   }
@@ -546,7 +578,7 @@ function presetFilledSettingsEntry(config: Partial<AcpConfig>): AcpSettingsInput
   const preset = resolvePreset(config.preset)
   return {
     ...entry,
-    nudgeMinContextLimitPct: config.nudgeMinContextLimitPct ?? preset.nudgeMinContextLimitPct,
+    nudgeChangeFloorPct: config.nudgeChangeFloorPct ?? preset.nudgeChangeFloorPct,
     nudgeMaxContextLimitPct: config.nudgeMaxContextLimitPct ?? preset.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: config.nudgeEmergencyThresholdPct ?? preset.nudgeEmergencyThresholdPct,
   }
@@ -570,16 +602,13 @@ function presetFilledSettingsEntry(config: Partial<AcpConfig>): AcpSettingsInput
  * here would duplicate kernel state we deliberately do not track.
  */
 function assertNudgeThresholdOrder(config: AcpConfig): void {
-  const { nudgeMinContextLimitPct: min, nudgeMaxContextLimitPct: max, nudgeEmergencyThresholdPct: emergency } = config
-  const describe = `min ${min ?? 'kernel default'} / max ${max ?? 'kernel default'} / emergency ${emergency ?? 'kernel default'}`
-  if (min !== undefined && max !== undefined && min > max) {
-    throw new Error(`nudge thresholds are inverted (${describe}) — nudgeMinContextLimitPct must be <= nudgeMaxContextLimitPct`)
+  const { nudgeChangeFloorPct: changeFloor, nudgeMaxContextLimitPct: max, nudgeEmergencyThresholdPct: emergency } = config
+  const describe = `changeFloor ${changeFloor ?? 'kernel default'} / max ${max ?? 'kernel default'} / emergency ${emergency ?? 'kernel default'}`
+  if (changeFloor !== undefined && (changeFloor <= 0 || changeFloor > 1)) {
+    throw new Error(`nudge thresholds are invalid (${describe}) — nudgeChangeFloorPct must be a fraction in (0, 1]`)
   }
   if (max !== undefined && emergency !== undefined && max > emergency) {
     throw new Error(`nudge thresholds are inverted (${describe}) — nudgeMaxContextLimitPct must be <= nudgeEmergencyThresholdPct`)
-  }
-  if (min !== undefined && emergency !== undefined && min > emergency) {
-    throw new Error(`nudge thresholds are inverted (${describe}) — nudgeMinContextLimitPct must be <= nudgeEmergencyThresholdPct`)
   }
 }
 
@@ -608,6 +637,14 @@ export class AcpCompactionEngine extends CompactionEngine {
    * default-free).
    */
   static readonly Config = AcpPluginConfigSchema
+  /**
+   * Marks this instance as OUR engine, for `hostPressureFor`'s self check. A
+   * field, not a class-name comparison: `npm run build` bundles with tsup, which
+   * minifies — `constructor.name` reads `_AcpCompactionEngine` in `dist/index.js`
+   * (live, host 0.2.3), so the name test silently failed and ACP's own instance
+   * was handed to the host-pressure reader as if it were the host backend.
+   */
+  readonly acpEngine = true
   /** The framework-agnostic ACP compression core, reused verbatim. */
   readonly kernel: CompressionCore
   /** Per-session kernel state. */
@@ -649,13 +686,6 @@ export class AcpCompactionEngine extends CompactionEngine {
 
   /** Set once the host's own auto-compaction entry has been handled (or proven absent), so the lookup runs at most once. */
   private basicCompactionHandled = false
-  /**
-   * Set once an ISOLATED-realm `compaction-basic` has been disabled. Kept
-   * separate from `basicCompactionHandled` because the two planes resolve at
-   * different moments: the loader plane may still be waiting out a late-loading
-   * entry while the realm scan has already found and taken down its target.
-   */
-  private realmCompactionHandled = false
 
   private readonly lastNudgeTurn = new LruMap<string, NudgeGate>(DEFAULT_SESSION_CACHE_LIMIT)
   /** Per-session set of surface seqs already truncated by the tool-result middle-truncation pass (src/tool-result-truncate.ts) — a replaced node must never be re-truncated. */
@@ -706,7 +736,11 @@ export class AcpCompactionEngine extends CompactionEngine {
   private readonly degradeAttemptTurn = new LruMap<string, number>(DEFAULT_SESSION_CACHE_LIMIT)
 
   /**
-   * Disable the host's own `compaction-basic` entry, at most once per plane.
+   * Hand over the host's own compaction entry ON THE ROOT PLANE, at most once per
+   * plane. This is a handoff, not a deletion of the host policy (a review pass:
+   * the host backend is the DEFAULT FALLBACK) — only the root-plane row is
+   * touched, so preset realms keep their `compaction-basic` and everything the
+   * fallback provides.
    *
    * A composition may load BOTH engines. `compaction-basic` runs its own
    * `agent/pre-step` auto-compaction (`config.auto` defaults to true) and
@@ -718,25 +752,26 @@ export class AcpCompactionEngine extends CompactionEngine {
    * (`cordis-plugin-loader/lib/index.js`, `Entry.update` → `fiber.dispose()`),
    * so no restart is involved.
    *
-   * TWO planes, both covered (2026-11-27, live-session seq5455 evidence):
-   * 1. the loader ROOT plane — the composition row the profile patch disables
-   *    at rest; found through `loader.entries()` and disabled the same way;
-   * 2. the ISOLATED realm — the cordis preset (dsh-web-app
-   *    `presets/cordis.patch.yml`) mounts its compaction group inside the
-   *    agent preset's own `EntryTree` (`dsh-agent-preset-registry` PresetTree,
-   *    `isolate: { compaction: true }`), which the root loader's `entries()`
-   *    can NEVER see (measured against loader 1.2.0: a preset tree is a
-   *    separate `EntryTree` rooted at the agent's scope fiber, not a subtree
-   *    of the main loader). Those entries are reached through the GLOBAL
-   *    service store instead: every realm-private implementation registers
-   *    under its own realm Symbol in `ctx.reflect.store` (cordis `provide()`
-   *    keys `impl` by `ctx[Context.isolate][name]`), and
-   *    `impl.ctx.fiber.entry` hands back the owning loader Entry.
+   * ONE plane is touched, deliberately:
+   * - the loader ROOT plane — the composition row the profile patch disables at
+   *   rest; found through `loader.entries()` and disabled the same way.
    *
-   * Fail-open in every direction — no loader service, no matching entry, no
-   * reachable reflect store, or a throwing dispose each log ONE warning and
-   * leave the plugin running. A mount failure here would cost the session its
-   * only compression path, which is strictly worse than two engines competing.
+   * The other plane exists but is NEVER reached, and that is the whole safety of
+   * this feature: the cordis preset (dsh-web-app `presets/cordis.patch.yml`)
+   * mounts its compaction group inside the agent preset's own `EntryTree`
+   * (`dsh-agent-preset-registry` PresetTree, `isolate: { compaction: true }`),
+   * which the root loader's `entries()` can NEVER see (measured against loader
+   * 1.2.0: a preset tree is a separate `EntryTree` rooted at the agent's scope
+   * fiber, not a subtree of the main loader). Those realm rows are reachable
+   * through the global service store (`ctx.reflect.store`, keyed by the realm's
+   * own Symbol — `impl.ctx.fiber.entry` hands back the owning loader Entry), and
+   * a store walk over them was tried and RETIRED — see the retirement note in
+   * this method's body for why it must never come back.
+   *
+   * Fail-open in every direction — no loader service, no matching entry, or a
+   * throwing dispose each log ONE warning and leave the plugin running. A mount
+   * failure here would cost the session its only compression path, which is
+   * strictly worse than two engines competing.
    */
   private disableBasicOnce(): void {
     if (this.basicCompactionHandled || !this.config.disableBasic) return
@@ -771,7 +806,7 @@ export class AcpCompactionEngine extends CompactionEngine {
             // ONLY provider of the realm-local `compaction` service and
             // command-compact waits on that service: disposing it reported
             // "waiting for compaction" on all four presets and killed `/compact`
-            // (live-verified 2026-11-27, see `disableRealmBasics`). Such an entry is
+            // (live-verified 2026-11-27, see the retirement note below). Such an entry is
             // left alive unconditionally, so the realm keeps its fallback.
             if (typeof entry.id === 'string' && entry.id.includes(':')) continue
             // Found it: one attempt, never retried. A failing dispose is usually
@@ -779,7 +814,7 @@ export class AcpCompactionEngine extends CompactionEngine {
             // only spam warnings; this path is best-effort by design. The realm
             // scan below still runs afterwards — the two planes are independent.
             this.basicCompactionHandled = true
-            this.ctx.logger.warn('billion-context-dsh: root-plane compaction-basic disabled — ACP is now the only root compaction provider; preset-realm basic stays mounted, so /compact and realm auto-compaction are unaffected')
+            this.ctx.logger.warn('billion-context-dsh: root-plane compaction-basic disabled — handoff to ACP on this plane only; preset-realm basic stays mounted as the default fallback, so /compact and realm auto-compaction are unaffected')
             void Promise.resolve(entry.update({ disabled: true })).catch((error: unknown) => {
               const message = error instanceof Error ? error.message : String(error)
               this.ctx.logger.warn(`billion-context-dsh: could not disable compaction-basic: ${message} (will not retry)`)
@@ -790,7 +825,7 @@ export class AcpCompactionEngine extends CompactionEngine {
         // `entries()` itself can throw (host internals mid-rebuild); warn once and
         // fall through to the retry next pre-step — the lookup is synchronous and
         // costs nothing, and the handled flag is deliberately NOT set here. The
-        // realm scan still runs: it shares no state with the loader.
+        // realm plane is never reached at all, so it shares no state with the loader.
         const message = error instanceof Error ? error.message : String(error)
         this.ctx.logger.warn(`billion-context-dsh: compaction-basic lookup failed: ${message}; will retry at the next pre-step`)
         return
@@ -801,54 +836,22 @@ export class AcpCompactionEngine extends CompactionEngine {
     // But a loader WITH no compaction-basic row is ambiguous — the entry may be
     // late-loading (a dynamic install after the first pre-step), so leave the
     // flag unset and keep the cheap synchronous lookup alive on later pre-steps.
-    // The realm scan is DISABLED (live-verified 2026-11-27): the preset compaction
-    // group mounts compaction-basic in an ISOLATED realm as the ONLY provider of
-    // the realm-local `compaction` service, and command-compact in the SAME realm
-    // waits for that service (isolate:{compaction:true} never falls back to the
-    // root plane where compaction-acp lives). Disposing the realm basic left
+    // There is NO realm-plane scan and there must never be one (live-verified
+    // 2026-11-27): the preset compaction group mounts compaction-basic in an
+    // ISOLATED realm as the ONLY provider of the realm-local `compaction`
+    // service, and command-compact in the SAME realm waits for that service
+    // (isolate:{compaction:true} never falls back to the root plane where
+    // compaction-acp lives). Disposing the realm basic left
     // `ctx.get('compaction') === undefined` inside every preset realm — all four
     // presets reported "loading failed: waiting for compaction" and both the
     // /compact command and the host auto-compact died with it. The root-plane
     // disable (the loader `entries()` path above) stays: there the patch row
     // already disables basic at rest, and compaction-acp IS the root provider.
+    // Re-arm a store walk (cordis keeps every implementation in ONE global
+    // `ctx.reflect.store`, keyed per realm by its own Symbol) only if a
+    // realm-local compaction provider OTHER than basic ever exists — and delete
+    // the retired-scan guard in tests/disable-basic.test.ts in the same change.
     if (loaderMissing) this.basicCompactionHandled = true
-  }
-
-  /**
-   * Disable every `compaction-basic` implementation that lives in an ISOLATED
-   * cordis realm (the preset-mounted compaction group), at most once.
-   *
-   * RETIRED (2026-11-27): this scan disposed the preset realm's compaction-basic
-   * fiber, but that basic is the ONLY provider of the realm-local `compaction`
-   * service and command-compact lives in the same realm — disposing it broke
-   * all four presets ("waiting for compaction") plus the /compact command and
-   * the host auto-compact. The method body is kept as an inert stub so the
-   * call sites and tests that reference it still compile; it must NOT be
-   * re-armed unless a realm-local compaction provider OTHER than basic exists
-   * (see the alignment note at the root-plane call site).
-   *
-   * cordis keeps every service implementation in ONE global store
-   * (`ctx.reflect.store`, `cordis/lib/index.js` `provide()`); a realm-private
-   * registration is stored under the realm's own Symbol, so all realms are
-   * enumerable from the plugin's context regardless of which `EntryTree` the
-   * owning entry hangs from. The root-plane implementation is skipped — its
-   * key IS the root compaction symbol, and it belongs to the loader `entries()`
-   * path above (including the persisted patch row that already disables it at
-   * rest). The plugin's own `compaction-acp` implementation is skipped by the
-   * entry-id match: it provides `compaction` too, but from an entry whose id
-   * is `compaction-acp`.
-   */
-  private disableRealmBasics(): void {
-    if (this.realmCompactionHandled) return
-    this.realmCompactionHandled = true
-    // The former store-walk implementation is REMOVED, not commented out: its
-    // behavior (disposing the preset realm's compaction-basic fiber) broke all
-    // four presets and the /compact command (live-verified 2026-11-27). The
-    // original walk is preserved in git history at the commit that introduced
-    // it; see the class-doc note above for why it must not come back.
-    this.ctx.logger.debug?.(
-      "billion-context-dsh: isolated compaction-basic scan retired — the realm basic is the preset realm's ONLY compaction provider",
-    )
   }
 
   constructor(ctx: Context, config: Partial<AcpConfig> = {}) {
@@ -1058,10 +1061,14 @@ export class AcpCompactionEngine extends CompactionEngine {
       // subsequent call — consumers never see stale numbers. (ToolEnvironment
       // fields are readonly properties; getters satisfy them.)
       get modelContextLimit() { return engine.readSettingsSource().modelContextLimit ?? DEFAULT_CONTEXT_WINDOW },
-      get nudgeMinContextLimitPct() { return engine.readSettingsSource().nudgeMinContextLimitPct },
+      get nudgeChangeFloorPct() { return engine.readSettingsSource().nudgeChangeFloorPct },
       get nudgeMaxContextLimitPct() { return engine.readSettingsSource().nudgeMaxContextLimitPct },
       get nudgeEmergencyThresholdPct() { return engine.readSettingsSource().nudgeEmergencyThresholdPct },
       coreOverrides: this.config.coreOverrides,
+      // The fold floor is a composition-row value, so a plain field is enough: it is
+      // not hot-editable (see the `foldFloorPct` doc on AcpConfig), and `undefined`
+      // falls through to DEFAULT_FOLD_FLOOR_PCT inside `foldPricingFor`.
+      foldFloorPct: this.config.foldFloorPct,
       // Display-only: which named preset produced the thresholds above (if any),
       // so /acp-prune status can name it. The resolved pct values above are what the
       // kernel actually reads — this field never feeds kernelConfigFor.
@@ -1087,32 +1094,45 @@ export class AcpCompactionEngine extends CompactionEngine {
     // restart. Register eagerly, then re-attempt when the service appears
     // (`internal/service`) or the app finishes booting (`ready`); guard so a
     // late callback never double-registers.
-    const tools = ctx.get('tools')
-    if (tools !== undefined) {
-      this.registerToolSurface()
-    } else {
-      let done = false
-      ctx.on('internal/service', (name: unknown) => {
-        if (name !== 'tools' || done) return
-        done = true
+    //
+    // `autoTools` / `autoCommand` (the README config table) are the operator's
+    // opt-out for each of the two surfaces. The cold-start rework in d28e8cc
+    // rewrote these two blocks and dropped the guards, so for five releases a
+    // documented `autoTools: false` registered the tools anyway — and the
+    // `agent/pre-step` self-heal below re-added them every step after a realm
+    // rebuild. `tests/config-surface-consumed.test.ts` now pins the consumption
+    // of every documented key, so the next knob that silently does nothing goes
+    // red instead of shipping as documentation.
+    if (this.config.autoTools) {
+      const tools = ctx.get('tools')
+      if (tools !== undefined) {
         this.registerToolSurface()
-      })
-    }
-    const commands = ctx.get('commands')
-    if (commands !== undefined) {
-      commands.register(acpCommand(env))
-    } else {
-      let done = false
-      const registerCommand = (): void => {
-        if (done) return
-        const registry = ctx.get('commands')
-        if (registry === undefined) return
-        done = true
-        registry.register(acpCommand(env))
+      } else {
+        let done = false
+        ctx.on('internal/service', (name: unknown) => {
+          if (name !== 'tools' || done) return
+          done = true
+          this.registerToolSurface()
+        })
       }
-      ctx.on('internal/service', (name: unknown) => {
-        if (name === 'commands') registerCommand()
-      })
+    }
+    if (this.config.autoCommand) {
+      const commands = ctx.get('commands')
+      if (commands !== undefined) {
+        commands.register(acpCommand(env))
+      } else {
+        let done = false
+        const registerCommand = (): void => {
+          if (done) return
+          const registry = ctx.get('commands')
+          if (registry === undefined) return
+          done = true
+          registry.register(acpCommand(env))
+        }
+        ctx.on('internal/service', (name: unknown) => {
+          if (name === 'commands') registerCommand()
+        })
+      }
     }
     // `nativeCompactLanguage` (`'zh'`, default `'off'`): rewrite the prose of the
     // HOST backend's summarization instruction. `compaction-basic` stays mounted on
@@ -1121,10 +1141,12 @@ export class AcpCompactionEngine extends CompactionEngine {
     // it builds for the summary call, and that request passes through the
     // `llm/stream` waterfall — the one interception point. The cordis waterfall
     // re-invokes the following listener with the SAME payload slot
-    // (`@deepseek-ai/cordis/lib/index.js:317`), so the edit happens IN PLACE on
+    // (`@deepseek-ai/cordis` `waterfall()`, whose dispatch is
+    // `Reflect.apply(callback, thisArg, [...args, next])`), so the edit happens IN PLACE on
     // `options.messages`: the array is a plain one the host just built and only the
     // appended instruction message is `deepFreeze`d
-    // (`dsh-compaction-basic/lib/index.js:331`). Fail-open by design: if the host
+    // (`@deepseek-ai/dsh-compaction-basic` builds
+    // `const messages = [...input.messages, deepFreeze({ … })]`). Fail-open by design: if the host
     // reword its template so the marker no longer matches, the cost is an English
     // summary, never a failed request.
     if (this.config.nativeCompactLanguage === 'zh') {
@@ -1189,7 +1211,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       // low-pressure session never hits the orphan 400 (issue #18). No call is
       // in flight at pre-step (the previous step's tools all landed), so the
       // default empty in-flight set is safe.
-      // Order is load-bearing (round-8 review, all three models): clear our own
+      // Order is load-bearing (a review pass, all three models): clear our own
       // stale nudge rows BEFORE the orphan/broken-pair strip, so a nudge that used to
       // sit between a tool call and its result stops making that pair look broken —
       // the strip must never delete a real tool result to fix a row we authored.
@@ -1199,7 +1221,8 @@ export class AcpCompactionEngine extends CompactionEngine {
       try {
         // Take the host's own auto-compaction engine down before any of our
         // bookkeeping runs: it must never fold a span of this session with a
-        // summary contract it never read (`disableBasic`, default true).
+        // summary contract it never read (`disableBasic`, default false — the host
+        // composition decides root ownership; see the config doc).
         this.disableBasicOnce()
         pruneStaleNudgeRows(payload.agent.session)
         stripOrphanedSurfaceToolMessages(payload.agent.session)
@@ -1228,10 +1251,16 @@ export class AcpCompactionEngine extends CompactionEngine {
         // step's surface would compare two moments — the surface already carries the
         // previous step's output, so both the ratio and the absolute overhead shrink
         // toward zero and the fit check under-quotes a fold that still overflows
-        // (round-10 review S2). calibrateRequestPair carries the previous surface.
+        // (a review pass S2). calibrateRequestPair carries the previous surface.
         setCalibrationRoute(payload.agent.session, `${routeFor(payload.agent).provider}/${routeFor(payload.agent).model}`)
         const billed = lastRequestUsage(payload.agent.session)
         calibrateRequestPair(payload.agent.session, billed?.tokens ?? 0, billed?.seq ?? 0, surfaceTokens(payload.agent.session))
+        // Fold-quote calibration (A review passb): the fold column is a geometric worst case,
+        // and live measurement says it barely predicts the bill. Pairing a fold's quote with
+        // the FIRST billed row after it gives the printed column an observed counterpart; a
+        // row at or before the fold's seq belongs to an earlier request and is ignored.
+        const breakdown = lastRequestBreakdown(payload.agent.session)
+        if (breakdown !== undefined) recordFoldOutcome(payload.agent.session, breakdown.seq, breakdown)
         // Hot-apply settings BEFORE any knob is read this step (issue #193): on
         // the forms line, writes committed between steps land in our volatile
         // refs with no event we receive — this re-read is what applies them.
@@ -1251,8 +1280,16 @@ export class AcpCompactionEngine extends CompactionEngine {
         // for the first two steps of a resumed session. Checking here (before
         // `next()` builds the request) restores them within the SAME step, and
         // runs regardless of `autoNudge` because a nudging-off session still
-        // needs the tools.
-        const healed = healRegistrations(env, ctx.get('tools'), ctx.get('commands'), payload.agent)
+        // needs the tools. A surface the operator opted OUT of (`autoTools` /
+        // `autoCommand`) is passed as `undefined` — `healRegistrations` already
+        // degrades to "nothing to heal" when a registry is absent, so the opt-out
+        // is honored here too instead of resurrecting the surface every step.
+        const healed = healRegistrations(
+          env,
+          engine.config.autoTools ? ctx.get('tools') : undefined,
+          engine.config.autoCommand ? ctx.get('commands') : undefined,
+          payload.agent,
+        )
         if (healed.tools.length > 0 || healed.command) {
           ctx.logger.warn(
             `billion-context-dsh: re-registered ${healed.tools.join(', ')}${healed.command ? ' + /acp-prune' : ''} on session ${payload.agent.session.id} — the host registry was rebuilt since activation`,
@@ -1270,7 +1307,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       try {
         // Never append a nudge while a tool call of this step is still OPEN: the row would
         // land BETWEEN the call and its result, which strict providers reject and which
-        // rule 8 used to resolve by deleting the real pair (round-8 review, named the
+        // rule 8 used to resolve by deleting the real pair (a review pass, named the
         // ship-blocking bug at the source). One step later the results have landed and
         // the same table is just as actionable — pressure never depends on this step.
         if (openToolCallIds(payload.agent.session).size > 0) return decision
@@ -1280,6 +1317,10 @@ export class AcpCompactionEngine extends CompactionEngine {
           {
             ...env,
             modelContextLimit: window.limit,
+            // The nudge prints BOTH denominators: the raw window (the host UI's
+            // caliber) and this ceiling (what every decision here measures
+            // against). Only the second one decides who folds the session.
+            hostPressure: hostPressureFacts(window) ?? undefined,
             // Consumed here, not inside buildNudge: the note rides the nudge this
             // step injects, and a step without a nudge must not silently spend it.
             ptcLeakNote: engine.takePtcLeakNote(payload.agent.session),
@@ -1450,6 +1491,11 @@ export class AcpCompactionEngine extends CompactionEngine {
    * {@link applyToolCallStyle} uses to replace the surface on a mode flip.
    */
   private registerToolSurface(): void {
+    // The single choke point every tool registration goes through (activation,
+    // the cold-start retry, and `applyToolCallStyle`'s re-register on a mode
+    // flip). Opting out must survive a PTC/native flip, which re-registers the
+    // whole surface from here.
+    if (!this.config.autoTools) return
     const registry = this.ctx.get('tools')
     if (registry === undefined) return
     for (const tool of makeTools(this.env)) {
@@ -1588,7 +1634,10 @@ export class AcpCompactionEngine extends CompactionEngine {
         // carries no cap, so the cap follows the live provider/model resolved
         // above (agent.options only as the pre-first-request fallback).
         const cap = await this.outputCapFor(agent, provider, model)
-        return this.applyReservation({ limit: projected, source: 'projection', provider, model }, cap)
+        return this.applyHostCeiling(
+          this.applyReservation({ limit: projected, source: 'projection', provider, model }, cap),
+          agent, provider, model, cap,
+        )
       }
     }
     const cached = this.windowCache.get(key)
@@ -1616,9 +1665,64 @@ export class AcpCompactionEngine extends CompactionEngine {
         window = { limit: probe.contextWindow, source: 'auto', provider, model }
       }
     }
-    window = this.applyReservation(window, cap)
+    window = this.applyHostCeiling(this.applyReservation(window, cap), agent, provider, model, cap)
     this.windowCache.set(key, window)
     return window
+  }
+
+  /**
+   * Cap the resolved window at the HOST backend's own trigger line, so the
+   * denominator ACP measures against is the one the host will act on:
+   * `min(raw × thresholdRatio, raw − outputReserve − headroomTokens)` — the
+   * arithmetic in compaction-basic's `resolveCompactSpec`, with the reservation
+   * taken from THIS request's header first (a hand-raised output cap beats the
+   * adapter default) and the policy read off the realm's live provider rather
+   * than guessed.
+   *
+   * Applied only on the auto-detected paths, and only when it makes the limit
+   * SMALLER: a host that triggers later than our output reservation implies no
+   * extra urgency, and an explicit `modelContextLimit` never gets rewritten.
+   * A ceiling below a tenth of the raw window is refused as arithmetic nonsense
+   * (a mis-typed headroom would put every session permanently in emergency).
+   */
+  private applyHostCeiling(
+    window: AcpWindow,
+    agent: Agent,
+    provider: string,
+    model: string,
+    cap: number | null,
+  ): AcpWindow {
+    if (window.source === 'explicit' || this.config.hostPressureMode === 'off') return window
+    const pressure = hostPressureFor(agent, provider, model, this.config.hostPressureMode, {
+      headroomTokens: this.config.hostHeadroomTokens,
+      thresholdRatio: this.config.hostThresholdRatio,
+    })
+    // Carried on every branch: a ceiling that did not apply is the case an
+    // operator needs to see, and the only way to see it is the status panel.
+    const diag = hostPressureDiag(agent, this.config.hostPressureMode)
+    if (pressure === null) return { ...window, hostPressureDiag: diag }
+    const raw = window.rawLimit ?? window.limit
+    const reserved = liveRequestMaxTokens(agent) ?? cap ?? 0
+    const ceiling = hostPressureCeiling(raw, reserved, pressure)
+    if (ceiling === null || ceiling >= window.limit) return { ...window, hostPressureDiag: diag }
+    if (ceiling < Math.max(1024, Math.floor(raw * 0.1))) {
+      this.ctx.logger.warn(
+        `billion-context-dsh: host pressure ceiling (${ceiling} of ${raw} raw, reserving ${reserved} output + ${pressure.headroomTokens} headroom, ratio ${pressure.thresholdRatio}, source ${pressure.source}) is below 10% of the window — ignoring it (check hostHeadroomTokens / hostThresholdRatio or set modelContextLimit)`,
+      )
+      return window
+    }
+    const byRatio = ceiling === Math.floor(raw * pressure.thresholdRatio)
+    return {
+      ...window,
+      rawLimit: raw,
+      outputReserved: window.outputReserved ?? reserved,
+      limit: ceiling,
+      hostHeadroom: pressure.headroomTokens,
+      hostThresholdRatio: pressure.thresholdRatio,
+      hostPressureSource: pressure.source,
+      hostCeilingByRatio: byRatio,
+      hostPressureDiag: diag,
+    }
   }
 
   /**
@@ -1686,8 +1790,8 @@ export class AcpCompactionEngine extends CompactionEngine {
     // The ref map the kernel transaction needs (the same contract handleCompress relies on) is
     // derived INSIDE `foldPass`, per pass: pass 0 appends a `compaction/summary` plus a
     // checkpoint node, so a snapshot taken before the loop could not see the surface the next
-    // pass anchors on (round-12 review Q1). Deriving it once here as well only ran
-    // `processTurn` a second time on the same unchanged surface for pass 0 (round-13 review
+    // pass anchors on (a review pass). Deriving it once here as well only ran
+    // `processTurn` a second time on the same unchanged surface for pass 0 (a review pass
     // Q1/Q3a); we read nothing but the ref map.
     const foldPricing = foldPricingFor(this.env)
     const minimumFold = Math.min(
@@ -1696,7 +1800,7 @@ export class AcpCompactionEngine extends CompactionEngine {
     )
     // ONE pass folds ONE eligible span. The provider has already rejected the request and the
     // retry budget is one, so a single insufficient fold used to burn that budget and stall the
-    // session (round-11 review Q5): barriers (an instruction row, a checkpoint, the active turn)
+    // session (a review pass): barriers (an instruction row, a checkpoint, the active turn)
     // split the surface, so folding the LARGEST span can still leave the projection above the
     // window while folding a second, disjoint span would fit. Keep folding further disjoint
     // spans inside the SAME retry — an extra fold costs a barrier and a re-prefill, it costs no
@@ -1714,7 +1818,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       // `compaction/summary` plus a checkpoint node to the surface, and reusing the pre-loop
       // `coreMessages` meant pass 1+ anchored and priced a surface it could not see — the new
       // nodes were absent from `byRaw`, so its span was built from a stale projection
-      // (round-12 review Q1, both reviewers). `processTurn` is pure state-in/state-out, so
+      // (a review pass, both reviewers). `processTurn` is pure state-in/state-out, so
       // re-running it (at most OVERFLOW_FOLD_PASSES times, no LLM call) is the cheap fix.
       const messages = allLogMessages(session)
       const passTurn = this.kernel.processTurn({ messages, state: this.store.stateFor(session), config, tokenCount })
@@ -1825,7 +1929,7 @@ export class AcpCompactionEngine extends CompactionEngine {
         provenanceParts.push(`below-floor emergency fold: floor ~${foldPricing.floorTokens ?? 0}, folded ~${priced.spanTokens}, live-after ~${priced.liveAfterTokens}, window ${window.limit}, reason overflow-no-above-floor`)
       }
       if (fitRisk) {
-        // Phrased as a PAST observation, not a present-tense claim (round-11 review Q9): this
+        // Phrased as a PAST observation, not a present-tense claim (a review pass): this
         // provenance rides the marker node and stays visible on the surface for the rest of the
         // session, and a retry that then succeeded left an unfit fold reading "projected 290000
         // > window 100000" as though the CURRENT context still exceeded the window.
@@ -1849,7 +1953,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       // Commit the kernel state only once the durable transaction below can land. The old
       // ordering wrote it BEFORE the `created === undefined` / `shadowed.length === 0` early
       // returns, leaving a kernel block in the store with no `compaction/summary` on the
-      // session (round-12 review Q1, both reviewers).
+      // session (a review pass, both reviewers).
       const previousIds = new Set(stateNow.blocks.map((block) => block.blockId))
       const created = applied.state.blocks.find((block) => !previousIds.has(block.blockId))
       if (created === undefined) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 }
@@ -1874,11 +1978,11 @@ export class AcpCompactionEngine extends CompactionEngine {
       // What is still foldable after this pass: eligible rows the pool offered that are at or
       // above the minimum reclaim. The loop uses it to stop when NO combination of further
       // folds can reach the window — folding anyway spends a permanent barrier per pass for a
-      // projection that is mathematically unreachable (round-13 review Q3c), the same failure
+      // projection that is mathematically unreachable (a review passc), the same failure
       // `overheadBlocksFit` closes for the fixed-head case.
       // Summed over EVERY eligible row, not over `pool`. `pool` is `aboveFloor` while any row
       // clears the floor; after this pass folds one of them the next pass can find `aboveFloor`
-      // EMPTY and fall back to `ranges`, exposing rows this pass never saw (round-14 review Q4:
+      // EMPTY and fall back to `ranges`, exposing rows this pass never saw (a review pass:
       // a 10K above-floor row plus a 24K below-floor row on a 38K surface stopped after one pass
       // because the snapshot read remainingReclaim 0 while a second fold would have fit).
       const remainingReclaim = ranges
@@ -1895,7 +1999,7 @@ export class AcpCompactionEngine extends CompactionEngine {
     }
     // A fixed request head that already exceeds the window cannot be folded away: every pass
     // removes SURFACE tokens, never overhead. Continuing would burn up to OVERFLOW_FOLD_PASSES
-    // permanent barriers for a projection that is mathematically unreachable (round-12 review
+    // permanent barriers for a projection that is mathematically unreachable (a review pass
     // Q1, both reviewers — the unit fixture used `overhead > window` precisely to force three
     // passes, which is why the cap lives here and not inside a pass).
     const overheadBlocksFit = requestOverhead(session) >= window.limit
@@ -1909,12 +2013,12 @@ export class AcpCompactionEngine extends CompactionEngine {
       // Reachability, not just the fixed head: even folding EVERY row still eligible, the
       // un-foldable remainder (protected tail, instruction rows, the newest skill catalog, the
       // active turn, this pass's own marker) times the calibrated inflation plus the overhead
-      // still beats the window — so further passes burn barriers for nothing (round-13 review
+      // still beats the window — so further passes burn barriers for nothing (a review pass
       // Q3c).
       if ((outcome.liveAfterTokens - outcome.remainingReclaimTokens) * outcome.inflation + outcome.overhead > window.limit) break
     }
     // The retried request belongs to the FOLDED surface; pairing its billed number with the
-    // pre-fold anchor would read a tokenizer inflation the engine itself caused (round-11 Q4).
+    // pre-fold anchor would read a tokenizer inflation the engine itself caused (a review pass).
     if (recovered !== null) setCalibrationAnchor(session, surfaceTokens(session))
     return recovered
   }

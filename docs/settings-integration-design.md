@@ -92,7 +92,7 @@
 
 ## 2. 现状：我们的配置面与消费点
 
-`AcpConfig`（src/index.ts:96-150）+ `DEFAULT_CONFIG`（src/index.ts:152-166）：
+`AcpConfig`（`src/index.ts` 的 `export interface AcpConfig`）+ `DEFAULT_CONFIG`（同文件的 `const DEFAULT_CONFIG`）：
 
 | 键 | 默认 | 阶段一是否暴露 | 理由 |
 |---|---|---|---|
@@ -110,15 +110,12 @@
 
 **消费点清单**（活值接线必须覆盖全部读取处）：
 
-- src/tools.ts:92 — `windowForEnv` 回退分支读 `env.modelContextLimit`；
-- src/tools.ts:271 与 tools.ts:681 — compress/status 工具内 `kernelConfigFor({ ...env, modelContextLimit: window.limit })`；
-- src/commands.ts:54 — `/acp-prune status` 同款 spread；
-- src/index.ts:299 — pre-step 门 `if (!this.config.autoNudge) return next()`；
-- src/index.ts:302-305 — `buildNudge(payload.agent, { ...env, modelContextLimit: window.limit }, …)`；
-- src/index.ts:347-379 — `windowFor`：显式 `this.config.modelContextLimit` 直通分支 +
-  `windowCache`（Map，key `` `${provider}\0${model}` ``，**连探测失败也缓存**，进程内不重试）；
-- src/config.ts:41-57 — `kernelConfigFor` 把 pct 字段折进 nudge patch，`coreOverrides`（含
-  `coreOverrides.nudge`）**最后合并**——此函数不改，优先级自然保持。
+- `resolveEffectiveWindow`（src/shared.ts）— 有 `env.windowFor` 就走引擎自动探测，否则回退 `env.modelContextLimit`（source `explicit`）。`compress` 工具、`acp_status` 与 `/acp-prune status` 三个读取处共用这一个函数——issue #63 的「工具拿 128K 兜底做压力决策」就是在这里收口的；
+- 展开点共三处：`compress` 工具的 handler `handleCompress`（src/condense-apply.ts，普通 `content` 与 `condense` 两条路都从这里进）、`acp_status` 工具（src/status.ts）、`/acp-prune status`（src/commands.ts）——各自 `await resolveEffectiveWindow(env, agent)` 之后 `kernelConfigFor({ ...env, modelContextLimit: window.limit })`；另有两处不经该函数、直接读 `env.windowFor`：人类侧 `statusText`（src/status.ts）与超窗抢救/紧急折叠两条自动路径（src/index.ts 里 `windowFor(agent)` 的两次调用）；
+- `agent/pre-step` 的 autoNudge 门（src/index.ts，`if (!engine.readSettingsSource().autoNudge) return next()`）：读的是活源而不是构造期快照，所以 `/acp-prune config set autoNudge false` 当场生效；
+- 同一步内先 `await this.windowFor(agent)` 再 `buildNudge(…, { ...env, modelContextLimit: window.limit }, …)`（src/index.ts）；
+- `windowFor`（src/index.ts）：显式 `readSettingsSource().modelContextLimit` 直通（活源，操作者自己拿分母），其次宿主实时投影（不缓存），再次路由探针 + `windowCache`（同文件的私有字段，key 为 `provider\0model`，**连探测失败也缓存**，进程内不重试；唯一清空通道是 `describeSettingsChange` 报出的 `clearWindowCache`，在 `applySettings` 回调里执行）；
+- `kernelConfigFor`（src/config.ts）把 pct 字段折进 nudge patch，`coreOverrides`（含 `coreOverrides.nudge`）**最后合并**——此函数不改，优先级自然保持。
 
 关键既有事实：每个消费点都是**调用时展开** `{ ...env }`——对象展开会当场读取 getter 取值。
 这意味着只要让 `env` 的标量字段变成由活源背书的 getter，所有下游零改动即可读到最新值。
@@ -321,7 +318,7 @@ private onSettingsChanged(prev: AcpSettings, next: AcpSettings): void {
   （§6 测试 11 显式锁定这条语义）。
 - **不动的东西**：`kernelConfigFor` 合并逻辑（src/config.ts）、`lastNudgeTurn`、
   `compressCallIdsToHide`、系统提示词 section（文案不含任何阈值数字，阈值变化不影响提示词）、
-  四个工具与 `/acp-prune` 命令的注册。
+  全部工具与 `/acp-prune` 命令的注册。
 
 ### 4.5 validate 的宽严边界（宁松勿紧）
 
@@ -646,7 +643,7 @@ v2 状态：R1–R5 已由评审核验关闭，遗留两个实现期验证门（
   - 【阻断】schema `.int()/.positive()` 不存在（三路一致 + lib/index.mjs 复核）→
     `.step(1).min(1)`（§4.1）；
   - 【阻断】onChange 引用构造期闭包 prev 是悬垂 bug（helper 不透传 watch 的 next/prev）→
-    自维护 `lastApplied` 快照（§4.3）；
+    自维护活值快照——引擎持有 `current`，变更时传 `(prev, next)`（`src/index.ts:956-959`），差异判定集中在 `describeSettingsChange`（`src/settings.ts:235`）（§4.3）；
   - 【阻断】`/acp-prune config set` 裸 JSON.parse 弄坏 `.7` 小数与 null 语义 → 四步解析规则 +
     null 转 reset（§4.6）；
   - 【阻断】缺 kill switch → 组合层专属 `settingsEnabled`（默认 true，故意不进 schema）（§4.3、§2）；

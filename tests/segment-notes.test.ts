@@ -272,10 +272,17 @@ test('SN-5: spans normalize — string seqs accepted, empty notes dropped; junk 
     if (block.end <= 3) assert.ok(body.includes('SEG-STR:'), 'string-seq entry matched by intersection')
     assert.doesNotMatch(body, /Segment sketch/, 'a matching segment note replaces the mechanical fallback')
   }
-  // A non-object entry is NOT silently ignored — the schema gate rejects the
-  // whole call with a named property (fail loud, not fail quiet).
+  // A non-object entry is NOT silently ignored — the call is rejected outright.
+  // The gate is the layer that catches a non-object inside `spans` (its declared
+  // item shape still enforces objectness), and `validateCondenseShape` is the
+  // layer that names a field, so the two together cover fail-loud with a name:
+  // the junk entry is refused, and an in-object mistake reports the field.
   await assert.rejects(
     compressCall(session, env, 'sn5-junk', { condense: { summary: NOTE, spans: ['not an object'] } }),
-    /spans\[0\].*must be an object/,
+    /invalid arguments/,
+  )
+  await assert.rejects(
+    compressCall(session, env, 'sn5-junk-field', { condense: { summary: NOTE, spans: [{ startSeq: 1, endSeq: 2 }] } }),
+    /condense\.spans\[0\]\.note/,
   )
 })

@@ -2,17 +2,17 @@
 
 > **修订记录(v7,防过度压缩文案提升为默认,issue #55):**
 > **修订记录(v8,nudge 正文瘦身(B6)落地,PR #143):**
-> - **B6**:nudge 正文不再承载哲学段与规则段。`src/nudge.ts` 的 `stripNudgeGuidance` 在渲染后摘除 `COMPRESS_PHILOSOPHY` / `HOW_TO_COMPRESS_RULES` / `TIER2_DISTILL_RULES` / `TIER3_CONDENSE_RULES` 四段——kernel 默认路径(`adaptKernelNudgeToSeq`)与模板路径(`renderNudgeFromTemplates`)都应用,宿主覆盖模板时同样生效,随后折叠空行并 trim。原因:这四段已经住在系统提示(`{philosophy}` / `{howToCompressRules}` / `{tier2DistillRules}` / `{tier3CondenseRules}`)与工具描述里,每次 nudge 复读一遍纯属重复计费(长会话实测 nudge 正文 6.1 KB/次 × 3 = 18.4 KB)。设计记录:docs/injection-governance-design.md §4;测试:tests/g5-governance.test.ts B6-1..4;上游绕行登记:docs/dsh-porting-verification.md。
+> - **B6**:nudge 正文不再承载哲学段与规则段。**默认内核路径**由 `src/kernel/nudge-text.ts` 的 `renderNudgeText(decision, prompts, { omitGuidance: true })` 在渲染期就**不拼装** `COMPRESS_PHILOSOPHY` / `HOW_TO_COMPRESS_RULES` / `TIER2_DISTILL_RULES` / `TIER3_CONDENSE_RULES` 四段;**模板路径**(`renderNudgeFromTemplates`,宿主覆盖任一 `prompts.nudge` 槽时进入)仍由 `src/nudge.ts` 的 `stripNudgeGuidance` 事后摘除,随后折叠空行并 trim。原因:这四段已经住在系统提示(`{philosophy}` / `{howToCompressRules}` / `{tier2DistillRules}` / `{tier3CondenseRules}`)与工具描述里,每次 nudge 复读一遍纯属重复计费(长会话实测 nudge 正文 6.1 KB/次 × 3 = 18.4 KB)。设计记录:docs/injection-governance-design.md §4;测试:tests/g5-governance.test.ts B6-1..4 与 tests/nudge-guidance-omit.test.ts(三档逐字节等价 + 默认版式不变);绕行登记已解除:docs/dsh-porting-verification.md。
 > - **对 v7 及更早条目的修正**:R1/K1/K3/K5 里"nudge 文案全部来自 acp-kernel 原文""两档模板内嵌 `{philosophy}`""guidance 默认 = kernel `HOW_TO_COMPRESS_RULES`"这些说法,在 B6 之后**只对未被摘除的段成立**(frame / breakdown / tier 行 / tip 行)。下表 P1/P2/P3 行已同步为当前真实行为。
-> - **`{philosophy}` 占位符的现状**:校验器仍接受它(兼容既有宿主覆盖),但渲染出的哲学段会被 `stripNudgeGuidance` 摘掉——它在 nudge 里已等于空转,想注入哲学段只能改系统提示模板。
+> - **`{philosophy}` 占位符的现状**:校验器仍接受它(兼容既有宿主覆盖),但只有模板路径会把它渲染出来,且渲染出的哲学段会被 `stripNudgeGuidance` 摘掉(默认内核路径由 `omitGuidance` 根本不拼)——它在 nudge 里已等于空转,想注入哲学段只能改系统提示模板。
 > - **附带(与提示词面相关)**:compress 工具描述新增一句 `verifiedReadings`(见 §2 P7),用于记录已经绿的验收读数。
 >
-> - **R9**:**philosophy / 规则段变成可覆盖的【值槽】**(移植自 rewrite 分支的 `c175b20`):`config.prompts` 新增 `philosophy` / `howToCompressRules` / `tier2DistillRules` / `tier3CondenseRules` 四个纯文本键,覆盖的是【喂进 `systemPromptTemplate` 四个占位符的值】(默认 = kernel 常量),不是模板本身——所以与 `systemPrompt` 整段覆盖正交共存:自定义模板里的 `{philosophy}` 渲染成覆盖值。值不经 `renderTemplate`,故不做占位符校验(写错的 `{pct}` 只会原样出现在模型面前)。`textOverrides` 的 id 是 `system.<键>`(与整段覆盖的 `systemPrompt` 区分),由 `ableTextIds()` 自动列出。同一批值经 `toPtcPrompts` 走 PTC 调用形状重写(覆盖值里引用 `compress({…})` / `decompress({…})` 时换成 `await tools.…`),默认值逐字节不变。**B6 交叉契约**:`stripNudgeGuidance` 的剥段集合从"四个 kernel 常量"改为 `guidanceSet(prompts)` = 常量 ∪ 当前值槽值(去重)——宿主只要覆盖任一值槽并在 nudge 模板里引用 `{philosophy}`,自定义哲学就会落进 nudge 正文,按常量剥会漏掉它(每拍重复计费)。回归:tests/prompts.test.ts #16/#17、tests/text-overrides.test.ts #13、tests/prompts-ptc.test.ts #9。
-> - **未采纳的同批改动**:rewrite 分支还有一个覆盖整组工具参数文案的 `prompts.schema` 键;dev 已有更细粒度的参数级文案(`DEFAULT_TOOL_PARAM_TEXTS` + `tool.param.<arg>` id,25 个槽),`schema` 属于粗粒度重复,不移植。该 commit 里"精简默认 tool/schema 文案"也不移植:dev 已转向 information-first 长文案,精简是倒退。
+> - **R9**:**philosophy / 规则段变成可覆盖的【值槽】**(移植自 rewrite 分支的 `c175b20`):`config.prompts` 新增 `philosophy` / `howToCompressRules` / `tier2DistillRules` / `tier3CondenseRules` 四个纯文本键,覆盖的是【喂进 `systemPromptTemplate` 四个占位符的值】(默认 = kernel 常量),不是模板本身——所以与 `systemPrompt` 整段覆盖正交共存:自定义模板里的 `{philosophy}` 渲染成覆盖值。值不经 `renderTemplate`,故不做占位符校验(写错的 `{pct}` 只会原样出现在模型面前)。`textOverrides` 的 id 是 `system.<键>`(与整段覆盖的 `systemPrompt` 区分),由 `ableTextIds()` 自动列出。同一批值经 `toPtcPrompts` 走 PTC 调用形状重写(覆盖值里引用 `compress({…})` / `decompress({…})` 时换成 `await tools.…`),默认值逐字节不变。**B6 交叉契约**:`stripNudgeGuidance` 的剥段集合从"四个 kernel 常量"改为 `guidanceSet(prompts)` = 常量 ∪ 当前值槽值(去重)——宿主只要覆盖任一值槽并在 nudge 模板里引用 `{philosophy}`,自定义哲学就会落进 nudge 正文,按常量剥会漏掉它(每拍重复计费)。该集合现只作用于**模板路径**(默认内核路径由 `omitGuidance` 不拼这些段)。回归:tests/prompts.test.ts #16/#17、tests/text-overrides.test.ts #13、tests/prompts-ptc.test.ts #9。
+> - **未采纳的同批改动**:rewrite 分支还有一个覆盖整组工具参数文案的 `prompts.schema` 键;dev 已有更细粒度的参数级文案(`DEFAULT_TOOL_PARAM_TEXTS` + `tool.param.<arg>` id,30 个槽;每个槽都必须被 `src/params.ts` 的三张 PATCHES 表接线,`tests/param-text-coverage.test.ts`(PTEXT-T-1)钉住这条不变量——少接一个槽,用户覆盖就会被静默丢弃),`schema` 属于粗粒度重复,不移植。该 commit 里"精简默认 tool/schema 文案"也不移植:dev 已转向 information-first 长文案,精简是倒退。
 > - **R7**:默认模板追加"活性感知"压缩引导(见 issue #149:模型把进行中的 span 压成"结论报告",丢掉任务状态——走到哪/待办、已排除的死路、已就绪产物的位置——导致压缩后重跑目录搜索/API 校验/npm pack):① `rangeTable.footer` 追加一句行动区自检「Before you compress any row above, confirm it is truly consumed — if a span still holds live task state (where you are in the task / open TODOs, paths already ruled out, artifacts already done and where they live), carry that state into your summary or keep the span live. Compressing an in-progress span without carrying its state forces a full re-run afterward.」——放在范围表正下方(nudge 里动作点最近的位置);因 B6 瘦身后 nudge 正文不再带完整规则段,这条是模型动手前最贴近的提示。② 系统提示 summary-writing 段补一句任务态交接「A mid-task compression must also hand off STATE, not just facts: where you are in the task and what remains (open TODOs), which approaches you already ruled out (dead ends), and which intermediate artifacts are already done and where they live — so the next step continues instead of re-running work you already did.」。说明:kernel 的 `HOW_TO_COMPRESS_RULES` 本就要求保留 TODO/死路/路径(R6 之前即有),"要保留什么"并不缺;本条是把这两处**引擎自有**文案补齐到同一语义(效率框架下别把进行中的场景当死输出压掉),不改 kernel。改宿主默认模板,不 bump kernel。回归:prompts 测试 #5e 钉住两处语义载体,测试 #4 范围表字节快照同步更新。
 > - **R6**:默认模板追加三条防过度压缩引导(见 issue #55:审阅/核对型任务中模型"读完文件→立刻 compress→又取回原文(decompress，今为 recall)→再压缩"循环):① `WHEN NOT TO COMPRESS` 新增「Content you will still need to cite verbatim — in review/audit/verification tasks, keep source reads un-compressed until the final report is written. If you compressed it and now need the exact detail, decompress costs a full round-trip; prefer delaying the compress.」;② compress 工具描述的 subtask completion 触发词加限定「whose details you have fully consumed and will not re-check」;③ compress 工具描述末尾加自问兜底「Before compressing, ask: will I need to re-verify any detail from this range in this task? If yes, keep it live.」。三条文案先经本地 `cordis.patch.yml` 覆盖(`prompts.tools.compress` + `prompts.systemPrompt`)长时间实测有效,再提升为默认模板——与 R5(#43)同一提升路径。回归:prompts 测试 #5d 钉住三条语义载体,测试 #5 字节快照与 #1 的 WHEN NOT 断言同步更新。改宿主默认模板,不 bump kernel。提升后,本地 `cordis.patch.yml` 中的同名覆盖成为冗余(内容一致),可自行移除。
 > - **R5**:默认 compress 工具描述追加语义压缩时机 + 可行动摘要两句(见 issue #43,AgentFold/CAT 论文启发):「Good compression moments: stage or subtask completion, strategy switches, intermediate milestones, and wrapping up failed exploration — when the details are consumed and no longer critical for the task ahead.」+「When you write a summary, turn dead-end exploration into a conclusion (what was tried, why it failed, the next step) — not a blow-by-blow; and keep the summary the ONLY record.」——纯文案增强,改宿主默认模板,不 bump kernel。
-> - **R1**:默认(无 `prompts.nudge` 覆盖)`buildNudgeText` 先调 kernel `renderNudgeText(nudge)`,再按 B6 摘掉哲学段与规则段(见 R0)——EFFICIENCY_NOTE/EMERGENCY_HEADER、frame、breakdown、`💡` tip 逐字来自 acp-kernel,**但 `HOW_TO_COMPRESS_RULES` 与 TIER2/3 规则段已被摘除**(原文仍由系统提示与工具描述承载)。ref-ID 导向的段替换为 surface-seq 版本:`rangesStr`(mNNNNN)→ 我们的范围表;紧急档 JSON example(startId/endId)→ seq 示例;tier 触发块(bN block ids)→ 我们的 tier 行。零范围时保留 kernel 的 "[No specific ranges detected]" 提示。
+> - **R1**:默认(无 `prompts.nudge` 覆盖)`buildNudgeText` 调 kernel `renderNudgeText(nudge, defaultPrompts, { omitGuidance: true })`,哲学段与规则段在**渲染期即不拼装**(见 R0)——EFFICIENCY_NOTE/EMERGENCY_HEADER、frame、breakdown、`💡` tip 逐字来自 acp-kernel,**但 `HOW_TO_COMPRESS_RULES` 与 TIER2/3 规则段不出现在 nudge 里**(原文仍由系统提示与工具描述承载)。ref-ID 导向的段替换为 surface-seq 版本:`rangesStr`(mNNNNN)→ 我们的范围表;紧急档 JSON example(startId/endId)→ seq 示例;tier 触发块(bN block ids)→ 我们的 tier 行。零范围时保留 kernel 的 "[No specific ranges detected]" 提示。
 > - **R2**:**双路径分派**——`prompts.nudge !== DEFAULT_RESOLVED.nudge`(宿主覆盖了任何 nudge 槽位)→ 走模板渲染路径(`renderNudgeFromTemplates`,v5 装配原样保留,config.prompts 定制优先);否则走 kernel 路径。默认引用(未覆盖)与模板路径按引用相等判断。
 > - **R3**:kernel 路径下紧急档**无 `💡 tip`**(kernel 紧急分支没有批量提示行)——这是与 kernel 对齐的行为变化,测试 #3 断言同步更新。
 > - **R4**:**compress 工具参数包裹容错**——部分模型把参数写成 `{ "arguments": "{\"content\": [...]}" }`(双重嵌套)或 `{ "arguments": { "content": [...] } }`;旧 DSH 校验器报 `invalid arguments: "arguments" must be an object` 导致模型无限重试。修复:schema 增加可选 `arguments`(type: `json`)节点 + `content` 去掉 `required: true`(required 会在解包前拒绝包裹形态),`handleCompress` 用 `unwrapCompressArgs` 解包;两种形态都不带 content 时报清晰错误。
@@ -24,7 +24,7 @@
 > - **K4**:system prompt 模板新增占位符 `{howToCompressRules}` / `{tier2DistillRules}` / `{tier3CondenseRules}`(分别注入 kernel `HOW_TO_COMPRESS_RULES` / `TIER2_DISTILL_RULES` / `TIER3_CONDENSE_RULES`),并新增 `WHEN TO COMPRESS` / `WHEN NOT TO COMPRESS` 场景清单(对齐 pi 的 `ACP_SYSTEM_PROMPT`);首段去掉 "Nothing forces you" 语气,改为效率通知框架。
 > - **K5**:`renderSystemPrompt` 的注入变量从 `{philosophy}` 单占位符扩展为 4 个;`buildNudgeText` 的 `{philosophy}` 由调用方渲染(normal/emergency 模板内嵌)。
 >
-> **修订记录(v4,终审后精度修正;第三轮评审实测结论:通过,可进入实现):**
+> **修订记录(v4,终审后精度修正;终审实测结论:通过,可进入实现):**
 > - **W1**:§4 tier 行补"渲染非空"守卫,`tier: ''` = 删除该行,与 §4 值语义统一(默认模板恒渲染非空,对默认字节零影响);
 > - **W2**:§3.3 校验范围明确为"用户覆盖的模板",与 §6 `DEFAULT_RESOLVED` 零校验重跑一致;
 > - **W3**:§4 补组级 null 防御(YAML 宿主可写 `{ nudge: null }`,视为整组用默认);
@@ -34,7 +34,7 @@
 > - **S4**:§4 字节表 `normal:''` 精确为"以 `\n\n` 开头";
 > - **S5**:§6 补实例字段 `readonly prompts: ResolvedPrompts` 声明(赋值先于 env 构建)。
 >
-> **修订记录(v3,已吸收第二轮评审意见):**
+> **修订记录(v3,已吸收前一轮评审意见):**
 > - **N1(阻断)**:§4 装配规则重写为**逐字节复现现状**的规则(parts = [frame] → guidance 带 `''` 分隔 → tier 紧跟单换行 → 范围表**无条件** push,零范围 `''` 也 push);修正 §4 默认公式与 §5.2 前导元素的矛盾(范围表不在 parts 层再加分隔);`guidance:''` 字节与 §8 #10 期望统一;
 > - **N2**:§8 条数修正为"新增 13 条 + 现有 54 条回归"(v2 声称已修但实际编号 1-13 与"12"不符);
 > - **N3**:§8 #2/#3 快照来源描述修正——注明零范围会话、**尾部 `\n` 是字节的一部分**、`assert.equal` 整串比较;
@@ -46,18 +46,18 @@
 > - **B3**:null 语义与类型/合并统一——输入类型放宽为 `string | null`,`resolvePrompts` 把 null 归一化为 undefined(回默认)再逐键合并(不再用 spread);
 > - **I1**:§5 补范围表零范围提前返回 `''`、装配顺序、tier 行条件渲染规则;
 > - **I2**:§9 显式列入"工具错误/引导消息",理由与"数据格式"区分;
-> - **I3**:§8 增加 nudge 全文本 / 范围表 / 四个工具描述的**硬编码字面量快照回归**(不只是 system prompt);
+> - **I3**:§8 增加 nudge 全文本 / 范围表 / 全部工具描述的**硬编码字面量快照回归**(不只是 system prompt);
 > - **I4**:§8 快照改为与**独立的硬编码字面量**比较,消除循环论证;
 > - **I5**:§4 定义空串删除的精确装配语义(块级省略,含分隔);
 > - **I6**:`renderTemplate` 对**已知占位符缺值**抛错(不再静默渲染空串),配合 B2 的调用方兜底契约;
 > - **I7**:§6 修正测试文件引用(makeEnv 在 `tests/nudge.test.ts:33` 与 `tests/tools.test.ts:14`,非 helpers.ts);
 > - 建议级:§2 行号修正(P1=`nudge.ts:123`,P2=`nudge.ts:122`)、P4 示例改数字直出、`DEFAULT_RESOLVED` 模块级缓存、systemPrompt 注册补冷启动重试、docs/README.md 已收录(§6 清单删除该行)、§8 条数修正、`systemPromptTemplate` 命名。
 
-> 状态:设计评审稿 v4(**第三轮终审实测通过,可进入实现**)。实现时按 §6 接线改动逐文件落地,并以 §8 测试计划为验收。
+> 状态:设计评审稿 v4(**终审实测通过,可进入实现**)。实现时按 §6 接线改动逐文件落地,并以 §8 测试计划为验收。
 
 ## 1. 背景与目标
 
-billion-context-dsh 目前所有"模型可见"的提示词文本都是硬编码在源码里的(普通/紧急 nudge、tier 蒸馏行、范围表、system prompt、四个工具描述)。宿主无法在不改代码的前提下定制文案(例如全文汉化、调整语气、适配特定模型的指令风格)。
+billion-context-dsh 目前所有"模型可见"的提示词文本都是硬编码在源码里的(普通/紧急 nudge、tier 蒸馏行、范围表、system prompt、全部工具描述)。宿主无法在不改代码的前提下定制文案(例如全文汉化、调整语气、适配特定模型的指令风格)。
 
 目标:**通过宿主 composition 的 `config.prompts` 字段,按阶段覆盖这些提示词**,同时保证:
 
@@ -70,13 +70,17 @@ billion-context-dsh 目前所有"模型可见"的提示词文本都是硬编码�
 
 | # | 阶段 | 当前位置 | 内容 | 可用占位符 |
 |---|---|---|---|---|
-| P1 | nudge 普通档首句 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.normal) | B6 后的效率通知首句——"Efficiency nudge: compress consumed ranges early to keep context lean — not an overflow warning. A stronger alert appears only if the context is actually full."(正文 ≤300 B;**不再内嵌 philosophy**;**不含 "Context usage is at X%" 陈述**,usage 只通过 breakdown 传达) | `{pct}`(`{philosophy}` 仍被接受但渲染后会被摘除) |
-| P2 | nudge 紧急档首句 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.emergency) | "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs."(B6 后不再内嵌 philosophy) | `{pct}`(`{philosophy}` 同上) |
-| P3 | nudge 指导行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.guidance) | 默认 = kernel `HOW_TO_COMPRESS_RULES` 全文(KEEP/DROP/PRIORITY/格式),但 B6 会在渲染后**摘除**该段;宿主自定义的 guidance 文案(kernel 原文之外)不受影响 | 无 |
+| P1 | nudge 普通档首句 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.normal) | B6 后的效率通知首句——"Efficiency nudge: compress consumed ranges early to keep context lean — not an overflow warning. A stronger alert appears only if the context is actually full."(正文 ≤300 B;**不再内嵌 philosophy**;**不含 "Context usage is at X%" 陈述**,usage 只通过 breakdown 与 P12 行传达) | `{pct}` `{philosophy}`(后者渲染后会被摘除)+ P12–P14 的全部数字占位符 `{tokens} {windowPct} {ceiling} {raw} {room} {change} {linePct} {leftPct}`——宿主只要覆盖首句就能把整张压力图写进**一行**。`{pct}` 现在也是**窗口口径**(`tokens ÷ raw`)而非内核的触发线口径,两口径并存正是「58% vs 31%」的成因 |
+| P2 | nudge 紧急档首句 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.emergency) | "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs."(B6 后不再内嵌 philosophy) | `{pct}` + 与 P1 同一组数字占位符(`{philosophy}` 同上) |
+| P3 | nudge 指导行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.guidance) | 默认 = kernel `HOW_TO_COMPRESS_RULES` 全文(KEEP/DROP/PRIORITY/格式),但模板路径的 B6 会在渲染后**摘除**该段;宿主自定义的 guidance 文案(kernel 原文之外)不受影响 | 无 |
 | P4 | nudge tier 蒸馏行 | `src/nudge.ts`(buildNudgeText) | "Tier 2: 1 tier-1 block(s) distillable (4750 tokens) — compress their summary node(s) [seqs …]…" | `{tier} {count} {prevTier} {tokens} {seqs}` |
 | P8 | nudge 上下文分解 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.breakdown) | "Context breakdown: 0K system \| 134K tool \| 0K summaries \| 10K code \| 7K text"(对齐 kernel `formatBreakdown`) | `{system} {tool} {summaries} {code} {text}` |
-| P9 | nudge 增长行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.growth) | "+26K since last nudge" | `{growth}` |
+| P9 | nudge 变化行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.change) | "+26K since last nudge" / "-26K since last nudge"(带符号——上一次折叠造成的收缩同样是模型需要知道的动向) | `{change}`(已含符号,值以 K 为单位取整) |
 | P10 | nudge 批量提示 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.tip) | "💡 Compress all ranges in one call (pass multiple content entries: `content: [{...}, {...}]`)." | 无 |
+| P11 | nudge 折叠成本行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.cacheCost) | "Since last compress: +{uncached} uncached input tokens billed ({count} compress(es) so far) — …" | `{uncached}` `{count}`；**只在模板路径渲染**——默认内核路径的正文由 `renderNudgeText` 拼装，不经过 `cacheCostLine`，因此覆盖该槽本身不会把该行加进默认 nudge（要它出现必须同时覆盖 `nudge.normal` 等任一整段模板，从而进入模板路径）|
+| P12 | nudge 上下文长度行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.caliber) | "Context: 118563t (45% of the 262144t window)." —— 唯一权威值 = 上一步 provider 计费返回的 prompt 长度(`inputTokens + cacheReadTokens + cacheWriteTokens`),百分比**只有一个分母 = 窗口** | `{tokens} {windowPct} {raw}` |
+| P13 | nudge 宿主触发线行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.hostPressure) | "Host pruning line: 75% of the window, 30% of the window left to it." —— 两个百分比同样除以**窗口**,不出现「占预算 n%」这种把触发线当 100% 的第二分母(实测:「58%(占可用预算)」与界面 31% 对不上,被读成算错) | `{ceiling} {raw} {room} {linePct} {leftPct}`——只有绝对 token 数与窗口口径的百分比。触发线口径的 `{budgetPct}` 与诊断字段 `{ratio} {source} {output} {headroom}` 已从该槽删除:前者是混分母的入口,后者属于 `acp_status` 的 `Host pressure:` 行 |
+| P14 | nudge 快照说明行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.snapshot) | "Figures are the billed prompt at injection time; they do not refresh in place." —— nudge 是 durable 行,数字不随后续请求刷新;不写这句,「45%」看着像坏掉的实时仪表 | `{seq}` |
 | P5 | nudge 范围表 | `src/nudge.ts`(rangeTable) | 表头 "Surface: …" + 标题 + 每行 + 表尾调用语法 | 表头 `{surface}`;标题 `{count}`;行 `{start} {end} {count} {tokens}`;表尾无 |
 | P6 | system prompt(一次性) | `src/system-prompt.ts` | 整段 ACP 指导:效率通知框架 + philosophy + WHEN TO/WHEN NOT + HOW_TO_COMPRESS_RULES + 工具描述 + tier 蒸馏/浓缩规则 | `{philosophy}` `{howToCompressRules}` `{tier2DistillRules}` `{tier3CondenseRules}` |
 | P7 | 工具描述 | `src/prompts.ts` `DEFAULT_PROMPTS.tools.*` | compress / recall / acp_status 的 description | 无 |
@@ -97,7 +101,7 @@ compress({ content: [{ startSeq, endSeq, summary }] })
 - `{ startSeq, endSeq, summary }` 含空格/逗号,不是标识符 token → **原样保留**;
 - 渲染时只替换该槽位**允许列表内**的名字,其余花括号一律字面输出。
 
-**安全性已逐字核验**:`COMPRESS_PHILOSOPHY` 全文**零个花括号**;nudge 默认模板、范围表四段、系统提示模板、四个工具描述中的所有字面花括号均为"花括号后跟空格"(如 `compress({ content: …`)或"空格后跟花括号",均不匹配占位符正则。解法成立。
+**安全性已逐字核验**:`COMPRESS_PHILOSOPHY` 全文**零个花括号**;nudge 默认模板、范围表四段、系统提示模板、全部工具描述中的所有字面花括号均为"花括号后跟空格"(如 `compress({ content: …`)或"空格后跟花括号",均不匹配占位符正则。解法成立。
 
 ### 3.2 渲染函数
 
@@ -142,9 +146,9 @@ type PromptInput = string | null
 type PromptOverride<T> = { [K in keyof T]?: PromptInput }
 
 export interface NudgePrompts {
-  /** P1 普通档首句。占位符:{pct}（`{philosophy}` 仍被接受,但 B6 会摘除渲染出的哲学段) */
+  /** P1 普通档首句。占位符:{pct} + P12–P14 的全部数字占位符(`{philosophy}` 仍被接受,但 B6 会摘除渲染出的哲学段) */
   normal: string
-  /** P2 紧急档首句。占位符:{pct}（`{philosophy}` 同上) */
+  /** P2 紧急档首句。占位符同 P1(`{philosophy}` 同上) */
   emergency: string
   /** P3 指导行(默认 = kernel HOW_TO_COMPRESS_RULES;B6 渲染后摘除) */
   guidance: string
@@ -152,10 +156,18 @@ export interface NudgePrompts {
   tier: string
   /** P8 上下文分解。占位符:{system} {tool} {summaries} {code} {text} */
   breakdown: string
-  /** P9 增长行。占位符:{growth} */
-  growth: string
+  /** P9 变化行(带符号)。占位符:{change} */
+  change: string
   /** P10 批量压缩提示。无占位符 */
   tip: string
+  /** P11 折叠成本行。占位符:{uncached} {count} */
+  cacheCost: string
+  /** P12 上下文长度行(唯一分母 = 窗口)。占位符:{tokens} {windowPct} {raw} */
+  caliber: string
+  /** P13 宿主剪枝触发线行(同样只以窗口为分母)。占位符:{ceiling} {raw} {room} {linePct} {leftPct} */
+  hostPressure: string
+  /** P14 快照说明行。占位符:{seq} */
+  snapshot: string
 }
 export interface RangeTablePrompts {
   /** P5 表头。占位符:{surface} */
@@ -289,10 +301,13 @@ buildNudgeText(nudge, emergency, session, prompts):
 nudge: {
   normal:    'This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.\n\n{philosophy}',
   emergency: '⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.\n\n{philosophy}',
-  guidance:  HOW_TO_COMPRESS_RULES,   // kernel 导入,见 acp-kernel/src/compression-rules.ts
+  guidance:  HOW_TO_COMPRESS_RULES,   // kernel 导入,见 src/kernel/compression-rules.ts（内核已内化，不再有 acp-kernel 包）
   tier:      'Tier {tier}: {count} tier-{prevTier} block(s) distillable ({tokens} tokens) — compress their summary node(s) [seqs {seqs}] to reclaim the original messages.',
   breakdown: 'Context breakdown: {system}K system | {tool}K tool | {summaries}K summaries | {code}K code | {text}K text',
-  growth:    '+{growth}K since last nudge',
+  change:    '{change}K since last nudge',
+  caliber:     'Context: {tokens}t ({windowPct}% of the {raw}t window).',
+  hostPressure: 'Host pruning line: {linePct}% of the window, {leftPct}% of the window left to it.',
+  snapshot:    'Figures are the billed prompt at injection time; they do not refresh in place.',
   tip:       '💡 Compress all ranges in one call (pass multiple content entries: `content: [{...}, {...}]`).',
 }
 ```
@@ -358,7 +373,7 @@ systemPromptTemplate:
 
 ```ts
 tools: {
-  compress:      'Replace older conversation ranges with dense summaries you write. Each message seq is a surface reference. Single range: compress({ content: [{ startSeq, endSeq, summary }] }). Batch multiple unrelated ranges in one call (each content entry becomes its own block); keep ranges disjoint. Never compress content the current step is actively using. Compress boundaries are SURFACE SEQS (acp_status Surface: row, latest nudge table). The block refs (bN, e.g. b1) that acp_status COMPRESSED BLOCKS shows are ALSO valid boundaries — naming the checkpoint node of a block is exactly how you DISTILL that block (tier 2/3); recall takes the same bN. Drilldown mN refs (e.g. m00306) are ALSO accepted as startSeq/endSeq — they are auto-mapped to the live surface seq; an unknown mN (never assigned on the current surface) fails with guidance. Seq refs must come from the CURRENT surface (acp_status or the latest nudge): a span whose edges were shadowed by an earlier compress is auto-remapped to its still-live content, a fully compressed span is reported as already compressed, and invented/other-session seqs fail with guidance. Good compression moments: stage or subtask completion whose details you have fully consumed and will not re-check, strategy switches, intermediate milestones, and wrapping up failed exploration — when the details are consumed and no longer critical for the task ahead. Before compressing, ask: will I need to re-verify any detail from this range in this task? If yes, keep it live. When you write a summary, turn dead-end exploration into a conclusion (what was tried, why it failed, the next step) — not a blow-by-blow; and keep the summary the ONLY record: self-contained, so a later reader (or you, after a recall) can continue without the original. Optional verifiedReadings: string[] per content entry records acceptance readings that are already green (e.g. "t0-fastpath 8/8") — stored structurally on the compaction event so later steps need not re-run them. Engine-picked fold: compress({ condense: { summary } }) lets the engine elect the LARGEST eligible continuous run of the current surface and fold it in ONE replace while you write the handoff note — that note must carry ## Goal and ## Next. A fold makes the next request re-prefill every token AFTER the rewrite point ONCE, so the rewrite point IS the lever: prefer the LATEST consumed stretch and batch consumed spans into one call rather than folding small spans repeatedly.',
+  compress:      'Replace older conversation ranges with dense summaries you write. Each message seq is a surface reference. Single range: compress({ content: [{ startSeq, endSeq, summary }] }). Batch multiple unrelated ranges in one call (each content entry becomes its own block); keep ranges disjoint. Never compress content the current step is actively using. Compress boundaries are SURFACE SEQS (acp_status Surface: row, latest nudge table). The block refs (bN, e.g. b1) that acp_status COMPRESSED BLOCKS shows are ALSO valid boundaries — naming the checkpoint node of a block is exactly how you DISTILL that block (tier 2/3); recall takes the same bN. Drilldown mN refs (e.g. m00306) are ALSO accepted as startSeq/endSeq — they are auto-mapped to the live surface seq; an unknown mN (never assigned on the current surface) fails with guidance. Seq refs must come from the CURRENT surface (acp_status or the latest nudge): a span whose edges were shadowed by an earlier compress is auto-remapped to its still-live content, a fully compressed span is reported as already compressed, and invented/other-session seqs fail with guidance. Good compression moments: stage or subtask completion whose details you have fully consumed and will not re-check, strategy switches, intermediate milestones, and wrapping up failed exploration — when the details are consumed and no longer critical for the task ahead. Before compressing, ask: will I need to re-verify any detail from this range in this task? If yes, keep it live. When you write a summary, turn dead-end exploration into a conclusion (what was tried, why it failed, the next step) — not a blow-by-blow; and keep the summary the ONLY record: self-contained, so a later reader (or you, after a recall) can continue without the original. Optional verifiedReadings: string[] per content entry records acceptance readings that are already green (e.g. "t0-fastpath 8/8") — stored structurally on the compaction event so later steps need not re-run them. Engine-picked fold: compress({ condense: { summary } }) lets the engine elect the LARGEST eligible continuous run of the current surface and fold it in ONE replace while you write the handoff note — that note should carry ## Task and ## Now (a missing heading warns, it does not refuse). A fold makes the next request re-prefill every token AFTER the rewrite point ONCE, so the rewrite point IS the lever: prefer the LATEST consumed stretch and batch consumed spans into one call rather than folding small spans repeatedly.',
   recall:        'Recall content the visible context no longer carries — ONE tool, two mutually exclusive forms. SEARCH: recall({ query: "CONTEXT_WINDOW_EXCEEDED" }) scores the compressed-block summaries, the folded originals AND the still-visible surface, and prints one ref per hit (block bN, a still-visible seq, or the block that owns a folded seq) — when a summary lacks a detail you need (exact values, error strings, decisions, verbatim code), SEARCH the compressed blocks FIRST — never guess or reconstruct from memory, then read only that block to recover the original. READ: recall({ blockId: "b1" }) dumps a block\'s original messages read-only (the bN ref acp_status lists, or a compaction id / prefix from a search hit; large blocks page — pass offset/pageLimit and follow the continue hint, and locate the page you need with a query first), and recall({ seq: 42 }) returns ONE event\'s original text (pass chars to read past the 20000-char cut; works after a fold because the log keeps the bytes). One call is one form: query + blockId/seq in the same call is refused. Examples: recall({ query: "AUTH_TOKEN_TTL" }) · recall({ blockId: "b1", offset: 0, pageLimit: 50 }).',
   acpStatus:     'Context status: overview of the current context — CONTEXT BREAKDOWN (tool/text/summaries token shares of the visible total), COMPRESSED BLOCKS ledger, and the nudge decision. No args = overview. Percentages are shares of the visible content, not the context window. Note: the block refs in COMPRESSED BLOCKS (bN, e.g. b1) work in BOTH tools — recall({ blockId: "bN" }) reads the block, and compress accepts bN as a boundary to DISTILL that block (tier 2/3); plain spans use the Surface: seq range. Drilldown: detail:"compressed" for the per-block list, detail:"visible" for the merged foldable ranges, detail:"messages" for every visible message; no detail = overview. tool narrows to one tool name (detail:"messages" only), sort reorders (size/time/tool; age for compressed), limit caps rows (default 30). Drilldown row refs are kernel ids (mN) — feed them straight to compress as startSeq/endSeq (auto-mapped to the live surface seq); bN also works as a compress boundary (it distills that block), Surface: seqs cover plain spans.',
 }
@@ -408,7 +423,7 @@ tools: {
 7. **占位符替换**:`normal: '上下文 {pct}%'` 渲染出正确百分比;
 8. **未知占位符抛错**:`normal: '…{pctt}…'` → throw,错误信息含槽位路径 `prompts.nudge.normal`;
 9. **已知占位符缺值抛错(I6)**:`renderTemplate('{tokens}', {})` → throw;
-10. **空串删除行(I5/N1)**:`guidance: ''` + `breakdown: ''` + `growth: ''` + `tip: ''` 的 nudge(有范围会话)完整字节 === `frame + '\n' + rangeTable`——不含 guidance/breakdown/tip 文本,表前恰 1 空行(由范围表前导元素提供);
+10. **空串删除行(I5/N1)**:`guidance: ''` + `breakdown: ''` + `change: ''` + `tip: ''` 的 nudge(有范围会话)完整字节 === `frame + '\n' + rangeTable`——不含 guidance/breakdown/tip 文本,表前恰 1 空行(由范围表前导元素提供);同理 `caliber: ''` + `hostPressure: ''` 删掉整段英文压力行(纯中文覆盖靠这两句清空,只留自定义首句),`snapshot: ''` 只删快照说明行;
 11. **tokens 兜底回归(B2)**:pending 缺失(pendingT2/pendingT3 为 undefined)的 tier nudge 渲染出 `(0 tokens)` 而非 `( tokens)`;**注(S3)**:`NudgeBreakdown.pendingT2/pendingT3` 在 acp-kernel 类型里是**必填** number(types.d.ts:183-185),测试构造缺省时需类型断言(项目无 `as any`,用 `as never`/省略字段 cast,与现有 nudge.test.ts:117 同法);
 12. **接线集成测试(B1)**:构造带 `prompts: resolvePrompts({ nudge: { normal: 'CUSTOM {pct}' } })` 的 env → `buildNudge` → 注入消息以 `CUSTOM` 开头(转发缺失时是默认文案,测试红);
 13. **中文覆盖冒烟**:整套中文 nudge + 范围表 + system prompt 渲染,断言关键中文子串(i18n 场景可用;**v5 扩展**:中文覆盖新增 breakdown/growth/tip 槽位 + `{howToCompressRules}` 占位符);

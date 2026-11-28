@@ -1,67 +1,19 @@
-/** Condense copy: payback formatting, refusal/note text, note weight rules. */
-
 /**
- * M3 — the three model tools: compress / recall / acp_status, registered
- * through `ctx.tools` (defineTool).
+ * Condense copy: how a fold is REPORTED — payback formatting, the refusal text
+ * that names the gate, note shape and the note WEIGHT rule.
  *
- * compress is the heart of ACP: the model writes the summary and the tool
- * lands it as a durable surface replacement (no second LLM summarization
- * call). recall is the ONE way back into the log — either a SEARCH over the
- * block summaries, the shadowed originals and the still-visible surface
- * (`query`), or a READ of original bytes (`blockId` / `seq`); the two forms
- * are mutually exclusive, so the model face carries one schema instead of two.
- * acp_status reports the block ledger and pressure.
- * @module billion-context-dsh/tools
+ * Every number in this copy must speak one unit and one caliber: the refusal and
+ * the rows next to it are read together, and a mixed caliber is what made a
+ * model retry a fold that had already passed (an earlier pass G9).
  */
 
-import { defineTool, ToolArgsError, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { buildStatusReport, defaultCountTokens, searchBlocks, type CompressionCore, type MessageRole, type SearchDoc } from './kernel/index.ts'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { AcpStateStore } from './state.ts'
-import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
-import { resolveTokenCount } from './nudge.ts'
-import { routeFor, type AcpWindow } from './window.ts'
-import {
-  AlreadyCompressedRangeError,
-  buildCompressibleSeqRanges,
-  blockIdOfKernelRef,
-  blockRefForSummarySeq,
-  belowWorkingSetFloor,
-  MIN_CONDENSE_SPAN_TOKENS,
-  blockRegistry,
-  compactionIdsOfKernelBlocks,
-  expandShadowedSeqs,
-  guardedSurfaceSeqsOf,
-  type KernelRangeView,
-  type SeqCompressibleRange,
-  isExactSurfaceSpan,
-  rebuildBlockLedger,
-  resolveSurfaceRange,
-  runCompactionTransaction,
-  liveCheckpointCarriersInSpan,
-  shadowedSeqsOf,
-  stripOrphanedSurfaceToolMessages,
-  summarySeqOfKernelBlock,
-  openToolCallIds,
-  protectedSurfaceSeqs,
-  sliceDecompressPage,
-  surfaceSuffixTokens,
-  surfaceSummary,
-  DEFAULT_DECOMPRESS_PAGE,
-  DEFAULT_DECOMPRESS_PAGE_CHARS,
-  foldSpanPricing,
-  type FoldPricing,
-  type ResolvedSurfaceRange,
-} from './region.ts'
-import { allLogMessages, attachmentsOfEvent, buildToolCallIndex, classifySurfaceEvent, eventsToCoreMessages, extractEventText, isAgentInstructionsRow, isCheckpointNode, isRealUserTurn, isSkillCatalogRow, surfaceEventsOf, toolCallsOf, withSummaryFramePrefix } from './messages.ts'
-import { shadowedTokensViaMeter } from './host-tokens.ts'
-import { lastRequestInput, peakRequestInput, providerUsage, recordCompressCost, totalRequestInput } from './usage.ts'
-import { eventAtOf, sessionEventsOf } from './session-events.ts'
-import { DEFAULT_PROMPTS, DEFAULT_RESOLVED, DEFAULT_TOOL_PARAM_TEXTS, type ResolvedPrompts } from './prompts.ts'
-import { callHint, type ResolvedCallStyle } from './ptc.ts'
-import type { SettingsCommandSurface } from './settings.ts'
-import type { PresetName } from './presets.ts'
+import { defaultCountTokens } from './kernel/index.ts'
+
+import { MIN_CONDENSE_SPAN_TOKENS } from './region.ts'
+import { withSummaryFramePrefix } from './messages.ts'
+
+import { billedTokens } from './usage.ts'
+
 import { CondensePick } from './condense-elect.ts'
 
 /** `1.0` — one decimal, the way every refusal/recommendation prints a payback. */
@@ -95,6 +47,8 @@ export function condenseNoCandidateReason(input: {
     readonly endSeq: number
     readonly tokens: number
     readonly keptTokens: number
+    /** REAL (non-injected) tokens left on the surface — the quantity the floor compares. */
+    readonly workingSet: number
     readonly foldCostTokens: number
     readonly failed: ReadonlyArray<'capacity'>
   }
@@ -103,18 +57,23 @@ export function condenseNoCandidateReason(input: {
   readonly payback: number | null
   readonly eligibleRangeCount: number
   readonly guardedRowCount: number
+  /** Same caliber the rows and the floor are printed in (an earlier pass G9). */
+  readonly caliber?: { readonly ratio: number; readonly label: string }
 }): string {
   const { nearest } = input
+  const ratio = input.caliber?.ratio ?? 1
+  const label = input.caliber?.label ?? 'local-est'
+  const show = (tokens: number): number => billedTokens(tokens, ratio)
   const lines: string[] = []
   // seq VALUES are locally non-monotonic (a checkpoint node carries a much higher seq
   // than its neighbours), so a ""seqs 20..12"" headline reads like a bug. Lead with the
   // positional run and name the seqs only as the anchorable identity.
-  lines.push(`the closest shape covers surface rows ${input.startIndex}..${input.endIndex} (seqs ${nearest.startSeq}..${nearest.endSeq}): it removes ~${nearest.tokens} tokens`)
+  lines.push(`the closest shape covers surface rows ${input.startIndex}..${input.endIndex} (seqs ${nearest.startSeq}..${nearest.endSeq}): it removes ~${show(nearest.tokens)} tokens (${label})`)
   if (nearest.failed.includes('capacity')) {
     if (nearest.tokens < MIN_CONDENSE_SPAN_TOKENS) {
-      lines.push(`  · capacity gate: ~${nearest.tokens} tokens is under the ~${MIN_CONDENSE_SPAN_TOKENS}-token minimum a condense must reach to carry a handoff note at all`)
+      lines.push(`  · capacity gate: ~${show(nearest.tokens)} tokens is under the ~${show(MIN_CONDENSE_SPAN_TOKENS)}-token minimum a condense must reach to carry a handoff note at all`)
     } else {
-      lines.push(`  · capacity gate: folding it leaves ~${nearest.keptTokens} live, under the working-set floor ~${input.floorTokens} (short by ~${Math.max(0, input.floorTokens - nearest.keptTokens)}). The floor is not bypassable by waiting — only \`force:true\` crosses it`)
+      lines.push(`  · capacity gate: folding it leaves ~${show(nearest.workingSet)} tokens of REAL conversation (injected rows and the note are not working memory), under the working-set floor ~${show(input.floorTokens)} (short by ~${show(Math.max(0, input.floorTokens - nearest.workingSet))}). The floor is not bypassable by waiting — only \`force:true\` crosses it`)
     }
   }
   lines.push(`${input.eligibleRangeCount} foldable run(s) remain; ${input.guardedRowCount} more row(s) are guard-protected (current instruction copies, the newest skill catalog, the active user turn) and cannot join any fold. This election has NO fallback: it folds a shape that passes the capacity gate, or it folds nothing.`)
@@ -129,7 +88,20 @@ export function condenseNoCandidateReason(input: {
  * nothing to fold was told to widen into a guard. Both are loops. Exported so
  * every branch is testable without building three fixtures.
  */
-export function condenseFloorRefusal(pick: CondensePick, floor: number, requestLiveTokens?: number): string {
+export function condenseFloorRefusal(pick: CondensePick, floor: number, requestLiveTokens?: number, caliber?: {
+  readonly ratio: number
+  readonly label: string
+}): string {
+  // an earlier pass G9: a refusal and the rows next to it must speak ONE unit. Every
+  // figure here is a local estimate scaled by the SAME ratio the range table and
+  // acp_status use, and the label says which caliber produced it — a `local-est`
+  // floor next to a billed `live` reads as a contradiction the model cannot act on.
+  // Only the PRINTED number converts; the gate arithmetic above is local, and
+  // `requestLiveTokens` is already a billed figure (it comes from the log's newest
+  // request), so it is never multiplied again.
+  const ratio = caliber?.ratio ?? 1
+  const label = caliber?.label ?? 'local-est'
+  const show = (tokens: number): number => billedTokens(tokens, ratio)
   const first = pick.spans[0]!
   const last = pick.spans[pick.spans.length - 1]!
   const payback = paybackLabel(pick.foldCostTokens, pick.tokens)
@@ -145,7 +117,7 @@ export function condenseFloorRefusal(pick: CondensePick, floor: number, requestL
     : pick.kind === 'distill'
       ? `1 distilled range (cross-barrier tier 2)`
       : `1 span (no multi-span batch cleared the gates either)`
-  const head = `compress: condense refused seqs ${first.start}..${last.end} — the engine elected ${shape} totaling ${pick.tokens}t; folding them costs ${pick.foldCostTokens}t of re-prefill (pays back in ${payback}) and leaves ~${pick.keptTokens} live.\n`
+  const head = `compress: condense refused seqs ${first.start}..${last.end} — the engine elected ${shape} totaling ${show(pick.tokens)}t; folding them costs ${show(pick.foldCostTokens)}t of re-prefill (pays back in ${payback}) and leaves ~${show(pick.keptTokens)} live (${label}).\n`
   const lines: string[] = []
   if (!pick.gates.capacity) {
     // 2026-11-26 (live session 011470e0): the refusal's `live` and acp_status's
@@ -156,7 +128,7 @@ export function condenseFloorRefusal(pick: CondensePick, floor: number, requestL
     const headNote = requestLiveTokens === undefined
       ? ' — the request-input live shown by acp_status additionally counts the fixed head (system prompt, tool registry, injected rows)'
       : ` (surface estimate; request input live is ~${requestLiveTokens} — the difference is the fixed head: system prompt, tool registry, injected rows)`
-    lines.push(`  · floor gate: ~${pick.keptTokens} live${headNote} is under the working-set floor ~${floor} (short by ~${Math.max(0, floor - pick.keptTokens)}), so folding it strands the working set. Fold a SMALLER span instead — a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`)
+    lines.push(`  · floor gate: ~${show(pick.workingSetTokens)} tokens of REAL conversation stay on the surface${headNote} — under the working-set floor ~${show(floor)} (short by ~${show(Math.max(0, floor - pick.workingSetTokens))}), so folding it strands the working set. Fold a SMALLER span instead — a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`)
     // 2026-11-26 live sessions: the earlier copy mentioned force in passing and the
     // model never used it — the session stalled at high pressure. Make the bypass
     // the EXPLICIT recommendation, with the exact call shape ready to copy.
@@ -165,7 +137,7 @@ export function condenseFloorRefusal(pick: CondensePick, floor: number, requestL
   if (lines.length === 0) {
     // No gate is actually failing (only reachable if a caller ignored the election):
     // say so plainly instead of inventing a reason.
-    lines.push(`  · every gate passes for this shape (~${pick.keptTokens} live, payback ${payback}) — it was not folded for another reason; retry it unchanged.`)
+    lines.push(`  · every gate passes for this shape (~${show(pick.keptTokens)} live, payback ${payback}) — it was not folded for another reason; retry it unchanged.`)
   }
   lines.push(`  Batch only spans you would fold anyway: one call pays ONE re-prefill measured from its EARLIEST rewrite point.`)
   return head + lines.join('\n')
@@ -312,19 +284,18 @@ export const CONDENSE_BATCH_SPLIT_TOKENS = 80_000
  */
 export const FORCED_BATCH_MIN_ADVANTAGE = 2
 
-
-/**
- * 段级 note（segment note, 2026-11-27）：批内 note dedup 之后，指针块覆盖的每段
- * 只留一行指针，该段自己的细节（做了什么/结论/关键值/遗留）没有段级区分。两个
- * 补法（引擎绝不自己摘要的铁律不变）：
- *  a. 模型在 `condense.spans` 里逐段写 note（主路径）；
- *  b. 模型没写时，指针块自动带一行从 surface 元数据生成的机械描述（兜底）。
- *
- * 权重关系（写实现时必须保持的约束）：`noteWeightRatio` / `MAX_HANDOFF_NOTE_TOKENS`
- * 只约束**全局 handoff note** 的写入；段级 note 是指针块上的**新增信息**，不进全局
- * note 的预算，也不触发权重拒绝——否则段级细节会挤占全局 note 的 35% 份额，模型
- * 就不敢写段级 note 了。防膨胀改用独立的字符上限（见下）。
- */
+// ── 段级 note（segment note, 2026-11-27）────────────────────────────────
+// 批内 note dedup 之后，指针块覆盖的每段只留一行指针，该段自己的细节
+// （做了什么/结论/关键值/遗留）没有段级区分。两个补法（引擎绝不自己摘要的
+// 铁律不变）：
+//   a. 模型在 `condense.spans` 里逐段写 note（主路径）；
+//   b. 模型没写时，指针块自动带一行从 surface 元数据生成的机械描述（兜底）。
+//
+// 权重关系（写实现时必须保持的约束）：`noteWeightRatio` /
+// `MAX_HANDOFF_NOTE_TOKENS` 只约束**全局 handoff note** 的写入；段级 note 是指
+// 针块上的**新增信息**，不进全局 note 的预算，也不触发权重拒绝——否则段级细节
+// 会挤占全局 note 的 35% 份额，模型就不敢写段级 note 了。防膨胀改用独立的字符
+// 上限（见下）。
 
 /** 单条模型段级 note 的字符上限：1-3 行小结，超长截尾。 */
 export const MAX_SEGMENT_NOTE_CHARS = 600
@@ -395,7 +366,7 @@ export function mechanicalSpanLine(start: number, end: number, messages: number,
  * Verification, Dead ends) while the model under the information-first doctrine
  * puts exactly those sections late in the note. Keeping every heading means the
  * truncated note still SHOWS which fields existed; a resumed reader can ask for
- * the missing body through decompress instead of never learning the field was
+ * the missing body through recall instead of never learning the field was
  * there. A heading line costs ~3-5 tokens — bounded by the heading count, not by
  * the note size. Truncating costs nothing; refusing costs the model a full
  * rewrite, and output tokens are priced well above cached input.
@@ -409,34 +380,45 @@ export function truncateNoteToCeiling(note: string, maxTokens: number): { note: 
   const isHeadingLine = (line: string): boolean => /^#{1,4}\s/.test(line) || /^\*\*[^*]+\*\*\s*$/.test(line)
   const kept: string[] = []
   let used = 0
+  // Has any BODY line survived yet? Headings alone do not count: they are ~3-5t
+  // each and carry no content, so a note whose first body line is one long
+  // paragraph (a CJK briefing is routinely one line per section) would otherwise
+  // survive as a skeleton of headings only — and the caller's usable-token floor
+  // would then reject the whole distill.
+  let bodyKept = false
   for (const line of note.split('\n')) {
     const isHeading = isHeadingLine(line)
     const lineTokens = defaultCountTokens(line) + 1 // + newline
     if (used + lineTokens > maxTokens && !(isHeading && used < maxTokens)) {
-      // A single-LINE note (no \n at all — e.g. a big TIER_SUMMARY) used to be dropped
-      // WHOLE here: kept stayed empty, the truncated note was '', and the caller's
-      // usable-token floor then rejected the distill outright — costing the model a
-      // full rewrite instead of the documented "truncating costs nothing" contract.
-      // When NOTHING is kept yet and the budget is positive, cut the line BY
-      // CHARACTERS (head-kept) instead of dropping it whole.
-      if (used === 0 && maxTokens > 0) {
+      // A line over the budget used to be dropped WHOLE, and the character-level
+      // rescue below fired only when NOTHING had been kept (`used === 0`) — that
+      // covered a single-line note but not the heading-then-one-long-paragraph
+      // shape, which is exactly what a live session hit on 2026-11-28: `## Task`
+      // survived, the body line was dropped whole, the cut landed at ~12t and the
+      // distill was rejected outright, costing the model a full rewrite instead
+      // of the documented "truncating costs nothing" contract. Fill the REMAINING
+      // budget by characters whenever no body line has survived yet.
+      const remaining = maxTokens - used
+      if (remaining > 0 && !bodyKept) {
         let lo = 0
         let hi = line.length
         while (lo < hi) {
           const mid = Math.ceil((lo + hi + 1) / 2)
-          if (defaultCountTokens(line.slice(0, mid)) <= maxTokens) lo = mid
+          if (defaultCountTokens(line.slice(0, mid)) <= remaining) lo = mid
           else hi = mid - 1
         }
         if (lo > 0) {
           const head = line.slice(0, lo)
           kept.push(head)
-          used = defaultCountTokens(head)
+          used += defaultCountTokens(head)
+          bodyKept = true
         }
       }
       break
     }
     kept.push(line)
     used += lineTokens
+    if (!isHeading) bodyKept = true
   }
   const truncated = kept.join('\n')
   return { note: truncated, droppedTokens: Math.max(0, defaultCountTokens(note) - defaultCountTokens(truncated)) }
@@ -447,19 +429,19 @@ export function truncateNoteToCeiling(note: string, maxTokens: number): { note: 
  * MAX_NOTE_WEIGHT_RATIO` — the smallest span that can carry a note this host's models
  * actually write inside the weight cap. The kernel minimum (`minCompressRange`, TOKENS,
  * 1250 by default) sits below this and filters nothing for a handoff span; the real floor is
- * the note's weight (round-13 review Q5: a 750-token election, then the weight gate).
+ * the note's weight (a review pass: a 750-token election, then the weight gate).
  */
 export { MIN_CONDENSE_SPAN_TOKENS }
 
 /**
  * Note weight, priced as the note is STORED: the summary frame prefix the checkpoint node
  * carries is part of what stays resident, so the ratio must count it or a note just under 35%
- * raw would exceed 35% once stored (round-13 review Q1). `storedTokens` lets a caller that
+ * raw would exceed 35% once stored (a review pass). `storedTokens` lets a caller that
  * already counted the stored form pass it in instead of counting twice.
  */
 export function noteWeightRatio(note: string, spanTokens: number, storedTokens?: number): number {
   // A zero-priced span cannot carry ANY note — returning 0 here read as "weightless" and
-  // admitted a note onto a span with nothing to save (round-11 Q7).
+  // admitted a note onto a span with nothing to save (a review pass).
   if (spanTokens <= 0) return Number.POSITIVE_INFINITY
   return (storedTokens ?? defaultCountTokens(withSummaryFramePrefix(note))) / spanTokens
 }

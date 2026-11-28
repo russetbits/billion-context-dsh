@@ -26,6 +26,7 @@ import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { defaultCountTokens } from '../src/kernel/index.ts'
 import { withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
 import { readCompactionSummary, blockRegistry } from '../src/region.ts'
+import { truncateNoteToCeiling } from '../src/condense-note.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
 
@@ -341,4 +342,46 @@ test('DB-8: a thin source also lands on the 300t floor (the band-3 reject is ret
   assert.match(text, /floor 300t/, 'the advisory names the 300t absolute floor: ' + text)
   assert.match(text, /truncated to/, 'the advisory names the truncation: ' + text)
   assert.equal(summaryEvents(session).length, before + 1, 'the block landed')
+})
+
+// ---------------------------------------------------------------- DB-9 / DB-10
+// 2026-11-28 live session (session-d54e3af1): a T2 distill whose note was a
+// skeleton heading followed by ONE long CJK paragraph came back REJECTED. The
+// character-level rescue in truncateNoteToCeiling only fired when nothing at all
+// had been kept, so the heading survived, the paragraph was dropped whole, the
+// cut landed at ~12 usable tokens and the caller rejected the distill — while its
+// own copy claimed the 300t ceiling was "below the ~120t minimum", a sentence
+// contradicting the numbers printed next to it. The model paid a full rewrite.
+const ONE_LONG_PARAGRAPH = '## Task\n' + '压缩预算的这一段是一整行长句，需要按字符截断而不是整行丢掉。'.repeat(40)
+
+test('DB-9: truncateNoteToCeiling fills the remaining budget after a heading-only head', () => {
+  const cut = truncateNoteToCeiling(ONE_LONG_PARAGRAPH, 300)
+  assert.ok(cut.note.includes('## Task'), 'the skeleton heading survives')
+  assert.ok(cut.note.includes('压缩预算'), 'the first body line keeps a head instead of being dropped whole')
+  assert.ok(defaultCountTokens(cut.note) >= 250, `the cut uses the budget (~${defaultCountTokens(cut.note)}t of 300t)`)
+  // The shape the rescue was originally written for must keep working.
+  const single = truncateNoteToCeiling('x'.repeat(4000), 300)
+  assert.ok(single.note.length > 0 && defaultCountTokens(single.note) >= 250, 'a single-line note is cut by characters, not dropped')
+})
+
+test('DB-10: a heading + one long CJK paragraph distill lands truncated, never rejected', async () => {
+  const env = makeEnv()
+  const session = Session.create('db10-cjk-paragraph')
+  appendTurn(session, 1)
+  await tierOneBlocks(session, env, 2, NOTE)
+  const first = checkpointSeqOf(session, 0)
+  const second = checkpointSeqOf(session, 1)
+  const before = summaryEvents(session).length
+  const text = await compressCall(session, env, 'db10', {
+    content: [{ startSeq: String(first), endSeq: String(second), summary: ONE_LONG_PARAGRAPH }],
+  })
+  assert.match(text, /Compressed 1 block/, 'the distill lands: ' + text)
+  assert.doesNotMatch(text, /REJECTED/, 'no outright rejection for a note the budget can carry: ' + text)
+  assert.match(text, /truncated to/, 'the advisory names the truncation: ' + text)
+  assert.doesNotMatch(text, /below the ~\d+t minimum/, 'the refusal never contradicts its own printed ceiling')
+  assert.equal(summaryEvents(session).length, before + 1, 'the block landed')
+  const last = summaryEvents(session)[summaryEvents(session).length - 1]!
+  const storedText = (readCompactionSummary(last as never).summary ?? []).map((b: { text?: string }) => b.text ?? '').join('')
+  assert.ok(storedText.includes('## Task'), 'the stored note keeps the heading')
+  assert.ok(defaultCountTokens(withSummaryFramePrefix(storedText)) >= 200, 'the stored note is a briefing, not a heading skeleton')
 })

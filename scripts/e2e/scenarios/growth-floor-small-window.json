@@ -1,0 +1,19 @@
+{
+  "name": "growth-floor-small-window",
+  "persona": "You are a concise coding agent.",
+  "engine": { "modelContextLimit": 96000, "autoCommand": false },
+  "userTurns": [
+  { "filler": { "topic": "pruning", "count": 880 } },
+  { "filler": { "topic": "ledger", "count": 880 } },
+  { "filler": { "topic": "region", "count": 880 } },
+  { "filler": { "topic": "pairing", "count": 880 } },
+  { "filler": { "topic": "replay", "count": 880 } }
+],
+  "responses": [
+  { "kind": "text", "text": "Noted." },
+  { "kind": "text", "text": "Noted." },
+  { "kind": "text", "text": "Noted." },
+  { "kind": "text", "text": "Noted." },
+  { "kind": "text", "text": "Noted." }
+]
+}

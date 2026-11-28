@@ -3,16 +3,18 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import semver from 'semver'
 
-// The peer contract spans FIVE seam packages the plugin VALUE-imports at
+// The peer contract spans the seam packages the plugin VALUE-imports at
 // runtime (not type-only, so they must resolve to the host's copy, not a
-// stale nested copy): dsh-compaction, dsh-session, dsh-llm, dsh-tools and
-// dsh-settings. All five publish the SAME version line (DSH releases them
-// together) and share one range. dsh-settings historically moved on its own
-// cadence; since issue #190 the band admits lines where the settings service
-// no longer offers `installSection` (≥0.1.7 renamed it SettingsForms) because
-// the engine probes for the method at startup and degrades cleanly there
-// (issue #173 path: the six knobs keep their composition values, /acp-prune
-// config reports unavailable) instead of crashing.
+// stale nested copy): dsh-compaction, dsh-session, dsh-llm, dsh-tools,
+// dsh-settings, dsh-token-meter and dsh-compaction-tool-result-pruner. All of
+// them publish the SAME version line
+// (DSH releases them together) and share one range. dsh-settings historically
+// moved on its own cadence; since issue #190 the band admits lines where the
+// settings service no longer offers `installSection` (≥0.1.7 renamed it
+// SettingsForms) because the engine probes for the method at startup and
+// degrades cleanly there (issue #173 path: the six knobs keep their
+// composition values, /acp-prune config reports unavailable) instead of
+// crashing.
 //
 // ISSUE #136 — the range floors at the 0.1.5 line. The replace surfaceOp
 // protocol is DRAFTED per session version by a strict validator that accepts
@@ -57,8 +59,8 @@ const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),
 
 // The runtime VALUE-imported seam packages (matches what dist/index.js pulls
 // in). cordis is also a peer but ships on a 4.x line and is NOT part of this
-// seam version band, so it is excluded — these five move in lockstep with the
-// DSH host.
+// seam version band, so it is excluded — the seam packages move in lockstep
+// with the DSH host.
 // dsh-settings joined this list with the 0.1.5 seam: the plugin calls
 // `settingsProvider.installSection(...)`, which the older standalone
 // `installSettingsSection(ctx, ns, schema, entry, hooks)` helper does not
@@ -71,6 +73,25 @@ const seamPeers = [
 	'@deepseek-ai/dsh-llm',
 	'@deepseek-ai/dsh-tools',
 	'@deepseek-ai/dsh-settings',
+	// `src/host-tokens.ts` value-imports `@deepseek-ai/dsh-token-meter/estimate`
+	// — the host's own fixed-heuristic estimator, which replaced our copy of it
+	// (rule 12: shadow claims must be priced by the host, never by a mirror that
+	// can drift). The subpath exists on every published version of the package
+	// (registry metadata checked across 0.1.7-alpha.2 through 0.2.3-alpha.3), so
+	// the whole seam band resolves it, and the host ships the package as a direct
+	// dependency of `dsh` itself.
+	'@deepseek-ai/dsh-token-meter',
+	// `src/tool-result-truncate.ts` value-imports `PRUNE_MARKER`,
+	// `ToolResultPruner`, `codePointLength` and `resolveConfig` from the host
+	// pruner package. Its peer floor used to be `>=0.2.3-alpha.2` — set when the
+	// feature landed, not from verification — and because the host's install gate
+	// semver-checks every `@deepseek-ai/dsh-*` peer against the RUNNING host
+	// version, that floor rejected installs on any 0.2.2 host. The published
+	// `lib/index.js` and `lib/types/index.d.ts` are byte-identical on
+	// 0.2.2-alpha.2 through 0.2.3-alpha.3 (compared from the registry tarballs
+	// on 2026-11-29), so the borrowed surface is line-invariant and the package
+	// now shares the seam band like every other peer.
+	'@deepseek-ai/dsh-compaction-tool-result-pruner',
 ]
 
 for (const peerName of seamPeers) {

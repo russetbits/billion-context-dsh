@@ -4,7 +4,7 @@
  * Pinned contracts:
  * 1. The elected span is the OLDEST consumed prefix. The fold price is the prompt
  *    tail AFTER the rewrite point ONLY — the fixed request head sits before every
- *    rewrite point and is therefore outside that price (round-10 review B1).
+ *    rewrite point and is therefore outside that price (a review pass B1).
  * 2. The CURRENT injected instruction copy is a wall; a SUPERSEDED copy folds with
  *    the run (it cannot come back, and it is most of a long session residue).
  * 3. The note must carry ## Task and ## Now, or nothing lands.
@@ -148,8 +148,8 @@ test('condense elects the largest eligible run and prices it as one re-prefill',
   // landing several blocks in ONE call at ONE rewrite point — the pricing copy
   // below is what this test really pins.
   assert.match(text, /Compressed \d+ block/, 'the elected shape lands')
-  assert.match(text, /condense folds \d+t/, 'the result names what the fold removes')
-  assert.match(text, /re-prefills \d+t once/, 'the result prices the one-time re-prefill')
+  assert.match(text, /condense folds ~?\d+t/, 'the result names what the fold removes')
+  assert.match(text, /re-prefills ~?\d+t once/, 'the result prices the one-time re-prefill')
   assert.match(text, /pays back (in [\d.]+|immediately)/, 'the result states the payback period')
   assert.match(text, /stays resident after it/, 'the result names the durable note cost')
 })
@@ -262,7 +262,7 @@ test('the fold price is the rewrite-point suffix alone, with no overhead hedge',
   const { session } = workFixture('condense-no-sample')
   const result = await compressTool(env).execute({ condense: { summary: NOTE } } as never, execStub(session, 'c-no-sample'))
   const text = (result as { text: string }).text
-  assert.match(text, /condense folds \d+t/, 'the fold lands')
+  assert.match(text, /condense folds ~?\d+t/, 'the fold lands')
   assert.match(text, /every token AFTER the rewrite point/, 'the copy names the real price basis')
   assert.doesNotMatch(text, /fixed request overhead/, 'the head is not part of the fold price (B1)')
   assert.doesNotMatch(text, /LOWER bound/, 'no paired sample is needed, so no hedge is printed')
@@ -276,7 +276,7 @@ test('a paired request sample changes nothing in the fold price copy', async () 
   recordRequestPair(session, 254_000, 250_000)
   const result = await compressTool(env).execute({ condense: { summary: NOTE } } as never, execStub(session, 'c-measured'))
   const text = (result as { text: string }).text
-  assert.match(text, /condense folds \d+t/, 'the fold lands')
+  assert.match(text, /condense folds ~?\d+t/, 'the fold lands')
   assert.doesNotMatch(text, /LOWER bound|fixed request overhead/, 'a sample neither adds a claim nor a hedge')
 })
 
@@ -300,7 +300,7 @@ test('a slow-payback shape elects after M-3 — payback is REPORTED, never gated
 
 
 /**
- * Round-13 review Q5: condense elected a 750-token run, the model wrote a note for it, and the
+ * a review pass: condense elected a 750-token run, the model wrote a note for it, and the
  * write-time weight cap refused it — a turn and a re-prefill burned on a span that can never
  * carry a handoff. The election must refuse such a span up front and say what to do instead.
  */

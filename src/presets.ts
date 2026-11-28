@@ -3,7 +3,7 @@
  * compress, in one word instead of three hand-tuned percentages (issue #105).
  *
  * A preset is a bundle of the three first-class nudge-threshold knobs
- * (`nudgeMinContextLimitPct` / `nudgeMaxContextLimitPct` /
+ * (`nudgeChangeFloorPct` / `nudgeMaxContextLimitPct` /
  * `nudgeEmergencyThresholdPct`). It does NOT touch any other knob: `modelContextLimit`,
  * `autoNudge`, prompts, and the `coreOverrides` escape hatch all stay exactly as
  * configured. The individual thresholds remain fully available and win over the
@@ -20,8 +20,8 @@
  * Runtime hot-reload of the underlying keys rides on issue #75 Phase 1
  * (`settings.yaml` + `/acp-prune config`); surfacing the `preset` alias through that
  * same channel is the small follow-up once Phase 1 lands. The two knobs named in
- * the original request that are NOT first-class engine knobs today — `growthRatio`
- * (exists in acp-kernel as `nudge.growthRatio`, reachable via `coreOverrides`) and
+ * the original request that are NOT first-class engine knobs today — reachable via
+ * `coreOverrides` only — and
  * `protectedLastMessages` (≈ kernel `preserveRecentMessages`) — are deliberately
  * out of scope here; adopting them as named knobs is an owner decision, not a
  * preset detail.
@@ -44,8 +44,9 @@ export const PRESET_NAMES: readonly PresetName[] = [
 export interface NudgePreset {
   /** Plain-language one-liner describing the tier's trade-off. */
   readonly label: string
-  /** Nudge window lower bound (usage fraction; the threshold gate floor). */
-  readonly nudgeMinContextLimitPct: number
+  /** How far the billed context has to move — in either direction, as a fraction
+   *  of the window — before the next nudge is worth showing. */
+  readonly nudgeChangeFloorPct: number
   /** Over-limit guarantee line — above this the nudge fires regardless of growth. */
   readonly nudgeMaxContextLimitPct: number
   /** Emergency nudge threshold (bypasses the per-turn dedup). */
@@ -53,22 +54,22 @@ export interface NudgePreset {
 }
 
 /**
- * The five tiers. Every row satisfies the kernel invariant
- * `min ≤ max ≤ emergency` (the kernel only WARNS on the reverse — it never rejects
- * the config, so `resolveAcpConfig` rejects an inverted merged triple itself), and
- * all three values move monotonically toward "compress sooner" as you go down
- * the list. Values are fractions of the context window, not token counts.
+ * The five tiers. `nudgeMaxContextLimitPct ≤ nudgeEmergencyThresholdPct` is the
+ * kernel invariant the engine still rejects when inverted; the change floor is a
+ * movement fraction with no ordering against the other two. All values move
+ * monotonically toward "compress sooner" as you go down the list, and all are
+ * fractions of the context window, not token counts.
  */
 export const PRESETS: Readonly<Record<PresetName, NudgePreset>> = {
   preserve: {
     label: 'keep context as long as possible — nudge only close to the limit',
-    nudgeMinContextLimitPct: 0.55,
+    nudgeChangeFloorPct: 0.20,
     nudgeMaxContextLimitPct: 0.78,
     nudgeEmergencyThresholdPct: 0.93,
   },
   relaxed: {
     label: 'light-touch compression — nudges a little earlier than preserve',
-    nudgeMinContextLimitPct: 0.5,
+    nudgeChangeFloorPct: 0.15,
     nudgeMaxContextLimitPct: 0.75,
     nudgeEmergencyThresholdPct: 0.9,
   },
@@ -76,19 +77,19 @@ export const PRESETS: Readonly<Record<PresetName, NudgePreset>> = {
     // == the current out-of-the-box engine defaults (kernel min 0.45, engine
     // max 0.70, engine emergency 0.85): choosing this changes nothing vs today.
     label: 'default balance — the same thresholds the plugin ships with',
-    nudgeMinContextLimitPct: 0.45,
+    nudgeChangeFloorPct: 0.1,
     nudgeMaxContextLimitPct: 0.7,
     nudgeEmergencyThresholdPct: 0.85,
   },
   efficient: {
     label: 'trim more often — favors low token usage over keeping full history',
-    nudgeMinContextLimitPct: 0.4,
+    nudgeChangeFloorPct: 0.08,
     nudgeMaxContextLimitPct: 0.6,
     nudgeEmergencyThresholdPct: 0.78,
   },
   aggressive: {
     label: 'lean context — compresses early and frequently',
-    nudgeMinContextLimitPct: 0.3,
+    nudgeChangeFloorPct: 0.05,
     nudgeMaxContextLimitPct: 0.5,
     nudgeEmergencyThresholdPct: 0.7,
   },

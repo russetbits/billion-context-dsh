@@ -218,5 +218,5 @@ test('issue #201: hideSurfaceSeqs validates the span before writing anything', (
   const prunes = valid.snapshotEvents().filter((event) => event.type === 'compaction/prune')
   assert.equal(prunes.length, 1)
   assert.deepEqual((prunes[0]!.data as { shadowedSeqs: number[] }).shadowedSeqs, [3])
-  assertLogSpansExact(valid.snapshotEvents() as unknown as CompactionLikeEvent[], valid.surface.nodes.map(Number))
+  assertLogSpansExact(valid.snapshotEvents() as unknown as CompactionLikeEvent[])
 })
