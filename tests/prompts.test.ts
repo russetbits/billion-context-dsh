@@ -109,7 +109,7 @@ test('M4/prompts 2: default normal nudge — efficiency note + tip, guidance mov
   const session = buildTextSession(4)
   const text = buildNudgeText(fakeDecision(7, false), false, session, wholeSurfaceRangeView(session))
   // Frame: kernel EFFICIENCY_NOTE verbatim (no "Context usage is at X%" statement)
-  assert.ok(text.startsWith('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'frame starts with efficiency note')
+  assert.ok(text.includes('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'frame starts with efficiency note')
   assert.ok(!text.includes('Context usage is at'), 'no "Context usage is at" usage statement in the nudge')
   // B6（2026-09-08 方案 §4 B6）：哲学段与压缩规则段移出 nudge（已住系统提示/工具描述），
   // 每拍复读同一份 6 KB 文本=重复计费。nudge 只留「该压缩了 + 压缩哪些」。
@@ -118,10 +118,10 @@ test('M4/prompts 2: default normal nudge — efficiency note + tip, guidance mov
   assert.ok(!text.includes('KEEP VERBATIM'), 'KEEP VERBATIM 不在 nudge（B6）')
   // No "suggestion, not a requirement"
   assert.ok(!text.includes('suggestion, not a requirement'), 'no "suggestion, not a requirement"')
-  // Tip at end (M-3: the ENGINE tip replaces the kernel one — the kernel copy
-  // advertised a plain-string content form this schema rejects, and the merged
-  // tip carries the two-shapes contract in one line).
-  assert.ok(text.endsWith('💡 One call is enough: compress({ condense: { summary } }) lets the engine pick the span (folds the OLDEST consumed PREFIX — one block per span: the first carries the full note, later blocks carry a pointer), and compress({ content: [{ startSeq, endSeq, summary }, …] }) batches explicit ranges — content must be an ARRAY (a plain-string content is rejected).'), 'engine tip at end')
+  // Tip at end (M-3: the ENGINE tip replaces the kernel one — the merged tip carries
+  // the two call shapes in one line and names the LIST contract, which is what the
+  // host's oneOf admission now accepts).
+  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine tip at end (before the frame closes)')
 })
 
 test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText path (seq table replaces ref table)', () => {
@@ -131,9 +131,9 @@ test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText pa
   const session = buildTextSession(12)
   const text = buildNudgeText(fakeDecision(50, false), false, session, wholeSurfaceRangeView(session))
   // Kernel frame + tip verbatim；B6 起哲学/规则段被摘掉（改住系统提示）
-  assert.ok(text.startsWith('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'kernel EFFICIENCY_NOTE frame')
+  assert.ok(text.includes('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'kernel EFFICIENCY_NOTE frame')
   assert.ok(!text.includes('HOW TO COMPRESS'), 'B6：规则段不在 nudge')
-  assert.ok(text.endsWith('💡 One call is enough: compress({ condense: { summary } }) lets the engine pick the span (folds the OLDEST consumed PREFIX — one block per span: the first carries the full note, later blocks carry a pointer), and compress({ content: [{ startSeq, endSeq, summary }, …] }) batches explicit ranges — content must be an ARRAY (a plain-string content is rejected).'), 'engine batch tip at end')
+  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine batch tip at end (before the frame closes)')
   // Ref-ID rangesStr replaced by the surface-seq table. The title KEEPS the
   // kernel header format ("N, oldest first") with the seq dialect appended —
   // the kernel mN range rows are what must be gone.
@@ -164,14 +164,14 @@ test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the stand
     resolvePrompts({ nudge: { tip: '自定义尾注' } }),
   )
   assert.ok(templatePath.includes('自定义尾注'), 'host tip replaces the contract line it owns')
-  assert.ok(templatePath.endsWith('自定义尾注'), 'host tip still closes the nudge')
+  assert.ok(templatePath.endsWith('自定义尾注\n</system-reminder>'), 'host tip still closes the nudge (before the frame closes)')
 })
 
 test('M4/prompts 3: default emergency nudge — ⚠️ frame + HOW_TO_COMPRESS_RULES + seq example', () => {
   const session = buildTextSession(4)
   const text = buildNudgeText(fakeDecision(96, true), true, session, wholeSurfaceRangeView(session))
   // Frame: emergency style（B6 起哲学/规则段摘出，只留动作指令）
-  assert.ok(text.startsWith('⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.'), 'emergency frame starts with compress now')
+  assert.ok(text.includes('⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.'), 'emergency frame starts with compress now')
   assert.ok(!text.includes('Compression Philosophy:'), 'B6：哲学段不在 emergency nudge')
   // No "choice and timing are yours"
   assert.ok(!text.includes('choice and timing are yours'), 'no "choice and timing are yours"')
@@ -378,7 +378,7 @@ test('M4/prompts 7: nudge normal template substitutes {pct}', () => {
   const prompts = resolvePrompts({ nudge: { normal: '上下文使用率 {pct}%' } })
   const session = buildTextSession(4)
   const text = buildNudgeText(fakeDecision(7, false), false, session, wholeSurfaceRangeView(session), prompts)
-  assert.ok(text.startsWith('上下文使用率 7%'))
+  assert.ok(text.includes('上下文使用率 7%'))
 })
 
 test('M4/prompts 8: unknown placeholder throws with the slot path', () => {
@@ -416,7 +416,7 @@ test('M4/prompts 10: empty guidance removes the line cleanly (frame + newline + 
   // B6：默认 frame 不再内嵌哲学段（哲学住系统提示）
   const frame = 'Efficiency nudge: compress consumed ranges early to keep context lean — not an overflow warning. A stronger alert appears only if the context is actually full.'
   const text = buildNudgeText(fakeDecision(7, false), false, session, wholeSurfaceRangeView(session), prompts)
-  assert.equal(text, `${frame}\n${rangeTable(session, wholeSurfaceRangeView(session))}`)
+  assert.equal(text, `<system-reminder>\n${frame}\n${rangeTable(session, wholeSurfaceRangeView(session))}\n</system-reminder>`)
   assert.ok(!text.includes('HOW TO COMPRESS'))
   assert.ok(!text.includes('Compress all ranges'))
 })
@@ -464,7 +464,7 @@ test('M4/prompts 12: buildNudge forwards env.prompts into the injected message (
   assert.ok(outcome !== null, 'over-limit nudge fires')
   assert.equal(outcome!.emergency, false)
   const text = outcome!.message.content.map((block) => (block as { text?: string }).text ?? '').join('')
-  assert.ok(text.startsWith('CUSTOM normal '), 'the custom normal frame reached the injected message')
+  assert.ok(text.includes('CUSTOM normal '), 'the custom normal frame reached the injected message')
 })
 
 test('M4/prompts 13: Chinese override smoke (i18n scenario)', () => {
@@ -538,7 +538,7 @@ test('M4/prompts 14: engine-level — config.prompts reaches system prompt secti
   assert.equal(decisionObj.kind, 'enter')
   assert.equal(decisionObj.messages.length, 1, 'the nudge message was appended to the decision')
   const text = decisionObj.messages[0]!.content.map((block) => block.text ?? '').join('')
-  assert.ok(text.startsWith('引擎级自定义 '), 'the custom nudge frame reached the injected message')
+  assert.ok(text.includes('引擎级自定义 '), 'the custom nudge frame reached the injected message')
 })
 
 test('M4/prompts 15: engine construction fails fast on a template typo', () => {

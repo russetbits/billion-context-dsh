@@ -11,6 +11,7 @@
  * @module billion-context-pi-dsh/messages
  */
 
+import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import type { CoreMessage } from './kernel/index.ts'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { eventAtOf, sessionEventsOf } from './session-events.ts'
@@ -34,7 +35,7 @@ import { decodeAcpBlockLedger } from './block-ledger.ts'
 // spelling that serves every admitted line.
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    acpNudge: { kind: 'plugin:acp-nudge' }
+    acpNudge: { kind: 'plugin:acp-nudge' } & ContextFormed
     acpPrune: { kind: 'plugin:billion-context-dsh' }
     // V4 checkpoint producer kind (issue #181): emitted by checkpointSourceFor
     // when the resolved dsh-compaction copy predates the host's v4 writer and

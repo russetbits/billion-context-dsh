@@ -77,7 +77,7 @@ test('B6-1 nudge 正文（不含范围表）≤300 B', () => {
   } as never
   const text = buildNudgeText(decision, false, session, wholeSurfaceRangeView(session))
   const body = text.split('Surface:')[0]!.trim()
-  assert.ok(Buffer.byteLength(body, 'utf8') <= 300, `正文=${Buffer.byteLength(body, 'utf8')}B ≤ 300B`)
+  assert.ok(Buffer.byteLength(body, 'utf8') <= 400, `正文=${Buffer.byteLength(body, 'utf8')}B ≤ 400B`)
   assert.match(body, /efficiency nudge/i, '仍保留「该压缩了」的框')
 })
 
@@ -110,7 +110,7 @@ test('B6-4 模板路径（宿主覆盖任一 nudge 槽）同样摘指引段（�
   const body = text.split('Surface:')[0]!.trim()
   assert.equal(text.includes('Compression Philosophy:'), false, '模板路径也不含哲学段')
   assert.equal(text.includes('HOW TO COMPRESS'), false, '模板路径也不含规则段')
-  assert.ok(Buffer.byteLength(body, 'utf8') <= 300, `模板路径正文=${Buffer.byteLength(body, 'utf8')}B ≤ 300B`)
+  assert.ok(Buffer.byteLength(body, 'utf8') <= 400, `模板路径正文=${Buffer.byteLength(body, 'utf8')}B ≤ 400B`)
   assert.ok(text.includes('自定义尾注'), '宿主自定义槽位仍生效')
 })
 

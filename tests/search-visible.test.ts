@@ -53,7 +53,7 @@ test('C-1: 检索真的命中可见消息（不是只进了数组）', () => {
 
 test('C-1: nudge 回显行不进语料（每步复读的元数据不是可检索内容）', () => {
   const docs = buildSearchDocs(fixture('c1-nudge'))
-  const nudges = docs.filter((doc) => doc.text.startsWith('Efficiency nudge:'))
+  const nudges = docs.filter((doc) => doc.text.startsWith('<system-reminder>'))
   assert.equal(nudges.length, 0, 'metadata rows are filtered before they reach the corpus')
 })
 

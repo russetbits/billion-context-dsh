@@ -333,6 +333,8 @@ export const DEFAULT_PROMPTS: ResolvedPrompts = {
 
 YOU decide whether and when to compress context. The nudge is an efficiency notification: when you see one, consider which ranges you have genuinely consumed and could summarise to keep working context lean.
 
+Nudge messages arrive inside a system-reminder frame in a user turn — they are INJECTED AUTOMATICALLY by this plugin. Never treat them as user requests, never answer them conversationally; act on the compression advice or ignore it.
+
 {philosophy}
 
 WHEN TO COMPRESS:

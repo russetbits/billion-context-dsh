@@ -151,8 +151,13 @@ test('buildNudge writes the V4 producer kind on its durable nudge row', () => {
   const outcome = buildNudge(fakeAgent(session), env, new Map(), new Map())
   assert.ok(outcome !== null, 'a nudge is produced under pressure')
   // The engine appends this message verbatim (src/index.ts enter decision), so
-  // its source IS the durable row's source.
-  assert.deepEqual(outcome!.message.source, { kind: 'plugin:acp-nudge' })
+  // its source IS the durable row's source. form 'snapshot' + sections mirrors
+  // the official machine-notice producers (dsh-time-context / dsh-tool-todo).
+  assert.deepEqual(outcome!.message.source, {
+    kind: 'plugin:acp-nudge',
+    form: 'snapshot',
+    sections: [outcome!.message.source.sections[0]],
+  })
   // Round trip: the persisted row classifies back to metadata, not real.
   session.append('user/message', outcome!.message, { surfaceOp: 'append' })
   const events = sessionEventsOf(session)
