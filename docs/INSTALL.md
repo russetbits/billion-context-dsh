@@ -19,8 +19,8 @@ ln -s "$REPO" ~/.dsh/profiles/web/node_modules/billion-context-dsh
 ### 方式 B：打包安装（发布前验证）
 
 ```bash
-cd /Users/yintianan/GitHub/billion-context-dsh
-npm pack                        # 产出 billion-context-dsh-0.2.1.tgz
+cd /path/to/billion-context-dsh     # 你的 checkout 路径
+npm pack                        # 产出的文件名 = package.json 里的版本号（现 0.3.0）
 mkdir -p ~/.dsh/profiles/web/node_modules
 npm install --prefix ~/.dsh/profiles/web ./billion-context-dsh-*.tgz
 ```
@@ -63,7 +63,7 @@ dsh plugin --profile web add billion-context-dsh
 不受影响：
 
 ```bash
-dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.2.29
+dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.3.0
 ```
 
 建议带 `#<tag>`，拿到与对应 npm 版本完全一致的产物；不带 ref 则装默认分支的最新构建。

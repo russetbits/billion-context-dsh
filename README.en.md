@@ -5,7 +5,7 @@
 > **This repo is a self-maintained fork**
 > The upstream [Tyan66666/billion-context-dsh](https://github.com/Tyan66666/billion-context-dsh) stopped being maintained in 2026-10 and points to the unified upstream [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context). This fork keeps maintaining the **DSH-specific adapter layer**, updating the peer range and dependencies to the DSH host line; links to `Tyan66666/…` issues/PRs remain historical records of the upstream repo (those numbers do not exist here).
 > **⚠️ Beta notice — not for production use**
-> This project (**v0.2.30**) is a work-in-progress beta. The [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) itself is also in **public beta**. **Do not use either in engineering / production environments** — expect breaking changes and rough edges.
+> This project (latest released tag: **v0.3.0**, 2026-11-15) is a work-in-progress beta; changes made after v0.3.0 live on the dev branch and are not yet published under any tag. The [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) itself is also in **public beta**. **Do not use either in engineering / production environments** — expect breaking changes and rough edges.
 
 <p align="center">
 <strong>Built with gratitude on top of these projects</strong> — please give them a ⭐:
@@ -101,7 +101,7 @@ This only installs the package into your project/global store; it does **not** t
 **Install from the git source (`github:` spec — the form the plugin store shows).** Since 2026-11-30 the `dist/` artifacts are NO LONGER committed to this repository (history stripped), so a git-source install **requires a build first**: clone, run `npm install && npm run build`, and place the artifacts into your profile (or fork and push your own tag carrying `dist/`). The npm package remains install-and-go (it ships the built artifacts); pnpm 11's default build-script blocking (`allowBuilds`) only affects the from-source path:
 
 ```bash
-dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.2.30
+dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.3.0
 ```
 
 Prefer a `#<tag>` ref to get artifacts identical to that npm release; without a ref you get the latest default-branch build. Only building the repo yourself (`npm run build`) requires approving build scripts. Background and trade-offs: [docs/git-source-install-design.md](docs/git-source-install-design.md) (issue #92).
