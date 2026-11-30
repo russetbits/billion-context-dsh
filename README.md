@@ -97,7 +97,7 @@ npm install billion-context-dsh
 
 这只把包装进你的项目/全局，**不会**触碰任何 profile——请按下方「两种生效范围与自定义」手写组合行，引擎才会挂载。
 
-**git 源安装（`github:` 规格，插件商店展示的形态）。** 预构建产物 `dist/` 已提交到仓库，从 git 源安装同样开箱即用——**无需任何构建步骤**，pnpm 11 默认拦截构建脚本（`allowBuilds`）的机制对这个包不构成障碍：
+**git 源安装（`github:` 规格，插件商店展示的形态）。** 自 2026-11-30 起 `dist/` 不再提交到仓库（历史已剥离），git 源安装**需要先构建**：clone 后 `npm install && npm run build`，再把产物放进你的 profile（或 fork 后推一个带 `dist/` 的自有 tag）。从 npm 安装仍是开箱即用的（npm 包自带构建产物），pnpm 11 默认拦截构建脚本（`allowBuilds`）的机制只影响从源码构建的路径：
 
 ```bash
 dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.3.0
@@ -215,8 +215,7 @@ DSH 的每个模型请求都派生自其 append-only 会话日志（*surface*）
 
 | 工具 | 作用 |
 | --- | --- |
-| `compress` | 用你书写的紧凑摘要替换 seq 范围（边界自动平衡到 tool-call/result 配对点）；对某块的摘要节点再次压缩 = 分层蒸馏（tier 2/3）。每个 range 可附 `verifiedReadings: string[]`——记录该范围里你实际读过并核实过的文件/章节，随摘要持久化，并在 compress 结果中以 `verified: …` 回显，后续回合不必重读即可知道哪些已核实。`compress({ condense: { summary } })` 是**引擎选段**的折叠：引擎从当前表面挑出**最大的可行连续段**（屏障=各 scope 的最新注入副本、最新 skill 目录、checkpoint 载体、系统节点、活动用户回合；被取代的旧注入副本一起折掉，因为它们不会回来），一次 replace 落地，模型只写交接 note——note 必须含 `## Goal` 与 `## Next`，缺一个就什么都不落。nudge 区间表的 `fold ~N` 是**下一轮要重算的量**：durable replace 之后 slot 只能复用到改写点为止，改写点之后全部重算；改写点之前的固定请求头（system prompt、工具注册表）被暖缓存复用、不计价，落在改写点之后的注入行则算进这段价格。实测 2026-11-15 真调：折后首条 prompt 125,665、`reused` 31,378（未命中 94,287、49.3 s），再下一轮回到稳态（`reused`≈prompt、1.3–5.6 s）⇒ **改写点位置是杠杆之一**（越靠前越贵），折叠量决定后续每一轮省多少；一次调用只付一次重算，所以已消费的区间要批量折进同一次调用。`condense` 还会在**落盘之前**拒两种情况：note 重量超过被折叠段的 `MAX_NOTE_WEIGHT_RATIO`（0.35）——那种 note 等于把原文又抄一遍还永久常驻在每个后续请求里，折叠永远赚不回成本；以及选中的段折完剩不到 `foldFloorPct`（见下表）。顶层 `force: true` 解除工作集守卫（note 重量检查不受 force 影响，因为一条臃肿的 note 没有任何合法理由）。模型自己指定的 `content` 区间受同一条工作集守卫约束。 |
-| `condense` | 引擎算出**当前最大可行连续段**（受保护行、折叠屏障、工作集下限都算过）并交给你，你只写交接 note：必须含 `## Goal`/`## Next`，note 体量上限＝被折叠段的 35%（超了什么都不写就拒）。一次调用＝一个重写点＝一次整段重算，比你自己猜 seq 更准。**「何时折」依然是你的决定**（引擎从不自己调用 `condense`）；「折到哪」是算术而非判断，「折完留什么」仍由你写——所以这不违背上面「模型决定何时压缩、压缩什么」。低于下限的拒绝会**分清三种情形**：还有行折完能保住下限（折那一行——最宽的选中行正是把工作集榨干的那条，折得越多剩得越少）／被守卫切碎（别盲目放宽，唯一合规出口是一条 `force:true` 的显式 range）／根本没有可折段（停止压缩继续干活）。低于下限**一律拒绝**，引擎不会自己在更低处折：`foldCostTokens` 只作为**报价**报告（重写点之后的一次整段重算），不作为拒绝理由——引擎无法预测会话还剩多少请求，所以不拿一个无法验证的成本模型去挡折叠。`force:true` 是操作者自己的逃生阀，不带任何标记 |
+| `compress` | 用你书写的紧凑摘要替换 seq 范围（边界自动平衡到 tool-call/result 配对点）；对某块的摘要节点再次压缩 = 分层蒸馏（tier 2/3）。每个 range 可附 `verifiedReadings: string[]`——记录该范围里你实际读过并核实过的文件/章节，随摘要持久化，并在 compress 结果中以 `verified: …` 回显，后续回合不必重读即可知道哪些已核实。`compress({ condense: { summary } })` 是**引擎选段**的折叠：引擎从当前表面挑出**最大的可行连续段**（屏障=各 scope 的最新注入副本、最新 skill 目录、checkpoint 载体、系统节点、活动用户回合；被取代的旧注入副本一起折掉，因为它们不会回来），一次 replace 落地，模型只写交接 note——note 该含 `## Task`（这段任务的原话）与 `## Now`（当下在做什么、下一步）——缺标题只是**警告**，折叠照落（旧的硬拒绝已删：拒绝一次要重写整条 note、再付一次整段重算，比标题本身贵得多）。nudge 区间表**不再印 `fold ~N` 与 `payback`**：表每轮只渲染一次、之后不刷新，而折叠的真实成本要到执行那一刻才算得出——轮内新增的每一个字节都落在改写点之后、都要重算。实测四组「轮初报价 vs 折叠后首请求实收」比值为 **2.5–18.7×**（更早 12 组为 0.01–4.99），也就是说任何印在表里的价格都会这样说谎。表只保留不会漂移的量：区间顺序（越靠后越便宜）与每段自身大小；付了多少只看结果行。`{foldCost}` / `{payback}` 两个 slot 仍然保留，用户自定义模板想用还可以印，只是默认不再印。改写点位置仍是杠杆（越靠前越贵），一次调用只付一次，所以已消费的区间批量折进同一次调用。`condense` 还会在**落盘之前**拒两种情况：note 重量超过被折叠段的 `MAX_NOTE_WEIGHT_RATIO`（0.35）——那种 note 等于把原文又抄一遍还永久常驻在每个后续请求里，折叠永远赚不回成本；以及选中的段折完剩不到 `foldFloorPct`（见下表）。顶层 `force: true` 解除工作集守卫（note 重量检查不受 force 影响，因为一条臃肿的 note 没有任何合法理由）。模型自己指定的 `content` 区间受同一条工作集守卫约束。 |
 | `recall` | **一个入口、两种互斥问法**（`query` 与 `blockId`/`seq` 同给会被拒绝并点名该去掉哪个）：<br>① `recall({ query })` 按关键词搜索压缩块摘要、被遮蔽原文与仍可见表面（内核 hybrid 检索：词干化 + CJK bigram + 模糊），命中回链所属块或可见 seq，`maxResults` 控制条数（默认 5）；<br>② `recall({ blockId })` 恢复已压缩块的原始内容（只读；接受 acp_status 显示的 `bN` 或 compaction id；大块按字符预算分页，默认每页约 7K 字符、至多 100 条，使普通页面低于宿主 tool-result 截断阈值 8192，`offset`/`pageLimit` + 续页提示走完全块），`recall({ seq })` 精读单条事件原文（`chars` 限长，默认 20000、上限 100000） |
 | `acp_status` | CONTEXT BREAKDOWN（tool/text/summaries 占可见总量）+ 压缩块账本 + nudge 决策行 + `Checkpoint seqs` 行（active 块的 `bN → seq` 蒸馏入口，issue #60）；不含上下文窗口。另有两行引擎追加的模型侧数据：`Request input sizes: live | peak | window | room`（折一次的代价 ≈ 把 live 部分整段重算一次，所以百分比本身不足以判断值不值）与 `Fold barriers: N`（每次折叠都会留下**永久不可再折**的摘要节点，N 是已花掉的额度，越大意味着后续可折的连续段越小。这一行不再给「解禁阈值」：第四轮删掉了按折叠次数推算的门（折叠次数并不度量屏障债务，见上表 `condense`），而低于下限的折叠已不存在：模型路径直接拒绝，`force: true` 是操作者自己的唯一出口）。第三行 `Fold floor: …` 报出会**拒绝**折叠的存活下限（原先只在 nudge 里可见，而 nudge 只在压力越过阈值时才发，所以中等压力下的模型是在盲调 `condense`），数值取自与门禁同一个 `foldPricingFor`；接近下限时提示选**更窄**的区间——折叠留下的是它没有删掉的存活量，更宽反而撞进门禁。刻意不打印「最优候选区间」：算它要跑 `buildCompressibleSeqRanges`，其孤儿清理会**追加** durable prune 事件，而 `acp_status` 是只读工具。支持钻取：`detail:"compressed"` 逐块、`detail:"visible"` 合并后的可折区间、`detail:"messages"` 逐消息，无参数 = overview；`tool` 过滤（仅 `detail:"messages"`）、`sort` 排序、`limit` 截断。钻取行 ref 是内核 mN——可直接作为 `compress` 的 `startSeq`/`endSeq`（自动映射为 live surface seq）；`Surface:` 的 seq 同样可用 |
 | `/acp-prune` | 从命令栏执行 status / compress / decompress；status 额外展示 human-side 窗口信息（estimated context、context window 来源、压缩账本、**nudge 仲裁**——`nudge: idle/ACTIVE — reason` 及距下一次 nudge 还差多少 token，与 nudge 路径同一内核判定） |
@@ -326,7 +325,7 @@ ref capacity exhausted: cannot allocate beyond m99999
 ```bash
 npm install
 npm run typecheck   # 严格 TS
-npm test            # node --import tsx --test tests/*.test.ts
+npm test            # node --import tsx --test tests/*.test.ts tests/kernel-upstream/*.test.ts
 npm run build       # tsup 打包（`src/kernel/` + 适配层一起）+ .d.ts
 npm run test:e2e   # 端到端宿主回归：真实 agent 循环 + 脚本化假 LLM（见下文）
 ```
@@ -338,6 +337,8 @@ npm run test:e2e   # 端到端宿主回归：真实 agent 循环 + 脚本化假 
 `dist/index.js` 自包含，仅外链 `@deepseek-ai/*` 接缝包（由宿主部署提供）。
 
 ## 架构
+
+（节选——完整模块图见 [AGENTS.md](AGENTS.md) §2，那里是权威）
 
 ```
 src/
