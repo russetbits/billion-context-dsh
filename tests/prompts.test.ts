@@ -13,7 +13,7 @@ import { createCore, type CompressionCore, type NudgeDecision } from '../src/ker
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpStateStore } from '../src/state.ts'
-import { buildNudge, buildNudgeText, rangeTable, type NudgeEnvironment } from '../src/nudge.ts'
+import { buildNudge, buildNudgeText, hostPressureLines, rangeTable, type NudgeEnvironment } from '../src/nudge.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import {
   DEFAULT_PROMPTS,
@@ -173,6 +173,20 @@ test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText pa
   // No usage statement; the only mNNNNN tokens are inside kernel's own
   // HOW_TO_COMPRESS_RULES example text (m00420 key anchors), not a leak.
   assert.ok(!text.includes('Context usage is at'), 'no usage statement')
+})
+
+test('M4/prompts FRAME 2: hostPressureLines with no facts is empty, and every frame slot falls back honestly', () => {
+  // Review round 4: pin the two other no-facts consumers — the pressure line row
+  // vanishes (never prints a fabricated ceiling), and the remaining frame slots
+  // interpolate honest fallbacks (0 / kernel pct), never NaN.
+  assert.equal(hostPressureLines(undefined, 5000, resolvePrompts()), '')
+  const text = buildNudgeText(
+    fakeDecision(40, false), false, buildTextSession(12), wholeSurfaceRangeView(buildTextSession(12)),
+    resolvePrompts({ nudge: { normal: 'raw {raw} ceiling {ceiling} room {room} pct {pct} change {change}.' } }),
+  )
+  assert.ok(!/[Nn]a[Nn]/.test(text), 'no NaN in any slot: ' + text.slice(0, 200))
+  assert.ok(text.includes('pct 40'), 'pct falls back to the kernel occupancy')
+  assert.ok(text.includes('raw 0 ceiling 0 room 0'), 'window slots fall back to honest zeros, not tokenCount')
 })
 
 test('M4/prompts FRAME: no hostPressure facts → the kernel occupancy is used, never a fabricated 100%', () => {
