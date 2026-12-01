@@ -150,7 +150,7 @@ test('M4/prompts 2: default normal nudge — efficiency note + tip, guidance mov
   // Tip at end (M-3: the ENGINE tip replaces the kernel one — the merged tip carries
   // the two call shapes in one line and names the LIST contract, which is what the
   // host's oneOf admission now accepts).
-  assert.ok(text.endsWith('💡 Default: compress({ condense: { summary } }) — lets the engine pick the span (the oldest eligible prefix). An exact span: compress({ content: [{ startSeq, endSeq, summary }] }); pass a LIST of them to batch several spans in one call.'), 'engine tip at end')
+  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine tip at end (before the frame closes)')
 })
 
 test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText path (seq table replaces ref table)', () => {
@@ -162,7 +162,7 @@ test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText pa
   // Kernel frame + tip verbatim；B6 起哲学/规则段被摘掉（改住系统提示）
   assert.ok(text.includes('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'kernel EFFICIENCY_NOTE frame')
   assert.ok(!text.includes('HOW TO COMPRESS'), 'B6：规则段不在 nudge')
-  assert.ok(text.endsWith('💡 Default: compress({ condense: { summary } }) — lets the engine pick the span (the oldest eligible prefix). An exact span: compress({ content: [{ startSeq, endSeq, summary }] }); pass a LIST of them to batch several spans in one call.'), 'engine batch tip at end')
+  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine batch tip at end (before the frame closes)')
   // Ref-ID rangesStr replaced by the surface-seq table. The title KEEPS the
   // kernel header format ("N, oldest first") with the seq dialect appended —
   // the kernel mN range rows are what must be gone.
@@ -194,7 +194,7 @@ test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the stand
     resolvePrompts({ nudge: { tip: '自定义尾注' } }),
   )
   assert.ok(templatePath.includes('自定义尾注'), 'host tip replaces the contract line it owns')
-  assert.ok(templatePath.endsWith('自定义尾注'), 'host tip still closes the nudge')
+  assert.ok(templatePath.endsWith('自定义尾注\n</system-reminder>'), 'host tip still closes the nudge (before the frame closes)')
 })
 
 test('M4/prompts 3: default emergency nudge — ⚠️ frame + seq example, NO philosophy/rule blocks (B6)', () => {
@@ -450,7 +450,7 @@ test('M4/prompts 10: empty guidance removes the line cleanly (frame + newline + 
   // B6：默认 frame 不再内嵌哲学段（哲学住系统提示）
   const frame = 'Efficiency nudge: compress consumed ranges early to keep context lean — not an overflow warning. A stronger alert appears only if the context is actually full.'
   const text = buildNudgeText(fakeDecision(7, false), false, session, wholeSurfaceRangeView(session), prompts)
-  assert.equal(text, `${frame}\n${rangeTable(session, wholeSurfaceRangeView(session))}`)
+  assert.equal(text, `<system-reminder>\n${frame}\n${rangeTable(session, wholeSurfaceRangeView(session))}\n</system-reminder>`)
   assert.ok(!text.includes('HOW TO COMPRESS'))
   assert.ok(!text.includes('Compress all ranges'))
 })

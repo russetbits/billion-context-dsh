@@ -102,7 +102,7 @@ npm install billion-context-dsh
 **git 源安装（`github:` 规格，插件商店展示的形态）。** 自 2026-11-30 起 `dist/` 不再提交到仓库（历史已剥离），git 源安装**需要先构建**：clone 后 `npm install && npm run build`，再把产物放进你的 profile（或 fork 后推一个带 `dist/` 的自有 tag）。从 npm 安装仍是开箱即用的（npm 包自带构建产物），pnpm 11 默认拦截构建脚本（`allowBuilds`）的机制只影响从源码构建的路径：
 
 ```bash
-dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.2.32
+dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.3.0
 ```
 
 建议带 `#<tag>` 安装，拿到与对应 npm 版本完全一致的产物；不带 ref 则装默认分支的最新构建。只有 clone 仓库自行从源码构建（`npm run build`）才需要放行构建。背景与方案取舍见 [docs/git-source-install-design.md](docs/git-source-install-design.md)（issue #92）。
