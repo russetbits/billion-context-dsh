@@ -112,8 +112,8 @@ export interface NudgeOutcome {
  * Priority chain:
  * 1. Provider-real prompt length: the newest billed request's
  *    `inputTokens + cacheReadTokens + cacheWriteTokens` (src/usage.ts
- *    `lastRequestUsage`), projected forward by the LOCAL movement of the surface since
- *    the step that produced that request. The billed header is the only number that
+ *    `lastRequestUsage`), VERBATIM — no local movement added (the pressure figure is
+ *    the bill, wherever one exists; every mixed figure shipped as a visible lie).
  *    says what the provider actually received, and the context window is measured
  *    against exactly that — an estimator-grade pressure (any tier below) underprices
  *    CJK-heavy text, so the |Δ| pacing gate reads roughly half the growth the session
@@ -564,7 +564,10 @@ export function rangeTable(
   // did not print one. A custom `prompts.rangeTable.line` that keeps `{foldCost}` is the only
   // case where the comparison means something, and it still works.
   const printedQuotes = prompts.rangeTable.line.includes('{foldCost}')
-    ? ranges.map((range) => ({ start: range.start, end: range.end, foldCostTokens: range.foldCostTokens }))
+    // Store what the row PRINTED (the billed conversion), not the local figure — the
+    // fold result compares the cost actually paid against the quote the model read, and
+    // with a paired ratio != 1 those two differ by exactly the caliber the ruling bans.
+    ? ranges.map((range) => ({ start: range.start, end: range.end, foldCostTokens: billed(range.foldCostTokens) }))
     : []
   const tableNodes = session.surface.nodes
   rememberRangeQuotes(
@@ -606,9 +609,8 @@ export function rangeTable(
  * `Request input sizes` 行同源（同一 tokenCount 进 kernel 状态），都是估算——
  * provider 侧 window 压力可能有出入，计费请求头才是权威。
  *
- * 数值来源优先 `resolveTokenCount`（走 `sessionProjections.contextPressure.projectedTokens`，
- * 与 UI 的上下文占用显示一致，含固定开销），回退 `tokenMeter.measure(session).surfaceTokens`，
- * 再回退 `defaultCountTokens` 的字符启发式（测试与极简宿主）。
+ * 数值来源：`resolveTokenCount`——最新 provider 账单原文（纯账单口径，涨跌都以账单
+ * 对账单比较）；只在会话尚无任何账单时才走 projection/meter/字符启发式回退链。
  */
 function measuredTokenCount(agent: Agent, coreMessages: CoreMessage[]): number {
   return resolveTokenCount(agent, coreMessages)
@@ -787,16 +789,23 @@ export function pressureFrameValues(
   facts: HostPressureFacts | undefined,
   tokenCount: number,
   changeK: string,
-): PressureFrameValues {
-  const raw = Math.max(1, facts?.rawLimit ?? tokenCount)
-  const ceiling = Math.max(1, facts?.ceiling ?? raw)
+): PressureFrameValues | undefined {
+  // No host facts, no frame values: inventing a denominator from the token count made
+  // every slot read as "100% of window" with the PROMPT LENGTH standing in for the window
+  // (raw === ceiling === tokenCount, room 0) — a visible lie on every template host that
+  // supplies no hostPressure, and it made the `frameValues?.x ?? fallback` chains in the
+  // renderer dead code. `undefined` lets those fallbacks run; the renderer also falls back
+  // `{pct}` to the kernel's own occupancy figure, which is the only honest number here.
+  if (facts === undefined) return undefined
+  const raw = Math.max(1, facts.rawLimit)
+  const ceiling = Math.max(1, facts.ceiling)
   const pct = (value: number): number => Math.min(100, Math.round(value * 100))
   const room = Math.max(0, ceiling - tokenCount)
   return {
     tokens: tokenCount,
     windowPct: pct(tokenCount / raw),
     ceiling,
-    raw: facts?.rawLimit ?? raw,
+    raw: facts.rawLimit,
     room,
     change: changeK,
     linePct: pct(ceiling / raw),
@@ -816,6 +825,7 @@ export function hostPressureLines(
   snapshotSeq?: number,
 ): string {
   const frame = pressureFrameValues(facts, tokenCount, '0')
+  if (frame === undefined) return ''
   return [
     renderTemplate(prompts.nudge.caliber, { tokens: frame.tokens, windowPct: frame.windowPct, raw: frame.raw }),
     renderTemplate(prompts.nudge.hostPressure, {
@@ -885,16 +895,6 @@ export function buildNudge(
 
   const nudge = turn.nudge
   if (nudge === undefined || !nudge.shouldInject) return null
-  // A bill OLDER than the anchor means an engine fold just rewrote the surface under it
-  // (setCalibrationAnchor re-points the anchor at the folded surface, past the bill's seq):
-  // the pressure figure is the PRE-fold bill, and the emergency band reading it is the
-  // figure's one stale-blind spot. A fold IS the response to that emergency — the next
-  // request bills the folded surface and the figure drops — so sounding the alarm on the
-  // pre-fold number would order exactly the compression the model just performed (and the
-  // compress tool would refuse the already-folded ranges). Skip this step's emergency; a
-  // stale bill cannot produce a NEW emergency, it can only repeat the one being handled.
-  // Measured 2026-12-01: pure-bill caliber froze the figure at the pre-fold bill across the
-  // freeze window, and the emergency band read it every step.
   // Media-bearing spans are invisible to every text estimator, so their price
   // comes from the host meter. Lazily: a media-free session never pays for a
   // measurement (meterMediaPriceResolver only measures on first lookup).

@@ -175,6 +175,25 @@ test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText pa
   assert.ok(!text.includes('Context usage is at'), 'no usage statement')
 })
 
+test('M4/prompts FRAME: no hostPressure facts → the kernel occupancy is used, never a fabricated 100%', () => {
+  // Review finding (GLM/DeepSeek, 2026-12-01): pressureFrameValues used to return an
+  // object even with no host facts, making raw === ceiling === tokenCount — every
+  // template slot read "100% of window" and the `?? kernel fallback` chains were dead.
+  // Now it returns undefined, so a template host without hostPressure falls back to the
+  // kernel's own occupancy figure.
+  const session = buildTextSession(12)
+  // The DEFAULT normal frame has no {pct} slot, so carry one on a custom template —
+  // that is exactly the host shape the finding was about (a template override without
+  // hostPressure facts).
+  const text = buildNudgeText(
+    fakeDecision(40, false), false, session, wholeSurfaceRangeView(session),
+    resolvePrompts({ nudge: { normal: 'Efficiency nudge: {pct} of window.' } }),
+  )
+  assert.ok(!text.includes('100% of window'), 'no fabricated 100% occupancy')
+  // The kernel decision's own usage (fakeDecision 40 → 40%) is the fallback.
+  assert.ok(text.includes('Efficiency nudge: 40 of window.'), 'the kernel occupancy (40) fills the slot — not 100: ' + text.slice(0, 200))
+})
+
 test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the standalone Note segment is gone', () => {
   // M-3 merged the Note and 💡 segments (they repeated the same contract): the
   // tip now carries both shapes AND the content-shape contract in ONE line, so

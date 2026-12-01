@@ -250,16 +250,6 @@ export function setCalibrationAnchor(session: Session, surface: number): void {
   surfaceAtPrevStep.set(session, { tokens: surface, seq: lastRecordedSeq(session) })
 }
 /**
- * The local surface estimate of the step that PRODUCED the newest billed request — the
- * caliber baseline `providerAnchoredTokens` needs to project the billed number forward onto
- * what the NEXT request will carry. `undefined` before the first calibration pair exists
- * (fresh session, or a restart that kept nothing in memory), and dropped by
- * `setCalibrationRoute` on a route change.
- */
-export function calibrationAnchorOf(session: Session): CalibrationAnchor | undefined {
-  return surfaceAtPrevStep.get(session)
-}
-/**
  * The route the calibration samples belong to. A provider/model switch changes BOTH derived
  * quantities at once — the tokenizer ratio and the fixed request overhead were measured on the
  * PREVIOUS route — so a stale pair can read a huge `requestOverhead` on a smaller-window route

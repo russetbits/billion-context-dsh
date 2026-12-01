@@ -16,7 +16,7 @@ import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import { Session } from '@deepseek-ai/dsh-session'
 import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
-import { calibrateRequestPair, calibrationAnchorOf, lastRequestUsage, setCalibrationAnchor } from '../src/usage.ts'
+import { calibrateRequestPair, lastRequestUsage, setCalibrationAnchor } from '../src/usage.ts'
 
 function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
   return {
