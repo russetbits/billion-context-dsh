@@ -1,0 +1,1007 @@
+/**
+ * M5 — durable region transaction and the log-rebuilt block ledger.
+ *
+ * Modeled on `dsh-compaction-basic/src/region.ts` (which is package-internal
+ * and not exported by the seam): validate the surface range and tool-call/result
+ * pairing, take the durable `compaction/start` lock, record `compaction/summary`
+ * as the shadow price, land the `user/message` surface replacement carrying the
+ * summary under `compactCheckpointSource`, and release the lock with
+ * `compaction/end`. The original events stay in the append-only log, so
+ * recall/search/status can rebuild everything from the log.
+ * @module billion-context-dsh/region
+ */
+import type { Session, SessionEvent, SessionEventMap } from '@deepseek-ai/dsh-session';
+import { CompactionId } from '@deepseek-ai/dsh-compaction';
+import { type ContentBlock } from '@deepseek-ai/dsh-llm';
+import { type AcpBlockLedgerPayload } from './block-ledger.ts';
+/** One durable ACP block as rebuilt from the session log. */
+export interface AcpBlockLedgerEntry {
+    /** The compaction transaction id (stable block identity). */
+    readonly blockId: string;
+    readonly summary: string;
+    /** The block's short label (kernel `CompressionBlock.topic`), when the compress request carried one. */
+    readonly topic?: string;
+    readonly shadowedSeqs: readonly number[];
+    readonly shadowedTokenCount: number;
+    readonly start: number;
+    readonly end: number;
+    /** Compression tier: 1 (message range), 2 (distills tier-1 blocks), 3 (distills tier-2 blocks). Legacy blocks default to 1. */
+    readonly tier: 1 | 2 | 3;
+    /** Compaction ids of the blocks this block distilled (parents). Empty for tier-1 blocks. */
+    readonly parentBlockIds: readonly string[];
+    /** The kernel block id (`bN`) created for this transaction — absent for legacy blocks (synthesised by order). */
+    readonly kernelBlockId?: string;
+    /** The surface seq of this block's checkpoint summary node (derived from the log; null when the node is gone). */
+    readonly summarySeq?: number;
+    /** The kernel block's raw direct/effective message ids at creation (recorded since the tier feature; absent for legacy). */
+    readonly directMessageIds?: readonly string[];
+    readonly effectiveMessageIds?: readonly string[];
+    /** B3: acceptance readings that were already green before compression (absent when the compress call carried none). */
+    readonly verifiedReadings?: readonly string[];
+    /**
+     * True when this `compaction/summary` was written by ANOTHER `CompactionEngine`
+     * backend mounted on the same session (the host root `compaction-basic`, whose
+     * `disabled: true` row a user can drop, or a realm-local fallback). Such a block
+     * carries no ACP ledger payload, no engine summary frame, and it never entered
+     * the kernel's block store — so it must NOT receive a synthesised `bN` (see
+     * {@link blockRegistry}, which keeps them in their own `native` namespace).
+     * Proven by three facts together: no recorded `kernelBlockId`, no engine-written
+     * provenance on the summary text, and an LLM call recorded on the event
+     * (`llmStreamCall`/`usage` — the shape the basic backend writes; this engine
+     * never calls an LLM to summarize, design decision 4).
+     */
+    readonly native?: boolean;
+    /** Unix epoch ms of the compaction/summary event. */
+    readonly createdAt: number;
+}
+/** The open turn number, or null when the log ends between turns. */
+export declare function findOpenTurn(events: readonly SessionEvent[]): number | null;
+/**
+ * Reject a second concurrent compaction for the same session.
+ *
+ * Compaction is synchronous and a session is single-writer, so a
+ * `compaction/start` with NO matching `compaction/end` in the durable log can
+ * only be a stale leftover from a prior run that died mid-write (a hard kill,
+ * not a caught throw — every caught throw is paired with a compensating
+ * `compaction/end` in runCompactionTransaction). Such a leftover must NOT
+ * permanently block every later compress call: this treats it as stale,
+ * surfaces it once, and lets a new compaction proceed. The old "already
+ * active" throw only fired when a genuine concurrent compaction existed,
+ * which the synchronous single-writer premise makes impossible.
+ */
+export declare function assertNoActiveCompaction(events: readonly SessionEvent[]): void;
+/**
+ * A requested range whose EVERY live message was already shadowed by one or
+ * more blocks. The compress tool catches this and reports the range as already
+ * compressed (with the covering block ids) instead of folding block summary
+ * nodes as plain messages or erroring out. Distillation stays an explicit act:
+ * target a LIVE checkpoint seq directly to distill (tier 2/3).
+ */
+export declare class AlreadyCompressedRangeError extends Error {
+    readonly start: number;
+    readonly end: number;
+    readonly coveringBlockIds: readonly string[];
+    constructor(start: number, end: number, coveringBlockIds: readonly string[]);
+}
+export interface ResolvedSurfaceRange {
+    readonly start: number;
+    readonly end: number;
+    /**
+     * True when the requested edges were not on the current surface and were
+     * remapped to the still-live content of the requested span (an earlier
+     * compression shadowed them). Callers surface this so the model sees what
+     * was actually compressed instead of silently shadowing a different span.
+     */
+    readonly recovered?: boolean;
+}
+/**
+ * Validate one inclusive surface span and adjust its edges to a
+ * tool-pairing-balanced range whose boundaries anchor (bare-`${seq}` ref,
+ * multi-call sub-id, or empty-result fallback — see anchorsRangeEdge,
+ * issue #155). Reversed ranges throw. An edge that sits inside a
+ * tool-call/result pair is first nudged inward to the nearest clean cut; if
+ * that collapses the range (e.g. the model asked for a SINGLE tool result,
+ * which can never be balanced alone), the range EXPANDS outward to the
+ * enclosing clean pair instead — a lone tool message is almost always a
+ * "consumed output" the model genuinely wants to compress. The returned range
+ * is what a caller should actually shadow.
+ *
+ * Missing edges are NOT an immediate error: the seqs were probably shadowed by
+ * an earlier compression (stale nudge table / old compress result). The span
+ * is rebuilt from its still-live remainder via recoverStaleRange — a fully
+ * shadowed span throws AlreadyCompressedRangeError, a genuinely unknown edge
+ * throws the not-in-surface guidance error. The returned range is what a
+ * caller should actually shadow.
+ */
+export declare function resolveSurfaceRange(session: Session, start: number, end: number): ResolvedSurfaceRange;
+/** The surface seqs shadowed by the inclusive positional span. */
+export declare function shadowedSeqsOf(session: Session, start: number, end: number): number[];
+/**
+ * True iff `declared` equals the CURRENT surface slice between `start` and
+ * `end` positionally — both edges on the surface, in order, element-wise equal.
+ * This mirrors exactly the invariant the released readers enforce at load time
+ * on every `compaction/summary` / `compaction/prune` event (`shadowedSeqs` must
+ * name an exact current surface span); writing an event that violates it makes
+ * the whole session log unloadable forever (issue #201). Unlike
+ * {@link shadowedSeqsOf} (which silently degrades for read-only probes), this
+ * is the strict gate for WRITES.
+ */
+export declare function isExactSurfaceSpan(session: Session, start: number, end: number, declared: readonly number[]): boolean;
+export interface CompactionTransactionInput {
+    readonly start: number;
+    readonly end: number;
+    readonly shadowedSeqs: readonly number[];
+    readonly summary: ContentBlock[];
+    readonly shadowedTokenCount: number;
+    readonly provider: string;
+    readonly model: string;
+    /** Short block label (kernel `CompressionBlock.topic`) — persisted so a restarted engine rehydrates it. */
+    readonly topic?: string;
+    /** Compression tier of this block (default 1). */
+    readonly tier?: 1 | 2 | 3;
+    /** The kernel block id (`bN`) created by the kernel for this transaction. */
+    readonly kernelBlockId?: string;
+    /** Compaction ids of the blocks distilled into this one. */
+    readonly parentBlockIds?: readonly string[];
+    /** The kernel block's direct/effective message ids (raw CoreMessage ids) — recorded for faithful rehydration. */
+    readonly directMessageIds?: readonly string[];
+    readonly effectiveMessageIds?: readonly string[];
+    /** B3：压缩前已绿的验收读数（结构化，压缩后仍可读）。 */
+    readonly verifiedReadings?: readonly string[];
+}
+type CompactionSummaryData = SessionEventMap['compaction/summary'];
+/**
+ * Read a `compaction/summary` event's data. The six ACP tier/lineage fields are
+ * no longer top-level members (issue #141): post-fix writers carry them in the
+ * admitted optional `rawOutput` member (decode via {@link decodeAcpBlockLedger}),
+ * while logs written by pre-fix engines still carry them as top-level members —
+ * so the returned type also intersects with {@link AcpBlockLedgerPayload}, letting
+ * readers fall back to the legacy shape. Never `any`.
+ */
+export declare function readCompactionSummary(event: SessionEvent): CompactionSummaryData & AcpBlockLedgerPayload;
+/**
+ * B3: read the structured verified readings a compress call recorded for this
+ * block (acceptance checks that were already green before the range was
+ * shadowed — e.g. "t0-fastpath 8/8"). Post-fix writers carry them inside the
+ * admitted `rawOutput` member (AcpBlockLedgerPayload); legacy writers put them
+ * top-level. Absent in either shape → empty array; never throws.
+ */
+export declare function verifiedReadingsOf(event: SessionEvent): string[];
+/**
+ * B1：给摘要块数组的第一个文本块加标源前缀（幂等——已带前缀不重复加）。
+ * 只动文本块，工具/图片块原样保留。
+ */
+export declare function prefixSummaryBlocks(blocks: readonly ContentBlock[]): ContentBlock[];
+/**
+ * Checkpoint source for the durable summary node, normalized for V4 writers.
+ *
+ * The copy of @deepseek-ai/dsh-compaction this engine resolves to may predate
+ * the host persisting the session: the plugin's peer range floors at the
+ * 0.1.5 line, whose compactCheckpointSource() still emits the retired V3
+ * wrapper shape { kind: 'plugin', plugin: 'compact' }. A DSH ≥0.1.7 v4
+ * persistence writer rejects that shape in producer-kind admission ("format
+ * v4 message requires a producer-owned source kind") and the WHOLE write batch
+ * wedges in memory — every later event piles behind the poison row until
+ * restart (issue #181; #165 fixed our own writers but not this host-supplied
+ * one). Normalize exactly that legacy shape when the session is persisted at
+ * format v4 — header.version decides which writer encodes the row, not which
+ * package resolved — and pass everything else through verbatim: older hosts
+ * still speak the wrapper, and newer dsh-compaction copies already emit the
+ * producer kind.
+ *
+ * Removal gate: delete once the peer floor moves past the last
+ * wrapper-emitting dsh-compaction line (or upstream retires the shape there).
+ *
+ * Reachability is line-dependent, and so is its coverage: each dsh-compaction
+ * line derives its `CompactionCheckpointSource` type from its OWN marker
+ * constant, so the wrapper variant is present in the 0.1.5-line types (whose
+ * `compactCheckpointSource()` really does emit it) and absent from the 0.2.0-line
+ * ones (marker `{ kind: 'compact-checkpoint' }`). On the 0.2.0 baseline the
+ * rewrite below is therefore unreachable — and untypeable if written as a plain
+ * `source.kind === 'plugin'` comparison (TS2367 against a literal kind) — which is
+ * why the two identifying fields are read through a structural view and the
+ * normalized object is rebuilt from the fields both lines share.
+ */
+export declare function checkpointSourceFor(session: Pick<Session, 'header'>, compactionId: CompactionId): Readonly<{
+    kind: 'compact-checkpoint';
+    compactionId: CompactionId;
+    sourceCommandId?: import("@deepseek-ai/dsh-commands").CommandId | undefined;
+}>;
+/**
+ * Run one durable compression transaction. Throws on invalid state; on success
+ * the four events are in the log and the surface has one summary node.
+ */
+export declare function runCompactionTransaction(session: Session, input: CompactionTransactionInput): {
+    compactionId: string;
+    seqs: number[];
+};
+/** Rebuild the block ledger from the durable log (no kernel state needed). */
+export declare function rebuildBlockLedger(events: readonly SessionEvent[]): AcpBlockLedgerEntry[];
+/** One self-computed compressible span of the current surface. */
+export interface SeqCompressibleRange {
+    readonly start: number;
+    readonly end: number;
+    readonly count: number;
+    readonly tokens: number;
+    /** Share of messages that are tool messages (tool-call or tool-result), 0-100 — kernel `toolPct` parity. */
+    readonly toolPct: number;
+    /**
+     * Tool-call names in this run, most-called first, capped at `TOOL_NAME_LIMIT` (A-3).
+     * A cheap fingerprint of what the stretch actually did — the ONLY content signal
+     * a model gets when `condense` elects the span for it (A-1), so the summary it
+     * writes is not blind.
+     */
+    readonly tools: ReadonlyArray<{
+        readonly name: string;
+        readonly count: number;
+    }>;
+    /** Image blocks reachable inside the span (directly or through a tool result). */
+    readonly images: number;
+    /** File blocks reachable inside the span. */
+    readonly files: number;
+    /**
+     * Tokens that stay visible when this row is folded (`live surface − span + what the
+     * host re-injects`). With a fold floor configured, a row leaving LESS than that floor
+     * is `belowFloor`: folding it strands the model in the shallow-working-set regime
+     * where the paper's open-weight models collapsed (Appendix D).
+     */
+    readonly liveAfterFoldTokens: number;
+    /** True when `floorTokens` is configured and this row would land under it. */
+    readonly belowFloor: boolean;
+    /**
+     * Tool results inside the span whose overflow the host spilled to a FILE.
+     * The bytes are already out of the context and still readable from disk, so
+     * this span is recoverable after folding — the strongest fold-safety signal
+     * the surface has (see spillPathsOfEvent, src/messages.ts).
+     */
+    readonly spills: number;
+    /**
+     * Tokens the NEXT request must re-prefill ONCE after this replace lands.
+     *
+     * Everything AFTER the rewrite point and NOTHING else — the fixed request head
+     * (system prompt, tool registry) sits BEFORE every rewrite point, so it is
+     * outside this price and adding the paired overhead double-counted it (rule 3 B1).
+     * Measured 2026-11-15 on the live host with a
+     * real condense: prompt 125,665, reused 31,378 — the slot reuses the prompt
+     * prefix only up to where the replace landed, and 31,378 is NOT a multiple of
+     * the 2^14 KV block. (The earlier rule, written from 2026-11-14 data where
+     * reused happened to read 16384/32768 three times, claimed a constant reuse
+     * floor and priced 33,722 for a fold that actually re-prefilled 94,287 — a
+     * 2.8x under-quote.)
+     *
+     * So the rewrite point IS a lever: a fold EARLIER in the surface re-prefills
+     * more. Folding a span still removes those bytes from EVERY later request,
+     * which is the saving side. The note the model writes is extra and resident on
+     * every later request. See AGENTS.md rule 3.
+     */
+    readonly foldCostTokens: number;
+    /**
+     * Bytes the host puts BACK on the surface when this fold removes an injected row
+     * (the instruction baseline or the skill catalog). Charged on BOTH sides of the
+     * trade: it lands inside the one-time re-prefill AND it is not a saving — measured
+     * live 2026-11-28, where a batch quoted `re-prefill ~49,341t / folded ~71,244t` and
+     * the first post-fold request re-prefilled **116,731**. Every row of the table is
+     * priced through the same `reinjectWithin` the explicit-span guard uses (rule 3).
+     */
+    readonly reinjectTokens: number;
+    /** `tokens − reinjectTokens` — what every LATER request stops paying. */
+    readonly netSavingTokens: number;
+    /** `foldCostTokens / netSavingTokens`; `Infinity` when the net saving is zero. */
+    readonly paybackRequests: number;
+}
+/**
+ * Per-seq provider-anchored price for non-text blocks (see `mediaPriceViaMeter`
+ * in host-tokens.ts). A callback, not a map, so a media-free session never pays
+ * for a meter measurement: the range walk only asks about seqs it already knows
+ * carry an image/file block.
+ */
+export type MediaPriceOf = (seq: number) => number;
+/**
+ * How many distinct tool names a range row carries (A-3). A stretch that called
+ * twelve tools is described by its top five — the tail is noise, and every name
+ * rides EVERY later request.
+ */
+export declare const TOOL_NAME_LIMIT = 5;
+/**
+ * One KV block on THIS engine, measured 2026-11-14 as a recurring `reused` value.
+ * It is used ONLY as the working-set floor ceiling below. Measured 2026-11-15
+ * (reused 31,378 after a fold) post-fold reuse is the rewrite point's offset and
+ * is NOT block-aligned, so nothing subtracts this from a fold price any more.
+ */
+export declare const KV_BLOCK_TOKENS = 16384;
+/**
+ * How much of the window must stay LIVE after a fold.
+ *
+ * arXiv 2611.05306 Appendix D, the open-weight band: at a 16K/12K regime the
+ * same tasks fell Qwen 3 Coder Next 53.0 → 3.6, Gemma 4 31B 65.2 → 58.0,
+ * Step 3.7 Flash 70.0 → 56.6, and EVERY model lost — the diagnosis is not the
+ * summary quality but "not enough room to make progress between compactions".
+ * This machine is exactly that class (open weights, verbose trajectories, one
+ * KV slot), so a fold that leaves a shallow working set is the failure mode the
+ * paper measured. The floor costs nothing per fold — it only forbids folding the
+ * widest rows — and buys the headroom the paper says open-weight models need.
+ * Fraction of the effective window; 0 disables.
+ */
+export declare const DEFAULT_FOLD_FLOOR_PCT = 0.15;
+/**
+ * Smallest stretch a condense may fold: the smallest span that can carry a handoff note
+ * this host's models actually write inside the note-weight cap — `900 / 0.35`, rounded up
+ * (2572; 2026-11-27: `TYPICAL_HANDOFF_NOTE_TOKENS` re-raised to 900 under the
+ * information-first doctrine — see src/condense-note.ts for the 2026-11-27 note).
+ * Moved here so the NUDGE can test the same number without importing the tool
+ * layer (tools.ts imports nudge.ts, so the reverse import would be a cycle). The two
+ * factors must stay equal to `TYPICAL_HANDOFF_NOTE_TOKENS` / `MAX_NOTE_WEIGHT_RATIO` in
+ * src/condense-note.ts — a test pins that equality so the pair cannot drift.
+ *
+ * F13 (cross-review 2026-11-25, accepted residual window): a span between
+ * 2572 and 11429 tokens can clear this election floor and then still be refused
+ * by the write-time gates — the weight gate (note > 35% of the span) bites up
+ * to `MAX_HANDOFF_NOTE_TOKENS / MAX_NOTE_WEIGHT_RATIO` = 4000/0.35 ≈ 11429t,
+ * above which the absolute note ceiling (4000t) keeps the ratio inside the cap
+ * instead. Accepting this window: the election floor must stay derivable from a
+ * NOTE-SIZE assumption (the weight gate's own arithmetic needs it), and a floor
+ * high enough to close the window entirely would also lock out spans a note CAN
+ * carry. The refusal names the compliant escape (an explicit `content` range),
+ * so the window costs one wasted condense turn, not a dead end.
+ */
+export declare const MIN_CONDENSE_SPAN_TOKENS: number;
+/**
+ * The floor is a GUARD, not an aspiration: it only bites when there was room
+ * to keep. A surface already smaller than the floor cannot satisfy it through any
+ * fold, so guarding there rejects every compress on a short session instead of
+ * protecting a working set (a `?? 0` slip turning every range into belowFloor is
+ * the footgun this predicate exists to close).
+ *
+ * What it compares is the WHOLE visible surface — injected instruction copies, the
+ * skill catalog, block summaries and the new note included. A fold only removes bytes
+ * the model can no longer see, and everything that stays visible still occupies the
+ * next request, so a surface left standing with 100K of summaries and 3K of
+ * conversation is not "above the floor" in any useful sense. Comparing only the rows
+ * `classifySurfaceEvent` calls `real` made exactly that state look safe: a session
+ * whose real conversation had already been folded away kept passing the floor, the
+ * engine's own range rows (priced against the whole surface) recommended spans the
+ * executor then refused, and the only shape left open was the cross-barrier
+ * distillation — the most expensive rewrite point available (2026-11-29 ruling).
+ */
+export declare function belowSurfaceFloor(totalTokens: number, liveAfterTokens: number, floor?: number): boolean;
+/**
+ * Price an EXPLICIT span with the same implementation the range table uses
+ * (`surfaceSuffixTokens` through the identical `nodePriceOf`), so the guard on a
+ * model-named range cannot disagree with the `below floor` mark on an offered row
+ * (rule 3: one price implementation). Returns belowFloor:false when no floor is
+ * configured — never a false reject on a `?? 0` slip.
+ */
+export declare function foldSpanPricing(session: Session, startSeq: number, endSeq: number, pricing?: FoldPricing,
+/**
+ * Tokens the fold ADDS back (the handoff note, engine-written marker summary).
+ * Charged into the CAPACITY figure only — a note is not working memory, so it
+ * never helps the floor comparison (a review pass).
+ */
+noteTokens?: number): {
+    readonly spanTokens: number;
+    readonly liveAfterTokens: number;
+    readonly belowFloor: boolean;
+    /**
+     * What ONE fold re-prefills: everything AFTER the span's end, PLUS whatever the
+     * host puts back on the surface because the fold removed an injected row
+     * ({@link reinjectAllowanceOf}).
+     */
+    readonly foldCostTokens: number;
+    readonly reinjectTokens: number;
+    /**
+     * What every LATER request actually stops paying: the folded volume minus what the
+     * host puts back. `folded` alone over-quotes the saving by exactly the re-injected
+     * copy, which is the denominator bug that makes a fold look repaid in one request
+     * when it never repays (an earlier pass P2).
+     */
+    readonly netSavingTokens: number;
+    /** `foldCostTokens / netSavingTokens`; `Infinity` when the fold saves nothing net. */
+    readonly paybackRequests: number;
+    /**
+     * What stays on the surface that is REAL conversation — the working set the floor
+     * protects (a review pass). Injected rows, checkpoint summaries and engine/host
+     * metadata are excluded on BOTH sides of the comparison, so a 60K skill catalog
+     * cannot satisfy the floor by itself while the real context is folded away.
+     * `liveAfterTokens` is the capacity figure and still counts those rows.
+     */
+    readonly workingSetTokens: number;
+    /** The NON-injected surface total — the denominator `belowFloor` was taken against. */
+    readonly workingSetTotal: number;
+};
+/**
+ * A PRE-fold pricing snapshot for a multi-span batch (an earlier pass R1).
+ *
+ * `foldSpanPricing` is correct for one range because the surface does not move
+ * while it is priced. A batch is not: the write loop lands a durable `replace`
+ * per range, so every later range is priced against a surface the EARLIER fold
+ * already shrank. Summing those per-range costs double-charges the stretch
+ * between the spans and charges a rewrite point the batch never pays.
+ *
+ * Measured 2026-11-28 on this host: one call whose range was split around a
+ * protected line landed two blocks priced `~57,857t` + `~4,095t` and reported
+ * `Fold cost: ~137,166t` on a later two-span batch, while a single request
+ * after a two-block fold billed `prompt 158,750 / reused 106,571` ⇒ **52,179**
+ * tokens actually re-prefilled. One rewrite point pays one re-prefill; a batch
+ * has ONE earliest rewrite point and everything after it is re-read once.
+ *
+ * Snapshot the surface BEFORE the first write, collect the landed spans, then
+ * price once through {@link foldBatchCost}.
+ */
+export interface FoldBatchSnapshot {
+    readonly nodes: readonly number[];
+    readonly suffix: readonly number[];
+    readonly total: number;
+}
+export declare function foldBatchSnapshot(session: Session, mediaPriceOf?: MediaPriceOf): FoldBatchSnapshot;
+/**
+ * The one-time re-prefill of a WHOLE batch, priced from its EARLIEST rewrite point.
+ *
+ * Everything after the earliest span's start is re-read once — which already
+ * includes the stretch between spans and the later ranges — so the bytes those
+ * later ranges folded must come back out of it (`folded`), and the rows the host
+ * re-injects afterwards are not a saving and must go back in (`reinjectTokens`).
+ * A single span degenerates to the per-range formula exactly:
+ * `suffix[earliest] − spanTokens === suffix[end + 1]`.
+ *
+ * `noteTokens` is deliberately NOT part of the re-prefill (it is reported
+ * separately as resident cost, matching the `condense` result line).
+ */
+export declare function foldBatchCost(snapshot: FoldBatchSnapshot, spans: readonly {
+    readonly startSeq: number;
+    readonly spanTokens: number;
+}[], reinjectTokens: number): {
+    readonly foldCostTokens: number;
+    readonly reinjectTokens: number;
+    readonly foldedTokens: number;
+    readonly netSavingTokens: number;
+    readonly paybackRequests: number;
+};
+/**
+ * Tokens the host will put BACK on the surface after a fold that removes an
+ * injected row — the part of the re-prefill the pre-fold surface cannot show.
+ *
+ * Measured live (session d54e3af1, 2026-11-28): a condense batch quoted
+ * `re-prefill ~49,341t / folded ~71,244t`, while the first post-fold request
+ * billed prompt 135,952 with `cached` 19,221 ⇒ **116,731** tokens re-prefilled.
+ * The folded 71,244 was 65,577 instruction/skill-catalog rows (five rows, each
+ * ~16.2K tokens locally), and the host re-injected the baseline plus the catalog
+ * straight afterwards (seq 3079 + 3081). Those bytes are not a saving and they
+ * land AFTER the rewrite point, so every later request pays them: counting them
+ * as folded over-quoted the saving AND under-quoted the cost, which is why the
+ * two errors pointed in opposite directions.
+ *
+ * The host's own triggers, read from its source — they are NOT our guard's "newest row per
+ * scope" rule, and they decide WHICH copy a fold has to pay for:
+ * - `@deepseek-ai/dsh-agent-instructions`: `visibleBaselineSource(agent, authorityMessages)`
+ *   plus the branch that consumes it — no visible
+ *   row with `baseline: true` matching the workspace identity ⇒ load and inject the WHOLE
+ *   baseline again. The trigger is "no visible row EXISTS", so deleting a copy that the
+ *   newest copy has already SUPERSEDED re-injects NOTHING — charging every injected row in
+ *   the span penalized both sides of the trade for bytes the host never re-sends
+ *   (a review pass, gemini Q1 + ds Q1).
+ * - `@deepseek-ai/dsh-tool-skill`: `catalogHistory(agent)` and its
+ *   `history.visibleDigest !== digest`
+ *   ⇒ re-render the catalog. Removing the LAST visible catalog row re-renders it; removing
+ *   an older duplicate leaves the digest matched and re-sends nothing.
+ *
+ * One copy per identity is charged (the newest row, never a sum over copies): the host
+ * re-injects one baseline per scope and one catalog per session, however many copies the
+ * fold removed. Priced through the SAME `nodePriceOf` as the suffix walk, so the two
+ * columns of a row cannot drift (rule 3).
+ *
+ * Re-inject allowance for a span given as SURFACE INDEXES, charged per IDENTITY: the
+ * identity's CURRENT row (the newest one on the surface) must sit inside the span, because
+ * only removing THAT copy makes the host put one back (a review pass — folding a
+ * SUPERSEDED copy re-injects nothing, and charging it penalized both sides of the trade).
+ */
+export declare function reinjectWithin(session: Session, fromIndex: number, toIndex: number, mediaPriceOf?: MediaPriceOf): number;
+/**
+ * The same allowance for a MULTI-SPAN batch, charged per identity ONCE.
+ *
+ * The host injects one copy per identity per fold, so a batch whose spans each contain a
+ * copy must not pay twice (a review pass, gemini Q1.2), and an injected row sitting in a
+ * gap the batch did NOT fold is irrelevant — the current copy lives in that gap, so nothing
+ * is re-injected. Charging `current` by identity gets both right for free; scanning
+ * `[firstStart, lastEnd]` would have charged the gap rows.
+ */
+export declare function reinjectForSpans(session: Session, spans: ReadonlyArray<{
+    fromIndex: number;
+    toIndex: number;
+}>, mediaPriceOf?: MediaPriceOf): number;
+/**
+ * The same allowance in the HOST's vocabulary (`hostPriceEvent`, rule 12) — the caliber
+ * a `compaction/summary` claim is written in. A fold that removes an injected row must
+ * NOT claim those bytes as reclaimed: the host puts a copy straight back, so the ledger
+ * would report a saving the surface keeps paying (an earlier pass P4).
+ */
+export declare function reinjectAllowanceOfHost(session: Session, seqs: readonly number[]): number;
+export declare function reinjectAllowanceOf(session: Session, seqs: readonly number[]): number;
+/** Fold pricing inputs, threaded as ONE object so the render chain carries one slot. */
+export interface FoldPricing {
+    /**
+     * Fixed tokens the request carries OUTSIDE the counted surface — system prompt,
+     * tool registry, injected instruction copies. Measured 2026-11-15 on the live
+     * host: a fold's real re-prefill is every prompt token AFTER the rewrite point,
+     * and the fixed head sits BEFORE the rewrite point — inside the reused prefix —
+     * so it is NOT added to the fold price (a review pass B1). It stays in the
+     * EMERGENCY fit check, which asks about the post-fold live size instead.
+     */
+    /**
+     * Minimum tokens that must remain live after the fold (window × foldFloorPct).
+     * A row under it is flagged, and `condense` refuses it unless forced.
+     */
+    readonly floorTokens?: number;
+    /**
+     * Ceiling on ONE fold's re-prefill, in tokens (see `foldCostTokens`). A fold
+     * costs `suffix[endIndex + 1]` ONCE and then removes those bytes from every later
+     * request. Retained for PRICING/PROVENANCE reporting only — M-3 (2026-11-25)
+     * removed it as a GATE: the condense election is guarded by the working-set
+     * floor alone (Appendix D, arXiv 2611.05306), the only gate with experimental
+     * support. Unset means nothing is configured.
+     */
+    readonly maxFoldCostTokens?: number;
+}
+export declare function surfaceSuffixTokens(session: Session, mediaPriceOf?: MediaPriceOf): number[];
+/**
+ * Suffix sums of the NON-injected surface — the WORKING SET the floor protects.
+ *
+ * a review pass (three-way cross-review 2026-11-28): the working-set floor asks
+ * whether enough real conversation stays on the surface to make progress between
+ * compactions (arXiv 2611.05306 Appendix D). Host-injected rows are not that
+ * memory: a 20-65K skill catalog or instruction baseline can satisfy a bare floor
+ * by itself, which lets a fold strand the REAL context below it — the exact failure
+ * Appendix D measured. So the floor compares against rows `classifySurfaceEvent`
+ * calls `real`: injected instruction copies, skill catalogs, checkpoint summaries
+ * and engine/host metadata are excluded from both sides of the comparison, while
+ * the CAPACITY projection (`liveAfterTokens`) keeps counting them — they occupy
+ * every later request whether or not they are working memory.
+ *
+ * Same cache contract as `surfaceSuffixTokens` (rule 14 + a review pass): the key
+ * carries `replaceGeneration` so an in-place rewrite cannot serve stale numbers.
+ */
+export declare function workingSetSuffixTokens(session: Session, mediaPriceOf?: MediaPriceOf): number[];
+/**
+ * The REAL (non-injected) tokens inside one surface span `[startSeq..endSeq]` —
+ * the amount a fold of that span takes OUT of the working set. The batch path
+ * needs it per span (a multi-span batch removes several disjoint stretches and
+ * leaves the rest standing), which `foldSpanPricing` cannot answer because it
+ * prices one contiguous span.
+ */
+export declare function workingSetTokensInSpan(session: Session, startSeq: number, endSeq: number, mediaPriceOf?: MediaPriceOf): number;
+/**
+ * Whether a code-mode program is nothing but the `compress` call this pair belongs
+ * to. A row naming `run_code` is the model's own source code, so replacing it is
+ * safe exactly when it does nothing else: measured across 75 live session logs, 114
+ * of the 154 `run_code` blocks that invoke `tools.compress` (74%) name no other
+ * tool, and after the fold has landed their program and echoed arguments are pure
+ * round-trip overhead. Everything ambiguous reads as mixed and stays visible — a
+ * decoy in a comment or a string literal only costs us a hide we did not make,
+ * which is the direction that cannot destroy a session.
+ */
+export declare function isCompressExclusiveRunCode(program: string | null): boolean;
+/**
+ * Durable model-free prune: append `compaction/prune` as the shadow price,
+ * then replace the given surface seqs with a user message. dsh-session 0.1.5+
+ * allows only user/message (and system/message) replacements to cite source
+ * events — assistant/message FORBIDS `sourceEventSeqs` because it embeds its
+ * own provider stream — so there is no invisible replacement node anymore:
+ * every hidden span becomes a user message. Callers with meaningful text pass
+ * it (compress call/result hiding keeps the tool outcome visible to the
+ * model); callers without get the fixed prune note. The originals remain in
+ * the append-only log. Exported for the issue #201 regression tests — not part
+ * of the public API (index.ts re-exports only).
+ */
+export declare const PRUNE_NOTE = "(removed by context management)";
+export declare function hideSurfaceSeqs(session: Session, seqs: readonly number[], text?: string, priceEvent?: (event: SessionEvent) => number): void;
+/**
+ * Hide one successful `compress` tool's call/result pair after its tool/result
+ * has been logged. The durable compaction summary is inserted BEFORE the
+ * current tool result (the compress tool runs mid-turn), so leaving the pair on
+ * the surface would produce `assistant(tool_calls) → user(summary) →
+ * tool(result)` — rejected by strict providers. Replacing both nodes with a
+ * plain user message (the result text) removes the pair from the derived
+ * surface without touching the compaction block.
+ */
+export declare function hideCompressToolPair(session: Session, callId: string, resultSeq?: number): boolean;
+/**
+ * Surface-level orphan cleanup: hide tool/result nodes with no matching call,
+ * assistant tool-call nodes whose calls all lack results, and "broken pairs"
+ * whose result is NOT adjacent to the call node on the surface (a
+ * non-tool/result node — typically the compaction summary a buggy older
+ * version inserted between a compress call and its result — sits between
+ * them). A single orphan result corrupts the whole tool-pairing balance cache
+ * (every range resolve throws), orphan calls fragment large ranges into tiny
+ * uncompressed fragments, and a broken pair cannot serialize for strict
+ * providers — the mechanisms behind issue #18's "only ~28 tokens visible".
+ * Uses the same durable prune protocol as `hideSurfaceSeqs`, so the removed
+ * nodes stay recoverable from the append-only log.
+ */
+export declare function stripOrphanedSurfaceToolMessages(session: Session, inFlightCallIds?: ReadonlySet<string>): number;
+/**
+ * All tool-call ids currently visible on the surface with no matching
+ * tool/result yet — the in-flight calls of the current step. Sibling tools
+ * called in the same assistant message as `compress` are in-flight too, so
+ * `handleCompress` must protect the whole set (not just its own call id) or
+ * the sibling call would be pruned as an orphan and its result would land
+ * orphaned (HTTP 400 until the next cleanup).
+ */
+export declare function openToolCallIds(session: Session): Set<string>;
+/**
+ * Schedule `hideCompressToolPair` on the microtask queue. `session.append`
+ * is NOT reentrant: running it synchronously inside a `session/event`
+ * listener (while the outer append is still publishing) throws "session
+ * append cannot reenter while another append is being published" on live,
+ * store-attached sessions, and the dispatcher silently swallows the error —
+ * so a synchronous hide is a silent no-op in production. A microtask drains
+ * after the current append fully publishes and before the agent loop resumes,
+ * so the pair is hidden before the next request is built.
+ */
+export declare function deferCompressPairHide(session: Session, callId: string, resultSeq: number, onError?: (error: unknown) => void): void;
+/**
+ * Newest AGENTS.md instruction row per scope (source file). The host
+ * re-injects a file's instructions when its CURRENT copy is absent from the
+ * surface (the presence gate in `@deepseek-ai/dsh-agent-instructions` —
+ * presence+identity, not payload diff), so
+ * compressing the newest row of a scope makes that file come straight back,
+ * while compressing a STALE copy of the same file is silent. Live-audited
+ * shape (a live session): EVERY injection row — baseline and worktree —
+ * carries `source.changes[].scope` = `"<dir>\u0000<file>"` (root
+ * `.\u0000AGENTS.md`, worktree `worktrees/<name>\u0000AGENTS.md`), which is
+ * stable across config tweaks unlike `baselineIdentity`. Tail-scan the log,
+ * group by scope, keep the last seq of each group. O(events), mirrors
+ * indexWatermarkOf. Rows without `changes[]` (legacy shapes) are SKIPPED
+ * entirely: identity is what the host's presence gate needs in order to
+ * re-inject a file, so a scope-less row can never come back and must not be
+ * guarded (the earlier shape gave each its own group, which made every legacy
+ * row a permanent hard-reject — issue #71 review S3).
+ */
+export declare function newestInstructionSeqsOf(session: Session): Set<number>;
+/**
+ * Newest skill-catalog row (issue #185). ONE group: every catalog row is the
+ * full current list, so each new one supersedes all earlier ones (unlike
+ * agent-instructions, which group per file scope). The guard matters because
+ * the host does NOT re-inject a folded catalog — dsh-tool-skill's resend gate
+ * is the catalog DIGEST, and shadowing the visible row changes nothing about
+ * it, so the model loses skill discovery until the catalog actually changes.
+ * Tail-scan the log like newestInstructionSeqsOf; null when the session never
+ * carried a catalog.
+ */
+export declare function newestSkillCatalogSeqOf(session: Session): number | null;
+/**
+ * Instruction rows the host CANNOT bring back: every injected copy except the
+ * newest of its scope, plus every superseded skill-catalog row. Folding one while
+ * its newest copy stays visible is real reclamation, not loop fuel -
+ * guardedSurfaceSeqsOf pins exactly the newest copies for that reason. A row with
+ * no changes[] counts as stale too: with no scope the host presence gate cannot
+ * identify a file for it, so it can never be re-sent.
+ *
+ * EVIDENCE for the claim (rule 16, live-measured, not assumed): folding the
+ * NEWEST copy re-triggered an injection within 7 events in 20 of 43 compressions
+ * in a long session (the oldest injected copy, folded near the head, came back tens of
+ * thousands of events later); folding a
+ * superseded copy while the newest stayed visible produced no re-send. If a future
+ * host ever re-emits an older copy, this becomes a silent deletion of a live
+ * instruction with no error to notice — the fallback then is to offer no
+ * foldable instruction rows at all (return an empty set), not to keep folding.
+ *
+ * Only an explicit caller opts in (foldStaleInstructionRows — the condense
+ * election, the nudge range table and the emergency overflow pool all do). A
+ * caller that keeps the default folds nothing: the stale row then stays a WALL
+ * that splits a span, never an offered candidate.
+ */
+export declare function staleInstructionRowsOf(session: Session): Set<number>;
+/** Text left in place of a pruned nudge row (same shape as `PRUNE_NOTE`). */
+export declare const STALE_NUDGE_NOTE = "(superseded pressure nudge \u2014 the newest nudge carries the live seqs)";
+/**
+ * Prune-ready nudge rows: the ones the model has ALREADY answered.
+ *
+ * A nudge is only redundant once a request carrying it got an answer — an
+ * `assistant/message` node later on the surface proves that. Everything with no
+ * answer after it is still unread: a normal nudge plus the emergency nudge the
+ * same step appends are BOTH live, and deleting the unread one drops the
+ * escalation signal mid-fold (a review pass, all three models, Q4). So the rule
+ * is "answered before the last assistant turn", not "all but the newest".
+ *
+ * The recent rows stay out of the sweep for the same reason the last-user-turn
+ * protection exists, not because the host refuses: on the 0.2.3 host a replace
+ * on any current surface node is accepted (the only structural refusal is node
+ * 0, the system prompt). Rows in the live turn are what the model has just read
+ * and what its next tool call pairs with, so pruning them mid-turn is the exact
+ * corruption `protectedSurfaceSeqs` exists to prevent — it just has no benefit
+ * either, since they are about to be superseded by the next step's sweep.
+ */
+export declare function staleNudgeRowsOf(session: Session, preserve?: number): number[];
+export declare function pruneStaleNudgeRows(session: Session, preserve?: number): number;
+/**
+ * Surface seqs NO caller may compress: the CURRENT (newest) injected
+ * agent-instructions row of every scope (restricted to rows still visible on
+ * the surface — one definition of "current" — `newestInstructionSeqsOf`) PLUS
+ * the newest visible REAL user turn (`isRealUserTurn` reverse scan over
+ * `session.surface.nodes`, issue #196): a wide or miscalculated model span
+ * must never shadow the active question, while OLDER user turns stay
+ * compressible once superseded by a newer one. `buildCompressibleSeqRanges`
+ * never OFFERS them, and both compress entry points (`handleCompress` in
+ * src/tools.ts, `/acp-prune compress` in src/commands.ts) probe the RESOLVED
+ * span against this set and HARD-REJECT a covering range before the kernel
+ * applies it, so nothing durable lands and no phantom block can exist. This
+ * supersedes the earlier F7 draft (warn only): folding a current copy reclaims
+ * nothing — the host re-injects it — and folding the active user turn loses the
+ * conversation intent, so neither has a legitimate outcome to warn about.
+ * Deliberately NARROW (issue #71 review F4): for instruction rows, only CURRENT
+ * ones — the audited loop driver; for skill catalogs (issue #185) it is the ONE
+ * visible copy, because unlike AGENTS.md the host does NOT re-send a folded
+ * catalog (resend is keyed on the digest, which a fold cannot change), so
+ * folding it loses skill discovery until the catalog actually changes.
+ * Engine-authored metadata rows (nudge echo, compress-pair stub) stay foldable
+ * like main, and STALE copies (older AGENTS.md scopes, superseded catalog rows)
+ * stay compressible — removing them while the newest copy stays visible is the
+ * real cleanup.
+ */
+export declare function guardedSurfaceSeqsOf(session: Session): Set<number>;
+/**
+ * The kernel's own view of what can be compressed, as the engine hands it to
+ * the range table: the geometry (`nudge.compressibleRanges`) plus the ref map
+ * that turns a kernel ref back into a surface seq (`state.messageRefs`).
+ *
+ * Structural shapes only, so the engine passes the kernel's own objects
+ * straight through and tests can hand-build a view.
+ */
+export interface KernelRangeView {
+    /** Kernel `recommendedRanges`/`compressibleRanges` entries (oldest first). */
+    readonly ranges: readonly {
+        readonly startRef: string;
+        readonly endRef: string;
+    }[];
+    /** Kernel ref map: `mNNNNN` → our message id (which IS the surface seq). */
+    readonly refs: {
+        readonly byRef: Readonly<Record<string, string>>;
+    };
+}
+/**
+ * Surface seqs the range table must never offer, in two roles: they are skipped
+ * when scanning a span AND they split it, because a span that reaches across
+ * one would shadow it. Three sources:
+ *
+ * - the recent tail (`preserveRecent`, default 5) — cheap protection for the
+ *   messages the current step is still working with;
+ * - the last REAL user turn (never an injected row — see `isRealUserTurn`);
+ * - the newest instruction row of every scope: the host re-injects the current
+ *   copy of an instruction file the moment it disappears from the surface, so
+ *   folding it reclaims nothing (rule 16);
+ * - the newest skill-catalog row: the host never re-sends a folded catalog
+ *   (resend keyed on the digest), so the visible copy must stay on the
+ *   surface (issue #185).
+ */
+export declare function protectedSurfaceSeqs(session: Session, preserve: number): Set<number>;
+/**
+ * The volume ONE compliant condense could actually reclaim on the CURRENT
+ * surface, plus how many unguarded runs clear the election gates.
+ *
+ * The kernel `ready` figure sums pending tokens across EVERY compressible
+ * fragment, so a barrier-rich session prints a number no single fold can ever
+ * touch (an earlier pass G8: `ready: T1 816957` on a 98K-token live surface — folding
+ * everything the sum counted would strand the working set below the floor, and
+ * the barriers split the rest into runs under the election minimum). This walks
+ * the same geometry the gates apply — every barrier row (`protectedSurfaceSeqs`:
+ * recent tail, last real user turn, the newest instruction copy of every scope,
+ * the newest skill catalog) plus every checkpoint carrier — and keeps the
+ * LARGEST run a fold could actually land: at or above the election minimum,
+ * net-positive after the host's re-injection, and still above the working-set
+ * floor once that re-injection is added back.
+ *
+ * READ-ONLY by construction: it prices spans through `surfaceSuffixTokens` and
+ * `reinjectWithin` only, never through `buildCompressibleSeqRanges` — whose
+ * orphan strip APPENDS durable prune events, and a status report must not change
+ * the surface it reports on.
+ */
+export declare function actionableFoldVolume(session: Session, preserve: number, pricing?: FoldPricing): {
+    readonly tokens: number;
+    readonly runs: number;
+    readonly candidates: number;
+};
+/**
+ * Compressible spans in the DSH seq dialect, for the nudge range table.
+ *
+ * The GEOMETRY — which messages group into one compressible span — comes from
+ * the kernel's own ranges (design decision 7: the kernel owns the algorithm).
+ * The kernel splits a group when the next message is a user turn and the group
+ * already holds 3+ messages, and after any protected or already-compressed
+ * message, so a row reads as "roughly one stretch of work" rather than an
+ * arbitrary slice. This function only does the two jobs the kernel cannot:
+ *
+ * 1. Translate refs into surface seqs — DSH has no `<acp>` ref tags; seq is our
+ *    ref (design decision 2).
+ * 2. Apply the host guards on top of the kernel's grouping: injected
+ *    instruction rows split a span and the newest copy of every scope is never
+ *    offered, checkpoints and the surface's system node are not compressible,
+ *    and the recent tail plus the last REAL user turn stay protected (rule 16).
+ *
+ * History — why this used to compute the spans itself. A kernel range's edges
+ * were derived by counting refs, and a surface replacement breaks that
+ * arithmetic: the checkpoint node of a replace lands mid-array carrying a much
+ * higher ref, so ref order and array order diverge and the spans came back
+ * reversed (`end < start`) or lost large tool results entirely. The table was
+ * therefore self-computed from the surface, labeled `STOPGAP:` and tracked as
+ * issue #38 (rule 11). The kernel segments by ARRAY adjacency instead (src/kernel/ is our own source)
+ * (the fork's #207 — that array-adjacency segmentation is now our own code in src/kernel/) and the drift is gone — measured on a session whose
+ * compressed span sits in the MIDDLE of the surface: every ref resolves to the
+ * right seq, no span crosses the shadowed hole, and the compressed span is
+ * excluded. Rules 3 and 11 are updated with it.
+ */
+export declare function buildCompressibleSeqRanges(session: Session, kernelView: KernelRangeView, opts?: {
+    preserveRecent?: number;
+    mediaPriceOf?: MediaPriceOf;
+    foldStaleInstructionRows?: boolean;
+    foldPricing?: FoldPricing;
+}): SeqCompressibleRange[];
+/**
+ * Tokens visible on the surface right now, priced by the SAME implementation as
+ * the range rows (so a refusal and an offer cannot disagree). Used to calibrate
+ * the local estimate against the provider-billed input (src/index.ts fit check).
+ */
+export declare function surfaceTokens(session: Session): number;
+/**
+ * A compact human-readable description of the current surface for the model:
+ * node count plus the first/last message seqs. Surface seqs are sparse (the
+ * event log interleaves non-message events and expanded delta batches), so a
+ * model that never saw the nudge range table — e.g. low-pressure sessions
+ * where no nudge fires — cannot guess its own seq space. acp_status and the
+ * nudge's range table both surface this so compress edges can be located
+ * without blind probing.
+ */
+export declare function surfaceSummary(session: Session): string;
+/** One block as seen by the tier machinery: durable id ↔ kernel ref (`bN`). */
+export interface AcpBlockRegistryEntry {
+    /** The durable compaction id. */
+    readonly blockId: string;
+    /**
+     * The model-visible ref (`bN`), or `null` for a block written by another
+     * backend — a foreign block has no kernel ref and must not borrow one.
+     * A legacy block (written before this engine owned the ledger) gets its `bN`
+     * synthesised from log order rather than from a stored kernel ref.
+     */
+    readonly kernelBlockId: string | null;
+    /** True for a block written by another backend (no `bN`, not distillable). */
+    readonly native: boolean;
+    /** Tokens this block shadowed (`shadowedTokenCount`), reported for foreign blocks. */
+    readonly shadowedTokenCount: number;
+    readonly tier: 1 | 2 | 3;
+    /** The surface seq of this block's checkpoint summary node (null when gone). */
+    readonly summarySeq: number | null;
+    /** True until a LATER block distills this one. Only active blocks are distillable. */
+    readonly active: boolean;
+    readonly parentBlockIds: readonly string[];
+}
+/**
+ * Rebuild the compactionId ↔ kernel-block-ref registry from the durable log.
+ * Blocks carrying a recorded `kernelBlockId` keep it; a block WITHOUT one that
+ * this engine authored (legacy, pre-tier) is synthesised `b1`, `b2`, … in log
+ * order. A block authored by ANOTHER backend (`native`, see {@link
+ * AcpBlockLedgerEntry}) gets `kernelBlockId: null` and consumes no number from
+ * the sequence: it never entered the kernel's block store, so a `bN` on it would
+ * be a ref the kernel cannot resolve, and — measured live on a session where the
+ * host root `compaction-basic` also compressed — it would COLLIDE with a real
+ * engine id (two rows reading `b3`, so `recall({ blockId: 'b3' })` and
+ * `compress({ startSeq: 'b3' })` could silently point at the wrong block).
+ * `null` keeps the two namespaces disjoint by construction; `status.ts` lists
+ * foreign compressions as `native (seq …)` instead of offering a ref.
+ * A block is active until a later block lists it as a parent.
+ */
+export declare function blockRegistry(session: Session): AcpBlockRegistryEntry[];
+/**
+ * The blocks whose checkpoint carrier is still ON the current surface, in surface order.
+ *
+ * `blockRegistry` is log-derived: a block keeps its entry after a later fold folds away its
+ * OWN carrier node (the node leaves the surface, the durable record does not). Nothing that
+ * counts barriers, offers a distill span, or bills summary tokens may read the raw registry —
+ * one live session printed 186 barriers where the surface had 3 checkpoint nodes, and its
+ * nudge billed `218K summaries` where the request actually carried ~108K. One predicate, one
+ * source, every caller, so the three surfaces cannot drift into three different truths.
+ */
+export declare function surfaceCarrierEntries(session: Session): {
+    entry: AcpBlockRegistryEntry;
+    index: number;
+}[];
+/**
+ * Checkpoint carriers of STILL-ACTIVE blocks inside a set of surface seqs.
+ *
+ * A plain message-ref range does not supersede a live block: the kernel keeps
+ * such a carrier visible and reports the exclusion in its warning list
+ * (upstream #335 — our projection marks carriers with
+ * `CoreMessage.summaryOfBlockId`). But our durable transaction replaces the
+ * whole span in ONE `surfaceOp`, so the carrier would leave the visible surface
+ * anyway — the block's summary would vanish while the kernel still counts the
+ * block as active, and the nudge's tier line would name a checkpoint seq that no
+ * longer exists. The compress path therefore rejects such a span (see
+ * `liveCarrierRejectionNote` in src/tools.ts).
+ *
+ * The offered range table never produces one — `compressibleSegmentsOf` flushes
+ * on every checkpoint, exactly like the instruction-row barriers — so only a
+ * hand-crafted call can reach this probe.
+ */
+export declare function liveCheckpointCarriersInSpan(session: Session, seqs: readonly number[]): {
+    seq: number;
+    kernelBlockId: string;
+}[];
+/**
+ * The kernel block ref (`bN`) for a surface seq, when that seq is the
+ * checkpoint summary node of a block — the edge the model must use to
+ * distill (T2/T3). Active blocks distill; a stale (already-distilled) node
+ * still maps to its `bN` so the kernel reports "already compressed" instead
+ * of silently folding the summary as a plain message. Returns null for
+ * anything else (plain messages, non-checkpoint nodes).
+ */
+export declare function blockRefForSummarySeq(session: Session, seq: number): string | null;
+/** The durable compaction ids distilled by the given kernel block refs (`bN`). */
+export declare function compactionIdsOfKernelBlocks(session: Session, kernelBlockIds: readonly string[]): string[];
+/**
+ * Resolve a kernel block ref (`bN`) — as shown by the model tool `acp_status`
+ * (kernel `buildStatusReport` renders `block.blockId`) — to the durable
+ * compaction id the recall tool accepts. Returns null when `bN` is
+ * not an exact registry key (unknown ref). Only matches the canonical `bN`
+ * form (`/^b\d+$/`); anything else is not a kernel ref and returns null so the
+ * caller falls back to its compaction-id prefix match.
+ */
+export declare function blockIdOfKernelRef(session: Session, kernelRef: string): string | null;
+/** The checkpoint summary seq of an ACTIVE kernel block (`bN`), or null. */
+export declare function summarySeqOfKernelBlock(session: Session, kernelBlockId: string): number | null;
+/**
+ * The shadowed seqs of a block, recursing into distilled parent blocks: a
+ * tier-2 block shadows its parent's checkpoint node, so recovering its
+ * originals requires expanding that node into the parent block's own shadowed
+ * seqs. Cycle-safe (a block can never be its own ancestor).
+ */
+export declare function expandShadowedSeqs(session: Session, blockId: string): number[];
+/**
+ * Default page size for a recall block read (#112): a block shadowing hundreds of
+ * messages used to be returned whole in ONE tool result — big enough to
+ * flood the context window or get silently trimmed by the host's
+ * tool-result pruner before the model ever saw the tail. One page per call
+ * keeps every recovery usable; `offset` walks the rest.
+ *
+ * A page is bounded by BOTH this message count and a rendered-character
+ * budget ({@link DEFAULT_DECOMPRESS_PAGE_CHARS}). Count alone was not enough:
+ * the host's `dsh-compaction-tool-result-pruner` (docs/dsh-porting-analysis.md)
+ * trims by CHARACTERS (thresholdChars 8192), so a wide page of long messages
+ * still crossed that line and had its middle dropped. The char bound keeps an
+ * ordinary page under the pruner threshold so it comes back intact; the
+ * message count doubles as a hard ceiling so a pathological `limit` can't
+ * re-open the whole-block flooding half of #112.
+ */
+export declare const DEFAULT_DECOMPRESS_PAGE = 100;
+/**
+ * Rendered-character budget per recall page (#112). Kept below the host's
+ * tool-result pruner threshold (8192, docs/dsh-porting-analysis.md) with
+ * headroom for the block header, the `[seq N]` prefixes, and the continue hint,
+ * so a normal page survives intact instead of middle-trimmed. Deliberately NOT
+ * tied to the kernel's `config.truncate.threshold`: that knob truncates a single
+ * oversized tool output during compression, whereas the host pruner trims our
+ * whole recall result — different mechanisms, different thresholds.
+ */
+export declare const DEFAULT_DECOMPRESS_PAGE_CHARS = 7000;
+export interface DecompressPage {
+    /** Requested offset floored to >= 0; reported as-is when it lands past the end. */
+    offset: number;
+    /** Limit actually applied (clamped to [1, DEFAULT_DECOMPRESS_PAGE]). */
+    limit: number;
+    /** Total shadowed messages in the block (tier-expanded). */
+    total: number;
+    /** This page's shadowed seqs, in expansion order. */
+    seqs: number[];
+    /** True when no further page follows this one. */
+    exhausted: boolean;
+}
+/**
+ * Slice a block's expanded shadowed-seq list into one page. A page holds at most
+ * `limit` messages AND at most `charBudget` rendered characters, where
+ * `renderLen(seq)` reports each message's on-the-wire length (0 when it carries
+ * no text). Seqs whose original carries no text still occupy a slot, so `offset`
+ * stays a stable continuation index across calls while the log is frozen.
+ * Out-of-range / negative / non-finite values clamp instead of failing (optional
+ * convenience params, not semantic boundaries); non-numeric input falls back to
+ * the default rather than leaking NaN into the result. The first message of the
+ * page is always included even if it alone exceeds the budget, so a walk always
+ * makes progress past a single giant message.
+ */
+export declare function sliceDecompressPage(expanded: number[], offset: number, limit: number, charBudget: number, renderLen: (seq: number) => number): DecompressPage;
+export {};

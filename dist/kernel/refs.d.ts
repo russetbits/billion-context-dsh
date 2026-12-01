@@ -1,0 +1,18 @@
+import type { CoreMessage, MessageRefMap } from "./types.ts";
+export declare const BLOCKED_REF = "BLOCKED";
+export declare function indexToRef(index: number): string;
+export declare function refToIndex(ref: string): number | null;
+export declare function refForRaw(map: MessageRefMap, rawId: string): string | null;
+export interface AssignRefsResult {
+    map: MessageRefMap;
+    nextIndex: number;
+    newlyAssigned: number;
+}
+export interface AssignRefsOptions {
+    existing: MessageRefMap;
+    nextIndex: number;
+    isProtected?: (message: CoreMessage) => boolean;
+    shouldSkip?: (message: CoreMessage) => boolean;
+}
+export declare function assignRefs(messages: CoreMessage[], options: AssignRefsOptions): AssignRefsResult;
+export declare function highestUsedIndex(map: MessageRefMap): number;
