@@ -1,6 +1,6 @@
 {
 	"name": "billion-context-dsh",
-	"version": "0.3.0",
+	"version": "0.3.1",
 	"description": "Active Context Pruning (ACP) for the DeepSeek Harness — model-driven context management as a CompactionEngine backend.",
 	"keywords": [
 		"deepseek",
