@@ -16,7 +16,7 @@ import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import { Session } from '@deepseek-ai/dsh-session'
 import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
-import { calibrateRequestPair, lastRequestUsage, setCalibrationAnchor } from '../src/usage.ts'
+import { calibrateRequestPair, foldAwaitingBill, lastRequestBreakdown, lastRequestUsage, recordFoldOutcome, recordPendingFoldQuote, setCalibrationAnchor } from '../src/usage.ts'
 
 function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
   return {
@@ -239,6 +239,18 @@ test('M4: buildNudge recommends tier-2 distillation when tier-1 blocks accumulat
   // the block still lands (covering 6..9).
   await compress.execute({ content: [{ startSeq: 6, endSeq: 10, summary: NUDGE_TIER_SUMMARY }] } as never, fakeExec(session))
 
+  // The two folds above each recorded a pending fold quote (recordPendingFoldQuote in
+  // condense-apply); settle them the way the pre-step does when the next bill lands, so
+  // this test exercises the tier-2 election rather than the fold-awaiting-bill silence.
+  // The settle gate only accepts a bill AFTER the fold, so the fixture appends one.
+  session.append('assistant/message', {
+    turn: 1, step: 3, stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'post-fold turn' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 14_500, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+  const breakdown = lastRequestBreakdown(session)
+  if (breakdown !== undefined) recordFoldOutcome(session, breakdown.seq, breakdown)
+  assert.ok(!foldAwaitingBill(session), 'fixture: no fold is awaiting a bill any more')
   const lastNudgeTurn = new Map<string, NudgeGate>()
   const emergencyNudges = new Map<string, { turn: number; count: number }>()
   const outcome = buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges)
@@ -927,6 +939,48 @@ test('F4: inside the emergency line the nudge fires on EVERY step, movement or n
  * 2026-11-29). The drift is the difference of two same-caliber local estimates, so it
  * carries in both directions.
  */
+test('F6-silent: a fold whose bill has not landed silences the WHOLE nudge, every band', () => {
+  // User ruling (2026-12-03, live re-fire at 72%): after a fold the newest VISIBLE bill
+  // is the PRE-fold one — the fold's pair-hiding shadows the row that carried the last
+  // usage, and the provider has not billed the folded request yet. Every pressure figure
+  // available in that window is the pre-fold size the fold already answered, so no band
+  // (occupancy, hard, emergency) may fire on it. The pending fold quote IS the marker:
+  // recorded at fold time, settled by the first bill after the fold.
+  const env = makeEnv(400_000)
+  const session = buildTextSession(10)
+  const lastNudgeTurn = new Map<string, NudgeGate>()
+  const emergencyNudges = new Map<string, { turn: number; count: number }>()
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 300_000
+
+  // The pre-fold bill, still the newest visible one.
+  session.append('assistant/message', {
+    turn: 1, step: 1, stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 214_607, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+  // The fold happened AFTER that bill: a pending quote waits for its bill.
+  recordPendingFoldQuote(session, 40_000)
+  assert.ok(foldAwaitingBill(session), 'fixture: a fold is awaiting its bill')
+
+  assert.equal(buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges), null,
+    'no nudge of any band fires on the stale pre-fold bill')
+
+  // The next request bills the folded surface: the pending quote settles, nudging resumes.
+  session.append('assistant/message', {
+    turn: 1, step: 2, stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'post-fold' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 150_000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+  const breakdown = lastRequestBreakdown(session)!
+  recordFoldOutcome(session, breakdown.seq, breakdown)
+  assert.ok(!foldAwaitingBill(session), 'the fresh bill settled the pending fold quote')
+  const billed = lastRequestUsage(session)!
+  calibrateRequestPair(session, billed.tokens, billed.seq, surfaceTokens(session))
+  const outcome = buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges)
+  assert.ok(outcome !== null, 'once the fresh bill lands, the real fall is reported again')
+})
+
 test('F6-drop: the pure-bill gate is self-consistent across a fold — no invented concept needed', () => {
   // User rulings (2026-12-01): the figure comes ONLY from provider bills, and a change
   // past the floor — rise OR fall — is reported, using bills on both sides of the

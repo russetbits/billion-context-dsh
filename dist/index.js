@@ -6333,6 +6333,9 @@ function lastRequestBreakdown(session) {
   }
   return void 0;
 }
+function foldAwaitingBill(session) {
+  return pendingFoldQuote.get(session) !== void 0;
+}
 function recordFoldOutcome(session, billedSeq, breakdown) {
   const pending = pendingFoldQuote.get(session);
   if (pending === void 0 || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return;
@@ -6771,6 +6774,10 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
   };
   const nudge = turn.nudge;
   if (nudge === void 0 || !nudge.shouldInject) return null;
+  if (foldAwaitingBill(session)) {
+    unwindRecord();
+    return null;
+  }
   const mediaPriceOf = meterMediaPriceResolver(agent, session);
   const checkpointNodes = surfaceEvents.filter(isCheckpointNode);
   const statusMessages = eventsToCoreMessages(

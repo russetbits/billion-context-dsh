@@ -42,6 +42,7 @@ import { mediaPriceViaMeter } from './host-tokens.ts'
 import type { HostPressureFacts } from './host-pressure.ts'
 import { billedRatioOf, costSinceLastCompress, lastRequestUsage, providerUsage, type ProviderUsage } from './usage.ts'
 import { rememberRangeQuotes } from './range-quote.ts'
+import { foldAwaitingBill } from './usage.ts'
 import { sessionEventsOf } from './session-events.ts'
 import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
 import { DEFAULT_RESOLVED, renderTemplate, type ResolvedPrompts } from './prompts.ts'
@@ -895,6 +896,18 @@ export function buildNudge(
 
   const nudge = turn.nudge
   if (nudge === undefined || !nudge.shouldInject) return null
+  // A fold whose bill has not come back yet silences the whole nudge, every band: the
+  // newest surface-visible bill predates the fold (the fold's pair-hiding shadows the row
+  // that carried the last usage, and the provider has not billed the folded request yet),
+  // so every pressure figure available right now is the PRE-fold size the fold already
+  // answered. Re-firing any band on it orders a second compression the surface cannot
+  // offer (live 2026-12-03: the nudge re-fired at 72% right after a fold). The very next
+  // request bills the folded surface, the pending quote settles, and nudging resumes on
+  // fresh numbers. Unwind the record stamp — this step shows the model nothing.
+  if (foldAwaitingBill(session)) {
+    unwindRecord()
+    return null
+  }
   // Media-bearing spans are invisible to every text estimator, so their price
   // comes from the host meter. Lazily: a media-free session never pays for a
   // measurement (meterMediaPriceResolver only measures on first lookup).

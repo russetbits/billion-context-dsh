@@ -132,6 +132,17 @@ export declare function lastRequestBreakdown(session: Session): {
     seq: number;
 } | undefined;
 /**
+ * TRUE while a fold has happened and the provider has not yet billed any request built on
+ * the folded surface. The pending fold quote IS the marker: it is recorded at fold time
+ * and consumed by the first billed row after the fold, so its presence means the newest
+ * surface-visible bill predates the fold — a pre-fold figure that no nudge may act on
+ * (the fold already answered that pressure; re-firing the occupancy bands on it orders
+ * exactly the compression the model just performed, live 2026-12-03: after a fold the
+ * nudge re-fired on the pre-fold bill at 72% until the next bill landed). The nudge path
+ * skips WHOLE nudge injections during this window — not just the emergency band.
+ */
+export declare function foldAwaitingBill(session: Session): boolean;
+/**
  * One fold, one bill: the first billed row after the fold's seq answers the pending quote
  * and consumes it, so two folds before any request cannot stack onto one bill. A row at or
  * before the fold belongs to an earlier request (the an earlier pass/13 forgery class) and is
