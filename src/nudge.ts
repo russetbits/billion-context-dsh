@@ -42,7 +42,7 @@ import { mediaPriceViaMeter } from './host-tokens.ts'
 import type { HostPressureFacts } from './host-pressure.ts'
 import { billedRatioOf, costSinceLastCompress, lastRequestUsage, providerUsage, type ProviderUsage } from './usage.ts'
 import { rememberRangeQuotes } from './range-quote.ts'
-import { foldAwaitingBill } from './usage.ts'
+import { billPredatesLatestRewrite, foldAwaitingBill } from './usage.ts'
 import { sessionEventsOf } from './session-events.ts'
 import { foldPricingFor, kernelConfigFor, type KernelConfigInput } from './config.ts'
 import { DEFAULT_RESOLVED, renderTemplate, type ResolvedPrompts } from './prompts.ts'
@@ -904,7 +904,12 @@ export function buildNudge(
   // offer (live 2026-12-03: the nudge re-fired at 72% right after a fold). The very next
   // request bills the folded surface, the pending quote settles, and nudging resumes on
   // fresh numbers. Unwind the record stamp — this step shows the model nothing.
-  if (foldAwaitingBill(session)) {
+  // `billPredatesLatestRewrite` extends the same silence to a HOST `/compact` (which
+  // rewrites the surface WITHOUT writing the in-memory pending quote) and to the
+  // post-restart window where that quote is gone: it reads the durable checkpoint
+  // node's seq against the bill's seq, so a stale pre-rewrite bill can never fire a
+  // band (the "100% used while the breakdown reads 0K" class).
+  if (foldAwaitingBill(session) || billPredatesLatestRewrite(session)) {
     unwindRecord()
     return null
   }

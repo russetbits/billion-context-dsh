@@ -16,7 +16,7 @@
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { surfaceEventsOf } from './messages.ts'
+import { isCheckpointNode, surfaceEventsOf } from './messages.ts'
 
 /** Cumulative per-session billing, in the host token-meter's own buckets. */
 export interface ProviderUsage {
@@ -352,6 +352,35 @@ export function lastRequestBreakdown(session: Session):
  */
 export function foldAwaitingBill(session: Session): boolean {
   return pendingFoldQuote.get(session) !== undefined
+}
+
+/**
+ * TRUE while the newest surface-visible bill predates the latest durable surface
+ * rewrite — a checkpoint node. Such a bill describes the PRE-rewrite context, so no
+ * nudge band may act on it.
+ *
+ * `foldAwaitingBill` already covers the engine's OWN folds through the in-memory
+ * pending quote, but a HOST `/compact` (compaction-basic) rewrites the surface WITHOUT
+ * writing that quote, and the WeakMap quote does not survive a restart anyway. This
+ * reads the durable log instead: every rewrite — engine fold AND host compact — lands a
+ * checkpoint node whose source is `compact-checkpoint` / legacy `plugin:'compact'`
+ * (region.ts `checkpointSourceFor`, the ONE shape both writers emit), so comparing the
+ * newest such node's seq against the bill's seq is a restart-safe staleness test. When
+ * the next request bills the rewritten surface (a newer assistant row with usage, seq
+ * past the checkpoint) this flips back to FALSE with no cleanup. FALSE when there is no
+ * bill at all — that is the no-bill path `resolveTokenCount` already handles, not a
+ * staleness signal.
+ */
+export function billPredatesLatestRewrite(session: Session): boolean {
+  const usage = lastRequestUsage(session)
+  if (usage === undefined) return false
+  const events = surfaceEventsOf(session) as readonly SessionEvent[]
+  let latestRewriteSeq = -1
+  for (const event of events) {
+    if (!isCheckpointNode(event)) continue
+    if (event.seq > latestRewriteSeq) latestRewriteSeq = event.seq
+  }
+  return latestRewriteSeq > usage.seq
 }
 
 /**
