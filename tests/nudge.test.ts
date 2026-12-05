@@ -16,7 +16,7 @@ import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import { Session } from '@deepseek-ai/dsh-session'
 import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
-import { calibrateRequestPair, foldAwaitingBill, lastRequestBreakdown, lastRequestUsage, recordFoldOutcome, recordPendingFoldQuote, setCalibrationAnchor } from '../src/usage.ts'
+import { billPredatesLatestRewrite, calibrateRequestPair, foldAwaitingBill, lastRequestBreakdown, lastRequestUsage, recordFoldOutcome, recordPendingFoldQuote, setCalibrationAnchor } from '../src/usage.ts'
 
 function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
   return {
@@ -1012,6 +1012,78 @@ test('F6-drop: the pure-bill gate is self-consistent across a fold — no invent
   assert.match(text, /-150(\.0)?K since last nudge/, 'the figure is the provider bill, verbatim, signed: ' + text.slice(0, 200))
   assert.equal(env.store.stateFor(session).nudge.lastNudgeShownTokens, 150_000,
     'the record moved with the injection, so the gate resumes from the real level')
+})
+
+test('F6-hostcompact: a host /compact leaves a stale bill that billPredatesLatestRewrite silences', () => {
+  // compaction-basic rewrites the surface WITHOUT the engine's pending-fold quote,
+  // and that WeakMap quote does not survive a restart anyway, so foldAwaitingBill
+  // cannot cover a host /compact. The checkpoint node it writes IS durable, so
+  // comparing its seq against the newest bill's seq is the restart-safe staleness
+  // test — the "100% used while the breakdown reads 0K" class (live session-54e18eaa
+  // seq 8680: bill 223335 @ seq 8662, host checkpoint @ 8669, breakdown summed 6831).
+  const env = makeEnv(400_000)
+  const session = buildTextSession(10)
+  const lastNudgeTurn = new Map<string, NudgeGate>()
+  const emergencyNudges = new Map<string, { turn: number; count: number }>()
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 300_000
+
+  // A pre-compact bill that would fire on its own (350K/400K = 87.5%, and a 50K move
+  // past the 300K record), so the ONLY thing silencing it is the stale-bill gate.
+  session.append('assistant/message', {
+    turn: 1, step: 1, stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 350_000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+
+  // The host /compact lands its checkpoint AFTER that bill but writes NO pending
+  // quote — compaction-basic is not the engine, so foldAwaitingBill stays false.
+  const compactionId = randomUUID()
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: 'compacted summary' }],
+    source: compactCheckpointSource(compactionId),
+  }), { surfaceOp: 'append' })
+
+  assert.ok(!foldAwaitingBill(session), 'fixture: host compact writes no pending fold quote')
+  assert.ok(billPredatesLatestRewrite(session), 'the newest bill predates the host checkpoint')
+  assert.equal(buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges), null,
+    'no band fires on the stale pre-compact bill')
+
+  // A fresh bill after the checkpoint lifts the staleness; the gate is seq-based, so
+  // it clears itself with no cleanup.
+  session.append('assistant/message', {
+    turn: 1, step: 2, stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'post-compact' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 60_000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+  assert.ok(!billPredatesLatestRewrite(session), 'the fresh bill postdates the checkpoint')
+})
+
+test('F6-hostcompact: a checkpoint the newest bill postdates does NOT silence a real nudge', () => {
+  // Negative control: an EARLIER compaction whose checkpoint the newest bill already
+  // postdates must not trip the gate, or every post-compaction session would be
+  // silenced forever. Same 350K bill as the silencing test, checkpoint moved before it.
+  const env = makeEnv(400_000)
+  const session = buildTextSession(10)
+  const lastNudgeTurn = new Map<string, NudgeGate>()
+  const emergencyNudges = new Map<string, { turn: number; count: number }>()
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 300_000
+
+  const compactionId = randomUUID()
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: 'earlier summary' }],
+    source: compactCheckpointSource(compactionId),
+  }), { surfaceOp: 'append' })
+  session.append('assistant/message', {
+    turn: 1, step: 1, stream: [],
+    message: createAssistantMessage({ content: [{ type: 'text', text: 'answer' }], source: { provider: 'p', model: 'm' } }),
+    usage: { inputTokens: 350_000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, { surfaceOp: 'append' })
+
+  assert.ok(!billPredatesLatestRewrite(session), 'the bill postdates the checkpoint — not stale')
+  const outcome = buildNudge(fakeAgent(session), env, lastNudgeTurn, emergencyNudges)
+  assert.ok(outcome !== null, 'a real high-pressure bill after the checkpoint still nudges')
 })
 
 test('M4-drift: a fold leaves the bill verbatim until the next bill takes over', () => {

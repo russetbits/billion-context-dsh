@@ -6336,6 +6336,17 @@ function lastRequestBreakdown(session) {
 function foldAwaitingBill(session) {
   return pendingFoldQuote.get(session) !== void 0;
 }
+function billPredatesLatestRewrite(session) {
+  const usage = lastRequestUsage(session);
+  if (usage === void 0) return false;
+  const events = surfaceEventsOf(session);
+  let latestRewriteSeq = -1;
+  for (const event of events) {
+    if (!isCheckpointNode(event)) continue;
+    if (event.seq > latestRewriteSeq) latestRewriteSeq = event.seq;
+  }
+  return latestRewriteSeq > usage.seq;
+}
 function recordFoldOutcome(session, billedSeq, breakdown) {
   const pending = pendingFoldQuote.get(session);
   if (pending === void 0 || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return;
@@ -6774,7 +6785,7 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
   };
   const nudge = turn.nudge;
   if (nudge === void 0 || !nudge.shouldInject) return null;
-  if (foldAwaitingBill(session)) {
+  if (foldAwaitingBill(session) || billPredatesLatestRewrite(session)) {
     unwindRecord();
     return null;
   }

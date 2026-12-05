@@ -143,6 +143,24 @@ export declare function lastRequestBreakdown(session: Session): {
  */
 export declare function foldAwaitingBill(session: Session): boolean;
 /**
+ * TRUE while the newest surface-visible bill predates the latest durable surface
+ * rewrite — a checkpoint node. Such a bill describes the PRE-rewrite context, so no
+ * nudge band may act on it.
+ *
+ * `foldAwaitingBill` already covers the engine's OWN folds through the in-memory
+ * pending quote, but a HOST `/compact` (compaction-basic) rewrites the surface WITHOUT
+ * writing that quote, and the WeakMap quote does not survive a restart anyway. This
+ * reads the durable log instead: every rewrite — engine fold AND host compact — lands a
+ * checkpoint node whose source is `compact-checkpoint` / legacy `plugin:'compact'`
+ * (region.ts `checkpointSourceFor`, the ONE shape both writers emit), so comparing the
+ * newest such node's seq against the bill's seq is a restart-safe staleness test. When
+ * the next request bills the rewritten surface (a newer assistant row with usage, seq
+ * past the checkpoint) this flips back to FALSE with no cleanup. FALSE when there is no
+ * bill at all — that is the no-bill path `resolveTokenCount` already handles, not a
+ * staleness signal.
+ */
+export declare function billPredatesLatestRewrite(session: Session): boolean;
+/**
  * One fold, one bill: the first billed row after the fold's seq answers the pending quote
  * and consumes it, so two folds before any request cannot stack onto one bill. A row at or
  * before the fold belongs to an earlier request (the an earlier pass/13 forgery class) and is
