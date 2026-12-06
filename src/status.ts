@@ -295,7 +295,12 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
       // floor a WIDER span is the one that strands the working set — the same reasoning
       // `condenseFloorRefusal` carries (a review pass: this line told the model to widen
       // into the refusal the guard then produced).
-      lines.push('', `Fold floor (${caliberLabelOf(session)}): a fold must leave at least ~${floorShown} tokens of REAL conversation (injected rows and the note are not working memory), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
+      // M-A2 (final-reviewer 2026-12-06): this line printed the REAL-rows-only framing the
+      // 2026-11-29 ruling retracted, while condenseNoCandidateReason and condenseFloorRefusal
+      // in THIS diff already say "the WHOLE visible figure" — two model-visible lines
+      // contradicting each other is the exact trap M2/BUG-2 remove. Now states the capacity
+      // caliber; floorShown was always the gate's own number (foldPricingFor().floorTokens) and stays.
+      lines.push('', `Fold floor (${caliberLabelOf(session)}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
     }
     // an earlier pass G8: the kernel `ready` figure printed above sums pending tokens across
     // EVERY compressible fragment, so a barrier-rich surface can read

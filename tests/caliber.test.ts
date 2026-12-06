@@ -65,11 +65,11 @@ test('CL-3: the refusal converts floor, live and shortfall by the SAME ratio', (
   assert.match(local, /totaling 9000t/)
   assert.match(billedCopy, /totaling 18000t/)
   assert.match(billedCopy, /leaves ~14990 live \(provider-est \(x2\.00\)\)/)
-  assert.match(billedCopy, /working-set floor ~32768/)
+  assert.match(billedCopy, /fold floor ~32768/)
   assert.match(billedCopy, /short by ~17778/)
   // The inequality must survive the conversion or the copy contradicts the gate.
   const printedLive = Number(billedCopy.match(/~(\d+) live/)?.[1] ?? 0)
-  const printedFloor = Number(billedCopy.match(/working-set floor ~(\d+)/)?.[1] ?? 0)
+  const printedFloor = Number(billedCopy.match(/fold floor ~(\d+)/)?.[1] ?? 0)
   assert.ok(printedLive < printedFloor, 'printed live stays under the printed floor')
 })
 

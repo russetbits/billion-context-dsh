@@ -47,7 +47,7 @@ export function condenseNoCandidateReason(input: {
     readonly endSeq: number
     readonly tokens: number
     readonly keptTokens: number
-    /** REAL (non-injected) tokens left on the surface — the quantity the floor compares. */
+    /** REAL (non-injected) tokens left on the surface — DIAGNOSTIC; the capacity gate fails on `keptTokens` (2026-11-29 ruling). */
     readonly workingSet: number
     readonly foldCostTokens: number
     readonly failed: ReadonlyArray<'capacity'>
@@ -73,7 +73,7 @@ export function condenseNoCandidateReason(input: {
     if (nearest.tokens < MIN_CONDENSE_SPAN_TOKENS) {
       lines.push(`  · capacity gate: ~${show(nearest.tokens)} tokens is under the ~${show(MIN_CONDENSE_SPAN_TOKENS)}-token minimum a condense must reach to carry a handoff note at all`)
     } else {
-      lines.push(`  · capacity gate: folding it leaves ~${show(nearest.workingSet)} tokens of REAL conversation (injected rows and the note are not working memory), under the working-set floor ~${show(input.floorTokens)} (short by ~${show(Math.max(0, input.floorTokens - nearest.workingSet))}). The floor is not bypassable by waiting — only \`force:true\` crosses it`)
+      lines.push(`  · capacity gate: folding it leaves ~${show(nearest.keptTokens)} tokens visible on the surface (the WHOLE visible figure — injected rows and the note included, per the 2026-11-29 ruling), under the fold floor ~${show(input.floorTokens)} (short by ~${show(Math.max(0, input.floorTokens - nearest.keptTokens))}). The floor is not bypassable by waiting — only \`force:true\` crosses it`)
     }
   }
   lines.push(`${input.eligibleRangeCount} foldable run(s) remain; ${input.guardedRowCount} more row(s) are guard-protected (current instruction copies, the newest skill catalog, the active user turn) and cannot join any fold. This election has NO fallback: it folds a shape that passes the capacity gate, or it folds nothing.`)
@@ -128,7 +128,7 @@ export function condenseFloorRefusal(pick: CondensePick, floor: number, requestL
     const headNote = requestLiveTokens === undefined
       ? ' — the request-input live shown by acp_status additionally counts the fixed head (system prompt, tool registry, injected rows)'
       : ` (surface estimate; request input live is ~${requestLiveTokens} — the difference is the fixed head: system prompt, tool registry, injected rows)`
-    lines.push(`  · floor gate: ~${show(pick.workingSetTokens)} tokens of REAL conversation stay on the surface${headNote} — under the working-set floor ~${show(floor)} (short by ~${show(Math.max(0, floor - pick.workingSetTokens))}), so folding it strands the working set. Fold a SMALLER span instead — a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`)
+    lines.push(`  · floor gate: ~${show(pick.keptTokens)} tokens stay visible on the surface after the fold (the WHOLE visible figure — injected rows and the note included, per the 2026-11-29 ruling)${headNote} — under the fold floor ~${show(floor)} (short by ~${show(Math.max(0, floor - pick.keptTokens))}), so folding it strands the working set. Fold a SMALLER span instead — a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`)
     // 2026-11-26 live sessions: the earlier copy mentioned force in passing and the
     // model never used it — the session stalled at high pressure. Make the bypass
     // the EXPLICIT recommendation, with the exact call shape ready to copy.

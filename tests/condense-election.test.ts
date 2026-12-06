@@ -804,7 +804,7 @@ test('P-a: the floor-gate refusal disambiguates surface live from request-input 
     gates: { capacity: false },
   } as never
   const withNumber = condenseFloorRefusal(pick, 16384, 168955)
-  assert.match(withNumber, /~7495 tokens of REAL conversation stay on the surface \(surface estimate; request input live is ~168955 — the difference is the fixed head: system prompt, tool registry, injected rows\)/,
+  assert.match(withNumber, /~7495 tokens stay visible on the surface[\s\S]*request input live is ~168955 — the difference is the fixed head/,
     'the request-input live is named next to the surface estimate: ' + withNumber)
   const withoutNumber = condenseFloorRefusal(pick, 16384)
   assert.match(withoutNumber, /the request-input live shown by acp_status additionally counts the fixed head \(system prompt, tool registry, injected rows\)/,
