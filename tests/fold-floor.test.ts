@@ -83,7 +83,16 @@ test('a model-named range is guarded by the same floor as an elected one', async
   const result = await definition!.execute({ content: [{ startSeq: 1, endSeq: 3, summary: NOTE }] } as never, execStub(session) as never)
   const text = (result as { text: string }).text
   assert.match(text, /under the fold floor/, 'the explicit range cannot slip past the guard')
-  assert.match(text, /widen blindly/i, 'refusal explains that widening is not automatically valid')
+  assert.match(text, /Do NOT widen|widening folds even more/i, 'refusal explains that widening only sinks the remainder further')
+  // BUG-2 (review): belowFloor means the fold leaves too LITTLE working set behind — the
+  // span covered more history than the floor allows — NOT that the span is "too thin".
+  // The copy must name NARROWING as the fix. Session-91e6f3ee logged five guard refusals
+  // (leave ~8438/16518/30656/12776/27168, all under the 32768 floor) interleaved with
+  // landed folds — a shrinking-surface state the old "too thin" line misattributed to span
+  // size. NARROW is stated as a DIRECTION, not a guarantee: when the surface sits within
+  // ~MIN of the floor no legal span can clear it (the dead-end band), and the copy says so.
+  assert.doesNotMatch(text, /too thin to earn it back/i, 'the mis-attributed "thin span" line is gone')
+  assert.match(text, /NARROW it|fold fewer rows/i, 'the copy points at narrowing the span as the fix')
   assert.equal(session.snapshotEvents().filter((event) => event.type === 'compaction/summary').length, 0, 'nothing written')
 })
 

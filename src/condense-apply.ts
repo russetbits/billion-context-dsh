@@ -682,7 +682,21 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     const priced = foldSpanPricing(session, resolved.start, resolved.end, foldPricingFor(env))
     if (priced.belowFloor && args.force !== true && args.condense?.force !== true) {
       return {
-        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + billed(priced.liveAfterTokens) + ' tokens visible on the surface (kept rows, the host\'s re-injected copy and the note included), under the fold floor ~' + billed(foldPricingFor(env).floorTokens ?? 0) + ' — one fold costs the SAME single re-prefill, so this span is too thin to earn it back. Do NOT just widen blindly: current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so widen only across rows that stay eligible, or fold several disjoint slices in ONE call. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
+        // Copy rulings (Gemini + subagent review 2026-12-06): (m2) the figure printed is
+        // `liveAfterTokens`, priced with noteTokens=0 — the note this fold WOULD write is
+        // NOT in it, so the old "and the note included" was a false claim (the guard is
+        // deliberately conservative by ~one note in the [floor−note, floor) band).
+        // (Minor-2) "the single re-prefill cannot buy that back" is payback thinking: on a
+        // floor refusal of a LARGE span the re-prefill usually DOES repay — the only true
+        // reason is the stranded remainder, so that clause is gone. (Major-1/m8) the old
+        // tail "so widen only across rows that stay eligible, or fold several disjoint
+        // slices in ONE call" contradicted the NARROW instruction AND recommended a shape
+        // that bypasses the cumulative floor check (planResolved prices each range against
+        // the PRE-fold surface, so two slices that each clear the floor can land together
+        // and strand it). (m1) "NARROW until clears" is unreachable when the surface sits
+        // within ~MIN of the floor — no legal span small enough to fold can clear it — so
+        // narrowing is stated as a DIRECTION with the dead-end named, not a guarantee.
+        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + billed(priced.liveAfterTokens) + ' tokens visible on the surface (kept rows and the host\'s re-injected copy), under the fold floor ~' + billed(foldPricingFor(env).floorTokens ?? 0) + ' — this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either — then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
       }
     }
     // An edge on an ACTIVE block's checkpoint summary node resolves to the
