@@ -987,14 +987,14 @@ export function foldSpanPricing(
   /** `foldCostTokens / netSavingTokens`; `Infinity` when the fold saves nothing net. */
   readonly paybackRequests: number
   /**
-   * What stays on the surface that is REAL conversation — the working set the floor
-   * protects (a review pass). Injected rows, checkpoint summaries and engine/host
-   * metadata are excluded on BOTH sides of the comparison, so a 60K skill catalog
-   * cannot satisfy the floor by itself while the real context is folded away.
-   * `liveAfterTokens` is the capacity figure and still counts those rows.
+   * How much of the post-fold remainder is REAL conversation — a DIAGNOSTIC, it gates
+   * nothing. The floor is judged on the CAPACITY figure (`liveAfterTokens`, injected rows
+   * included), per the ruling "the fold floor reads the WHOLE visible surface"; this field
+   * only surfaces a mostly-injected fold's stranded real context in the record (a 60K skill
+   * catalog can satisfy `liveAfterTokens` while the real conversation is gone).
    */
   readonly workingSetTokens: number
-  /** The NON-injected surface total — the denominator `belowFloor` was taken against. */
+  /** The NON-injected surface total — DIAGNOSTIC; `belowFloor` is taken against the CAPACITY `total`. */
   readonly workingSetTotal: number
 } {
   const nodes = session.surface.nodes
@@ -1453,18 +1453,18 @@ export function surfaceSuffixTokens(session: Session, mediaPriceOf?: MediaPriceO
 const workingSetCache = new WeakMap<ReadonlyArray<number>, SuffixCacheEntry>()
 
 /**
- * Suffix sums of the NON-injected surface — the WORKING SET the floor protects.
+ * Suffix sums of the NON-injected surface — how much REAL conversation a span holds,
+ * for diagnostics. This is NOT what the floor compares against.
  *
- * a review pass (three-way cross-review 2026-11-28): the working-set floor asks
- * whether enough real conversation stays on the surface to make progress between
- * compactions (arXiv 2611.05306 Appendix D). Host-injected rows are not that
- * memory: a 20-65K skill catalog or instruction baseline can satisfy a bare floor
- * by itself, which lets a fold strand the REAL context below it — the exact failure
- * Appendix D measured. So the floor compares against rows `classifySurfaceEvent`
- * calls `real`: injected instruction copies, skill catalogs, checkpoint summaries
- * and engine/host metadata are excluded from both sides of the comparison, while
- * the CAPACITY projection (`liveAfterTokens`) keeps counting them — they occupy
- * every later request whether or not they are working memory.
+ * A misreading this JSDoc used to state backwards: that the working-set floor excludes
+ * injected rows from BOTH sides and so protects only `real` rows. It does not. The floor
+ * is judged on the WHOLE visible surface — `foldSpanPricing` prices `belowFloor` against
+ * `surfaceSuffixTokens` (total, injected rows included), per the standing ruling "the fold
+ * floor reads the WHOLE visible surface (real-rows-only was a bug)": an injected row still
+ * occupies a later request, so it still counts toward what is left standing. The real-only
+ * figure here feeds `workingSetTokens`, a DIAGNOSTIC that gates nothing — it makes a
+ * mostly-injected fold's stranded real context visible in the record (a 60K skill catalog
+ * can satisfy `liveAfterTokens` while the real conversation is gone).
  *
  * Same cache contract as `surfaceSuffixTokens` (rule 14 + a review pass): the key
  * carries `replaceGeneration` so an in-place rewrite cannot serve stale numbers.

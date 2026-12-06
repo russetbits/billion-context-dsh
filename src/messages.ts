@@ -890,10 +890,12 @@ const REAL_CONTENT_KINDS: ReadonlySet<string> = new Set([
  * names it and the conservative default made it a wall. Its content is a
  * timestamp sentence: superseded the moment the next step samples a new one.
  *
- * Classified `'metadata'`, NOT `'real'`, on purpose: it is not conversation, so it
- * must not enter the working-set quantity the fold floor is judged against
- * (a review pass), and `isRealUserTurn` must not let it win the last-user
- * protection window (the issue #71 bug class).
+ * Classified `'metadata'`, NOT `'real'`, on purpose: it is not conversation — a timestamp
+ * sentence superseded the moment the next step samples a new one — so folding it neither
+ * loops nor corrupts host state, and `isRealUserTurn` must not let it win the last-user
+ * protection window (the issue #71 bug class). The fold floor judges the CAPACITY figure
+ * (2026-11-29 ruling), so this row occupies it like any other — the classification is
+ * about conversation identity and the protection window, not the floor's caliber.
  *
  * The three notice kinds below are the same shape authored by a DIFFERENT
  * producer, audited against the 0.2.3 host source (host grep for the kind

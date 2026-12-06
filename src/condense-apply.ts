@@ -653,6 +653,19 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
    * before it can write a coverage line: that line numbers the pieces that really
    * LAND ("1/2", "2/2"), which is only knowable once the whole range has been priced
    * and the duplicates have been dropped.
+   *
+   * KNOWN HOLE (m8, review 2026-12-06 — recorded, NOT fixed): pricing each span against
+   * the PRE-fold surface lets a MULTI-range call stack slices that each clear the floor
+   * alone but strand it together (two disjoint 28K slices on a 60K/32K-floor surface:
+   * each liveAfter=32K passes, both land, real remainder ≈4K). Worse, once the first
+   * slice lands the surface is ≤floor and `belowSurfaceFloor`'s `totalTokens > floor`
+   * arm never fires for the next. NOT fixed here because a correct cumulative price needs
+   * foldSpanPricing to read a SIMULATED post-fold surface (it reads the live one) or a
+   * post-loop Σ check that can only reject the whole call — both larger, riskier changes
+   * than this hole's low trigger probability justifies, and the refusal copy no longer
+   * recommends "fold several disjoint slices in ONE call" (BUG-2 rewrite removed it). A
+   * future fix should price a multi-range call against a running Σ, or land only up to
+   * the floor breach.
    */
   const planResolved = (
     resolved: ResolvedSurfaceRange,
