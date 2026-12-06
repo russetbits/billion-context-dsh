@@ -184,3 +184,170 @@ test('T12 (review M1.2, KNOWN LIMIT) thin main + [tiny, huge] tail — MIN absor
   assert.equal(spans[1].tokens, 92000) // MIN absorption packed 2000+90000, no fragment
   assert.equal(totalOf(spans), 94000) // conserved
 })
+
+test('T13 (review Major 1) no-carrier [small>=MIN, oversized>budget] merges into ONE whole span — no thin batch1 cold re-read', () => {
+  // The pre-fix chunker cut [3000, 90000] into [{3000},{90000}]: apply's batch split then
+  // submitted batch1=[3000] (a ~3K reclaim) and left the 90000t item for batch2, cold-re-reading
+  // it on the next request — the 877f61cd shape RE-CREATED on the no-carrier path. An item that
+  // ALONE exceeds the budget is submitted whole by apply anyway (currentTokens === 0 skips the
+  // cut), so chunkItems now absorbs it into the current chunk instead of stranding a thin batch.
+  // Restores the pre-chunking atomic behavior for this shape; T2 [40000x3] still chunks (no single
+  // item > budget) and every tail test is unaffected (no tail item exceeds the budget).
+  const spans = condenseRangesOf([item(0, 1, 10, 3000), item(1, 11, 20, 90000)])
+  assert.equal(spans.length, 1) // merged whole — NOT [{3000},{90000}]
+  assert.equal(spans[0].tokens, 93000)
+  assert.equal(spans[0].endBlock, null)
+  assert.deepEqual(spans[0].carriers, [])
+  assert.equal(totalOf(spans), 93000) // conserved
+  // multi-segment: [3000,90000,3000,90000] collapses to two whole 93000t spans (each submitted
+  // whole by apply), not four batches with thin batch1s
+  const multi = condenseRangesOf([item(0, 1, 10, 3000), item(1, 11, 20, 90000), item(2, 21, 30, 3000), item(3, 31, 40, 90000)])
+  assert.equal(multi.length, 2)
+  assert.equal(multi[0].tokens, 93000)
+  assert.equal(multi[1].tokens, 93000)
+  assert.equal(totalOf(multi), 186000) // conserved
+})
+
+// T14–T19: Gemini adversarial review (2026-12-06). The FIRST form of the oversized-item
+// absorption was unconditional (`items[chunkTo].tokens > budget`), which broke three shapes
+// it was never meant for — a tail's leftover firstBudget swallowed every later item above
+// it, consecutive oversized items merged without limit, and a FULL chunk kept absorbing.
+// The narrow rule (full split budget AND thin current chunk AND next item over the split cap)
+// fixes all of them while T13's single-oversized merge still fires. Each test below is a
+// counterexample that was MEASURED broken under the unconditional form.
+
+test('T14 (Gemini Critical) tail firstBudget<split never absorbs — [4300(b1),3000,78000,78000] stays chunked', () => {
+  // The old rule absorbed every tail item above the leftover firstBudget=75700: this shape
+  // became ONE 159000t span, apply split it back into a thin batch1=[4300] AND the fix was
+  // inert (the pre-chunking 877f61cd shape). The narrow rule (full split budget only) leaves
+  // the tail chunked, so apply packs batch1=[4300+3000]=7300 and the 78K items stay honest.
+  const spans = condenseRangesOf([
+    item(0, 1, 10, 4300, 'b1'), item(1, 11, 20, 3000), item(2, 21, 30, 78000), item(3, 31, 40, 78000),
+  ])
+  assert.equal(spans.length, 4)
+  assert.equal(spans[0].endBlock, 'b1')
+  assert.deepEqual(spans.map((s) => s.tokens), [4300, 3000, 78000, 78000])
+  assert.ok(spans.every((s) => s.tokens <= CONDENSE_BATCH_SPLIT_TOKENS), 'no monster span')
+  assert.equal(totalOf(spans), 163300) // conserved
+})
+
+test('T15 (Gemini Critical) tail [50000(b1),10000,40000x4] — batch1 keeps its neighbour, no 170K span', () => {
+  // remaining=30000: the old rule absorbed every 40000 item (>30000) into ONE 170000t span
+  // and stranded batch1=[50000]. The narrow rule leaves firstBudget packing alone:
+  // [50000(b1), 10000, 80000, 80000] — apply packs batch1=[50000+10000]=60000.
+  const spans = condenseRangesOf([
+    item(0, 1, 10, 50000, 'b1'), item(1, 11, 20, 10000),
+    item(2, 21, 30, 40000), item(3, 31, 40, 40000), item(4, 41, 50, 40000), item(5, 51, 60, 40000),
+  ])
+  assert.deepEqual(spans.map((s) => s.tokens), [50000, 10000, 80000, 80000])
+  assert.equal(spans[0].endBlock, 'b1')
+  assert.ok(spans.every((s) => s.tokens <= CONDENSE_BATCH_SPLIT_TOKENS), 'no monster span')
+  assert.equal(totalOf(spans), 220000) // conserved: 50000+10000+4×40000
+})
+
+test('T16 (Gemini Critical) no-carrier [90000,90000] stays TWO spans — oversized items are not merged', () => {
+  // Two items that EACH exceed the split budget are submitted whole by apply anyway; merging
+  // them into ONE 180000t span undid the honest chunking this function exists for (one
+  // truncated note over 180K instead of two note-sized batches). The thin-chunk guard blocks
+  // the second absorption: after the first 90000 the chunk is ≥90K, far above split/4.
+  const spans = condenseRangesOf([item(0, 1, 10, 90000), item(1, 11, 20, 90000)])
+  assert.deepEqual(spans.map((s) => s.tokens), [90000, 90000])
+  assert.equal(totalOf(spans), 180000) // conserved
+})
+
+test('T17 (Gemini Critical) no-carrier [40000,40000,90000] — a FULL chunk never absorbs', () => {
+  // The old rule absorbed the 90000 even at chunkTokens===80000 (full): [170000]. The narrow
+  // rule needs BOTH a thin chunk (<split/4) AND an item over the split cap, so the full 80000
+  // chunk stops and the 90000 stays its own whole span: [80000, 90000].
+  const spans = condenseRangesOf([item(0, 1, 10, 40000), item(1, 11, 20, 40000), item(2, 21, 30, 90000)])
+  assert.deepEqual(spans.map((s) => s.tokens), [80000, 90000])
+  assert.equal(totalOf(spans), 170000) // conserved
+})
+
+test('T18 (Gemini Critical) no-carrier [70000,90000] — a near-full chunk never absorbs', () => {
+  // 70000 is already close to the split; absorbing the 90000 would make ONE 160000t span.
+  // The thin-chunk guard (70000 ≥ split/4) blocks it: [70000, 90000].
+  const spans = condenseRangesOf([item(0, 1, 10, 70000), item(1, 11, 20, 90000)])
+  assert.deepEqual(spans.map((s) => s.tokens), [70000, 90000])
+  assert.equal(totalOf(spans), 160000) // conserved
+})
+
+test('T19 (Gemini Critical) no-carrier [3000,90000,90000] — ONE absorption, then stop', () => {
+  // The thin first chunk (3000 < split/4) absorbs the first oversized item → [93000], but
+  // 93000 ≥ split/4 blocks the second: [93000, 90000], NOT the old rule's [183000]. T13's
+  // merge still fires for the single-oversized shape; only the SECOND absorption is stopped.
+  const spans = condenseRangesOf([item(0, 1, 10, 3000), item(1, 11, 20, 90000), item(2, 21, 30, 90000)])
+  assert.deepEqual(spans.map((s) => s.tokens), [93000, 90000])
+  assert.equal(totalOf(spans), 183000) // conserved
+})
+
+test('T20 (n1 review) no-carrier [oversized predecessor, normal tail] merges — one submission, not two batches', () => {
+  // The oversized predecessor is submitted WHOLE by apply anyway (currentTokens===0 skips
+  // the cut), so a normal-sized trailing chunk rides along for free: [90000,3000] → ONE
+  // 93000t span instead of batch1=[90000] + batch2=[3000] each paying their own re-prefill.
+  // Symmetric to T13 (thin predecessor absorbs an oversized successor). The `last < split/4`
+  // guard keeps T16's [90000,90000] apart (two whole spans) and T18's [70000,90000] apart.
+  const spans = condenseRangesOf([item(0, 1, 10, 90000), item(1, 11, 20, 3000)])
+  assert.equal(spans.length, 1)
+  assert.equal(spans[0].tokens, 93000)
+  assert.equal(totalOf(spans), 93000) // conserved
+})
+
+// T21–T22: Gemini round-2 adversarial review (2026-12-06). The FIRST n1 form (`last < split`)
+// merged a near-full tail onto an oversized predecessor, and stacked on BUG-1's absorption it
+// reached 2.6× the note ceiling. Both thresholds are now split/4 — only a genuinely thin chunk
+// ever rides along. Each test below is a counterexample MEASURED broken under the first form.
+
+test('T21 (Gemini round-2 Critical) n1 never merges a HEALTHY tail — [90000,79000] stays two batches', () => {
+  // The first n1 form merged the 79000t tail onto the oversized predecessor: ONE 169000t span
+  // (2.11× the note ceiling), with a 1-token cliff — [90000,80000] stayed two batches but
+  // [90000,79999] collapsed to 169999. The `last < split/4` guard keeps only a genuinely thin
+  // tail riding along; a healthy 40K–79K tail stays its own batch. Reverting to `< split` turns this red.
+  const spans = condenseRangesOf([item(0, 1, 10, 90000), item(1, 11, 20, 79000)])
+  assert.deepEqual(spans.map((s) => s.tokens), [90000, 79000])
+  assert.equal(totalOf(spans), 169000) // conserved
+  // cliff: 79999 (one under the split) must behave like 80000 — two batches, no collapse
+  const cliff = condenseRangesOf([item(0, 1, 10, 90000), item(1, 11, 20, 79999)])
+  assert.deepEqual(cliff.map((s) => s.tokens), [90000, 79999])
+})
+
+test('T22 (Gemini round-2 Critical) BUG-1 absorption + n1 never STACK — [39999,90000,79000] stays three honest batches', () => {
+  // The first form stacked: BUG-1 absorbed the >80K item into a <40000 predecessor (129999),
+  // then n1 merged the 79000 tail onto it → ONE 208999t span (2.61×). Both thresholds are now
+  // split/4: BUG-1 needs a <20000 predecessor (39999 fails → no absorption), n1 needs a <20000
+  // tail (79000 fails → no merge). Three honest batches. Reverting either threshold turns this
+  // red. T13's [3000,90000]→[93000] still fires (3000 < 20000); T20's [90000,3000]→[93000] too.
+  const spans = condenseRangesOf([item(0, 1, 10, 39999), item(1, 11, 20, 90000), item(2, 21, 30, 79000)])
+  assert.deepEqual(spans.map((s) => s.tokens), [39999, 90000, 79000])
+  assert.equal(totalOf(spans), 208999) // conserved
+})
+
+test('T23 (SPLIT/4 cliff) BUG-1 absorption boundary — 19999 absorbs an oversized item, 20000 does not', () => {
+  // The thin-chunk guard is `chunkTokens < SPLIT/4` (20000), NOT `<=`. One token under the
+  // quarter-split absorbs a >80K successor (T13's pattern); one token AT it stays its own
+  // batch. A future `<` → `<=` slip turns the second assertion red — measured 2026-12-06.
+  const absorbed = condenseRangesOf([item(0, 1, 10, 19999), item(1, 11, 20, 90000)])
+  assert.deepEqual(absorbed.map((s) => s.tokens), [109999]) // 19999 < 20000 → rides the 90000 up
+  assert.equal(totalOf(absorbed), 109999)
+  const apart = condenseRangesOf([item(0, 1, 10, 20000), item(1, 11, 20, 90000)])
+  assert.deepEqual(apart.map((s) => s.tokens), [20000, 90000]) // 20000 is NOT < 20000 → stays apart
+  assert.equal(totalOf(apart), 110000)
+})
+
+test('T24 (SPLIT/4 cliff) n1 merge boundary + the locked maximum stacked span', () => {
+  // The n1 guard is `last < SPLIT/4` (20000), NOT `<=`. A thin tail rides an oversized
+  // predecessor; a tail AT the quarter-split stays its own batch. Measured 2026-12-06.
+  const merged = condenseRangesOf([item(0, 1, 10, 90000), item(1, 11, 20, 19999)])
+  assert.deepEqual(merged.map((s) => s.tokens), [109999]) // 19999 < 20000 → rides along
+  assert.equal(totalOf(merged), 109999)
+  const apart = condenseRangesOf([item(0, 1, 10, 90000), item(1, 11, 20, 20000)])
+  assert.deepEqual(apart.map((s) => s.tokens), [90000, 20000]) // 20000 is NOT < 20000 → separate
+  assert.equal(totalOf(apart), 110000)
+  // Maximum STACKED span from the BUG-1 absorption + n1 merge path on minimal oversized items:
+  // a <SPLIT/4 predecessor absorbs a just-over-split item (80001), then n1 merges a <SPLIT/4
+  // tail — locked at 19999 + 80001 + 19999 = 119999. Loosening either threshold past a
+  // quarter-split lets a healthy item ride along and pushes this over; red then.
+  const stacked = condenseRangesOf([item(0, 1, 10, 19999), item(1, 11, 20, 80001), item(2, 21, 30, 19999)])
+  assert.deepEqual(stacked.map((s) => s.tokens), [119999])
+  assert.equal(totalOf(stacked), 119999)
+})

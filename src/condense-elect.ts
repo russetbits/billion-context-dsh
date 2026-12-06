@@ -38,12 +38,15 @@ export interface CondensePick {
   readonly noteTokens: number
   readonly keptTokens: number
   /**
-   * Working-set (REAL, non-injected) tokens remaining after this fold — the figure
-   * the floor is judged against (a review pass). `keptTokens` stays the CAPACITY
-   * figure: injected rows and the note occupy every later request too.
+   * Working-set (REAL, non-injected) tokens remaining after this fold — a DIAGNOSTIC,
+   * it gates nothing. The capacity gate (`gates.capacity`) is judged on `keptTokens`,
+   * the CAPACITY figure: injected rows and the note occupy every later request too
+   * (2026-11-29 ruling — "the fold floor reads the WHOLE visible surface"; judging it
+   * on real rows only let a mostly-injected surface pass while the conversation was
+   * gone). This field only surfaces how much of the kept figure is real conversation.
    */
   readonly workingSetTokens: number
-  /** The non-injected surface total this pick's floor was judged against. */
+  /** The non-injected surface total — DIAGNOSTIC companion of `workingSetTokens`. */
   readonly workingSetTotal: number
   readonly floorTokens: number
   readonly belowFloor: boolean
@@ -115,7 +118,7 @@ export interface CondenseMiss {
     readonly end: number
     readonly tokens: number
     readonly keptTokens: number
-    /** REAL tokens left by the closest shape — the quantity the floor gate failed on. */
+    /** REAL tokens left by the closest shape — DIAGNOSTIC; the capacity gate fails on `keptTokens`. */
     readonly workingSetTokens: number
     readonly workingSetTotal: number
     readonly floorTokens: number
@@ -187,7 +190,21 @@ function chunkItems(
     let chunkTokens = 0
     // chunkTokens < MIN keeps a sub-minimum chunk absorbing the next item even past
     // the budget — see the note above (M1: batch1 below the kernel floor is refused).
-    while (chunkTo <= to && (chunkTokens === 0 || chunkTokens < MIN_CONDENSE_SPAN_TOKENS || chunkTokens + items[chunkTo]!.tokens <= budget)) {
+    // The oversized-item absorption (review Major 1: no-carrier [3000, 90000] split into
+    // [{3000},{90000}] stranded a 3K-reclaim batch 1 that cold-re-read the whole 90K) is
+    // deliberately NARROW. An earlier unconditional `tokens > budget` form broke three
+    // measured shapes (Gemini review 2026-12-06): a tail's firstBudget=remaining swallowed
+    // every later item above it ([4300(b1),3000,78000,78000] → ONE 159000t span — batch 1
+    // thin again, fix inert); consecutive oversized items merged without limit
+    // ([90000,90000] → [180000], undoing the honest chunking this function exists for); a
+    // FULL chunk kept absorbing ([40000,40000,90000] → [170000]). Absorb only when ALL hold:
+    // full split budget (never the tail's leftover sizing), the current chunk clearly thin
+    // (< QUARTER the split — Gemini round-2 2026-12-06: at < half, [39999,...] absorbed a
+    // >80K item into 129999 and n1 then stacked a 79000 tail onto it for 208999; a quarter
+    // keeps only genuinely thin predecessors like T13's [3000,90000]→[93000], and one absorbed
+    // >80K item already puts the chunk ≥90K, blocking a second absorption by itself), and the
+    // next item ALONE over the split cap.
+    while (chunkTo <= to && (chunkTokens === 0 || chunkTokens < MIN_CONDENSE_SPAN_TOKENS || (budget === CONDENSE_BATCH_SPLIT_TOKENS && chunkTokens < CONDENSE_BATCH_SPLIT_TOKENS / 4 && items[chunkTo]!.tokens > CONDENSE_BATCH_SPLIT_TOKENS) || chunkTokens + items[chunkTo]!.tokens <= budget)) {
       chunkTokens += items[chunkTo]!.tokens
       chunkTo += 1
     }
@@ -208,7 +225,21 @@ function chunkItems(
   // the budget; apply's batch split submits an oversized single span whole, matching the
   // pre-chunking behavior. Only the LAST chunk can be sub-minimum (the inner loop lifts
   // every interior one), so one merge suffices.
-  if (spans.length > 1 && spans[spans.length - 1]!.tokens < MIN_CONDENSE_SPAN_TOKENS) {
+  // n1 (review 2026-12-06): ALSO merge a normal-sized trailing chunk (< QUARTER split) into an
+  // oversized predecessor (> split). The predecessor is submitted WHOLE by apply anyway, so
+  // the tail rides along for free — one submission instead of two batches each paying their
+  // own re-prefill ([90000,3000] → [93000], symmetric to T13's thin-predecessor absorption).
+  // The `last < QUARTER split` guard (Gemini round-2 2026-12-06 — `< split` was too wide:
+  // [90000,79000] merged into ONE 169000t span, and stacked on BUG-1's absorption
+  // [39999,90000,79000] reached 208999t) keeps only a genuinely THIN tail riding along: two
+  // oversized items stay apart ([90000,90000] — T16), a healthy 40K–79K tail stays its own
+  // batch ([90000,79000]), and the merged result is always > split so it never re-triggers.
+  const lastIdx = spans.length - 1
+  const mergeTrailing = spans.length > 1 && (
+    spans[lastIdx]!.tokens < MIN_CONDENSE_SPAN_TOKENS
+    || (spans[lastIdx - 1]!.tokens > CONDENSE_BATCH_SPLIT_TOKENS && spans[lastIdx]!.tokens < CONDENSE_BATCH_SPLIT_TOKENS / 4)
+  )
+  if (mergeTrailing) {
     const last = spans.pop()!
     const prev = spans.length - 1
     spans[prev] = {
@@ -387,9 +418,9 @@ export function pickCondenseSpan(
   const surfaceTotal = suffix[0] ?? 0
   // a review pass: two calibers. `surfaceTotal`/`keptTokens` are the CAPACITY view
   // (every row, injected ones and the note included — that is what a later request
-  // carries). The FLOOR compares against the working set: only rows the classifier
-  // calls `real`, so an injected catalog cannot satisfy the floor while the real
-  // context gets folded away.
+  // carries) AND the view the capacity gate judges (2026-11-29 ruling). The working-set
+  // figures below are DIAGNOSTIC only: they surface how much of the kept figure is real
+  // conversation, so an injected catalog cannot hide a vanished real context in the record.
   const wsSuffix = workingSetSuffixTokens(session)
   const wsTotal = wsSuffix[0] ?? 0
   const workingSetAfter = (from: number, to: number): number =>
@@ -502,7 +533,7 @@ export function pickCondenseSpan(
     readonly tokens: number
     readonly noteTokens: number
     readonly keptTokens: number
-    /** REAL tokens still on the surface after this shape folds (the floor's quantity). */
+    /** REAL tokens still on the surface after this shape folds — DIAGNOSTIC; the gate uses `keptTokens`. */
     readonly workingSet: number
     readonly foldCostTokens: number
     /** Timeline item span, or -1 for a span CUT inside the first range. */
@@ -1057,8 +1088,8 @@ export function pickCondenseSpan(
   }, []))
   const noteTokens = condenseNoteBudget(folded)
   // CAPACITY caliber (what a later request carries): kept rows + the host's re-injected
-  // copies + the note this fold writes back. The FLOOR is judged against `workingSet`
-  // instead — real conversation only (a review pass).
+  // copies + the note this fold writes back. The capacity gate judges THIS figure
+  // (`gatesOf(folded, kept)` below, 2026-11-29 ruling); `workingSet` is diagnostic only.
   const kept = Math.max(0, surfaceTotal - folded + reinjectTokens + noteTokens)
   const workingSet = workingSetAfterSpans(spans)
   // Batch merge price (measured 2026-11-27, probe-batch fixture): the durable
