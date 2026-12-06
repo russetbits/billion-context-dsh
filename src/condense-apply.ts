@@ -246,15 +246,32 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     const forcedElection = args.force === true || args.condense.force === true
     const pick = pickCondenseSpan(session, turn, 5, foldPricingFor(env), { force: forcedElection })
     if ('reason' in pick) {
+      // M2 (review 2026-12-06): candidates include rows that would land UNDER the floor —
+      // listing them as plainly "eligible" sent the model into the :679 guard twice in
+      // session-91e6f3ee (index 3071→3076, 5785→5790; each a wasted turn + note rewrite,
+      // no surface change in between — the refusal named the floor AND recommended the very
+      // span it would refuse). The nudge table already MARKS these rows ("below floor");
+      // align the two so this list stops being a trap: annotate every below-floor row and
+      // switch the headline when NONE is foldable.
+      // COVERAGE NOTE (no dedicated regression test): pinning this at the apply level needs
+      // a fixture where NO shape clears capacity AND candidates carry belowFloor rows — that
+      // floor/geometry coordination is finicky (P-6 itself branches if/else on whether the
+      // miss fires). The fix is one ternary annotation + a headline switch; typecheck and the
+      // full suite prove no breakage, and the nudge table's "below floor" marking (pinned by
+      // fold-floor.test.ts) already covers the same range.belowFloor field this reads.
       const rows = pick.candidates.map((range) =>
         '  - seq ' + range.start + '..' + range.end + ' — ' + range.count + ' messages, ~' + billed(range.tokens)
-        + ' tokens — fold costs ~' + billed(range.foldCostTokens) + ' once',
+        + ' tokens — fold costs ~' + billed(range.foldCostTokens) + ' once'
+        + (range.belowFloor ? ' — BELOW the fold floor: an explicit fold here is refused unless force:true' : ''),
       )
+      const foldableCount = pick.candidates.filter((range) => !range.belowFloor).length
       return {
         text: 'compress: condense folded nothing — ' + pick.reason + '.\n'
           + 'For scale: a host checkpoint re-prefills everything cold (~130 s here); folding here costs a fraction of that — waiting is cheaper only while nothing is consumed.\n'
           + (rows.length > 0
-            ? 'Eligible runs you can fold explicitly:\n' + rows.join('\n')
+            ? (foldableCount > 0
+              ? 'Eligible runs you can fold explicitly:\n' + rows.join('\n')
+              : 'Every geometric run is BELOW the fold floor — an explicit fold of any is refused unless force:true:\n' + rows.join('\n'))
             : 'No eligible run yet — keep working; consumed spans reappear in the next nudge.'),
       }
     }
@@ -352,7 +369,20 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
           const batchTokens = batch.reduce((total, span) => total + span.tokens, 0)
           const firstSpan = batch[0]!
           const lastSpan = batch[batch.length - 1]!
-          return `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} — ${batch.length} span(s), ~${batchTokens}t (call condense again when this batch has landed; each call pays its own re-prefill)`
+          // BUG-4 (review): a remaining batch under the minimum can NEVER be condensed on
+          // its own — the capacity gate refuses any PICK whose TOTAL is below
+          // MIN_CONDENSE_SPAN_TOKENS (gatesOf compares the elected Σ, not one span; inside a
+          // multi-span pick a sub-MIN span rides along once Σ clears it) — so "call condense
+          // again" would be a dead end the model cannot avoid (the T11 shape: batch 2 = [100t]
+          // after an 80000t batch 1, with a wall right behind it). Name the real situation and
+          // how it becomes foldable — batch 1's new summary carrier landing next to it, or
+          // neighbouring guarded rows ageing out of the protection window, so the combined
+          // stretch clears MIN_CONDENSE_SPAN_TOKENS — instead of "let context accumulate": the
+          // batch's own tokens never grow (consumed prose does not multiply). Figures stay LOCAL
+          // caliber like the rest of this advisory.
+          return batchTokens < MIN_CONDENSE_SPAN_TOKENS
+            ? `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} — ${batch.length} span(s), ~${batchTokens}t is under the ~${MIN_CONDENSE_SPAN_TOKENS}t a condense fold needs, so it cannot be folded on its own; do not call condense for it by itself — it may join a larger eligible stretch once batch 1's new summary carrier or ageing neighbouring rows bring the combined span above that minimum`
+            : `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} — ${batch.length} span(s), ~${batchTokens}t (call condense again when this batch has landed; each call pays its own re-prefill)`
         })
         condenseNoteAdvisories.push(
           '  condense batch is ~' + pick.tokens + 't, over the ~' + CONDENSE_BATCH_SPLIT_TOKENS

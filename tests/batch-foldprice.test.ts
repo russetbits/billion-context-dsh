@@ -310,6 +310,12 @@ test('BP-5 (review Major 4): an over-threshold pick SPLITS and the result line r
   // Fold path (no carrier in this fixture): batch1Distills is false, so the result line must
   // NOT claim a distillation — the 877f61cd "distilled 0 blocks" contradiction cannot appear.
   assert.doesNotMatch(text, /distilled \d+ blocks/, 'a carrier-free batch 1 never prints the distill line: ' + text)
+  // COVERAGE NOTE (BUG-4 <MIN remaining branch): this fixture's remaining batches are all
+  // ≥MIN, so the "cannot be folded on its own" advisory is NOT exercised here. That branch
+  // needs a ≈80K carrier main + a sub-MIN single tail (the T11 timeline shape) — the no-carrier
+  // path's trailing merge always lifts a sub-minimum last chunk back into its predecessor, and
+  // foldOneGap only builds ~91t carriers, so no apply-level fixture here reaches it without new
+  // helper machinery. Statically reachable; recorded rather than forced (same treatment as E-21).
 })
 
 test('BP-6 (review Major 4): batch 1 CARRYING a carrier re-prices as a distillation with a NON-zero block count', async () => {
