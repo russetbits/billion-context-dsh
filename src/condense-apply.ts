@@ -352,13 +352,18 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
           const batchTokens = batch.reduce((total, span) => total + span.tokens, 0)
           const firstSpan = batch[0]!
           const lastSpan = batch[batch.length - 1]!
-          return `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} — ${batch.length} span(s), ~${billed(batchTokens)}t (call condense again when this batch has landed; each call pays its own re-prefill)`
+          return `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} — ${batch.length} span(s), ~${batchTokens}t (call condense again when this batch has landed; each call pays its own re-prefill)`
         })
         condenseNoteAdvisories.push(
           '  condense batch is ~' + pick.tokens + 't, over the ~' + CONDENSE_BATCH_SPLIT_TOKENS
           + 't a single note can cover honestly — submitted batch 1 (seqs ' + spansToSubmit[0]!.start + '..' + spansToSubmit[spansToSubmit.length - 1]!.end + ', ~' + submittedTokens + 't) only. Remaining batches:\n'
           + remainingLines.join('\n')
-          + '\n  These seqs are the EXPECTED remainder, not a promise: once batch 1 lands the engine re-elects against the shorter surface, and it may pick a different shape — read the next result line for what actually folds.',
+          + '\n  These seqs are the EXPECTED remainder, not a promise: once batch 1 lands the engine re-elects against the shorter surface, and it may pick a different shape — read the next result line for what actually folds.'
+          // Major 3 (review): every figure above is a LOCAL estimate token — the same caliber
+          // as the 80000t split threshold and the note budget — NOT provider-billed. The result
+          // line bills them separately under its own caliber label; naming this here stops the
+          // two calibers from being read as one number in a CJK session (billedRatio ≈ 2).
+          + '\n  Figures above are LOCAL estimate tokens (the split-threshold / note-budget caliber), not provider-billed — the result line below bills them separately.',
         )
         // F5 (cross-review 2026-11-25): everything the result line and the follow-up
         // logic report must describe what THIS call actually submitted, not the
@@ -383,6 +388,15 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
         const submittedWorking = Math.max(0, pick.workingSetTotal - removedReal)
         const batch1FoldCost = pick.foldCostTokens + Math.max(0, pick.tokens - submittedTokens)
         const payback = submittedTokens > 0 ? batch1FoldCost / submittedTokens : Number.POSITIVE_INFINITY
+        // Batch-1 re-price: the submitted prefix can hold FEWER carriers than the whole
+        // pick — the split may leave the distill carriers in a later batch — so both the
+        // kind and the distilled-block count are recomputed against spansToSubmit. The old
+        // hardcoded `distilledBlocks: 0` printed "distilled 0 blocks" whenever batch 1 WAS
+        // a distill (kind='distill', e.g. the 877f61cd shape whose batch 1 carried the thin
+        // mainDistill checkpoint) yet the count was frozen at 0 — contradicting its own result
+        // line. A batch with no carrier is kind='fold' and never prints that line, so the bug
+        // only ever fired on the distill path.
+        const batch1Distills = spansToSubmit.some((span) => span.endBlock !== null || span.carriers.length > 0)
         condensePick = {
           ...pick,
           spans: spansToSubmit,
@@ -393,7 +407,10 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
           workingSetTotal: pick.workingSetTotal,
           belowFloor: belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens),
           carrierCount: spansToSubmit.reduce((total, span) => total + span.carriers.length, 0),
-          distilledBlocks: 0,
+          kind: batch1Distills ? 'distill' : 'fold',
+          distilledBlocks: batch1Distills
+            ? spansToSubmit.reduce((total, span) => total + span.carriers.length, 0)
+            : 0,
           foldCostTokens: batch1FoldCost,
           paybackRequests: payback,
           gates: {
@@ -1351,7 +1368,16 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
               const lands = condensePick.spans
                 .map((span) => span.endBlock)
                 .find((block) => block !== null) ?? 'b?'
-              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lands} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}; the same call also folded ~${billed(condensePick.tokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs. Figures in ${caliber}.`
+              // Minor 5 (review): the printed RANGE must cover what actually folded. A
+              // batch-1 distill can carry a large plain gap chunk AFTER the carrier (the
+              // 877f61cd shape), so naming only the block ref would drop that chunk from
+              // the span; show firstSpan.start..lastSpan.end and keep recall() on the ref.
+              // The "under MIN" clause is only true when the gap prose really is sub-minimum
+              // — a big chunk1 makes it false, so fall back to neutral wording.
+              const gapCopy = condensePick.tokens < MIN_CONDENSE_SPAN_TOKENS
+                ? `the same call also folded ~${billed(condensePick.tokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs`
+                : `the same call also folded ~${billed(condensePick.tokens)}t of adjacent gap prose alongside the distill`
+              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}; ${gapCopy}. Figures in ${caliber}.`
             }
             const digest = condensePick.carrierCount > 0
               ? `, distilling ${condensePick.carrierCount} block(s)`

@@ -118,11 +118,10 @@ function appendInstruction(session: Session, digest: string): number {
  * walls but keeps the newest one re-injects NOTHING (an earlier pass, RA-5), which is exactly
  * the distinction BP-2 pins.
  */
-function batchFixture(id: string): { session: Session; walls: number[] } {
+function batchFixture(id: string, runChars: number[] = [45000, 30000, 15000]): { session: Session; walls: number[] } {
   const session = Session.create(id)
   appendTurn(session, 1)
   const walls: number[] = []
-  const runChars = [45000, 30000, 15000]
   for (let run = 0; run < runChars.length; run += 1) {
     for (let i = 0; i < 3; i += 1) {
       appendUser(session, prose('u' + run + i, runChars[run]! / 3))
@@ -135,6 +134,22 @@ function batchFixture(id: string): { session: Session; walls: number[] } {
     appendAssistant(session, prose('tail-a' + i, 6000))
   }
   return { session, walls }
+}
+
+/** Fold ONE sub-minimum gap into a carrier block — the election fixture's trick, reused so a
+ *  split batch can be made to CARRY a checkpoint (the distill path). */
+async function foldOneGap(session: Session, env: ToolEnvironment, index: number): Promise<void> {
+  const before = session.surface.nodes.length
+  appendUser(session, prose('gap' + index, 6000))
+  const gapSeq = session.surface.nodes.slice(before, before + 1)[0]!
+  appendUser(session, 'next question ' + index)
+  for (let pad = 0; pad < 5; pad += 1) {
+    appendAssistant(session, 'pad ' + index + '-' + pad + ' ' + longText('pad' + index + pad, index * 10 + pad))
+  }
+  const text = await compressCall(session, env, 'gap-' + index, {
+    content: [{ startSeq: gapSeq, endSeq: gapSeq, summary: NOTE }],
+  })
+  assert.match(text, /Compressed 1 block/, 'fragment fixture folds one gap: ' + text)
 }
 
 const PRICING = { floorTokens: 0 }
@@ -275,4 +290,49 @@ test('BP-4: position order and price order CROSS — the cheapest row is the las
     'the earliest-rewrite-point price (' + expected + ') exceeds the cheapest row ('
     + lastRow.foldCostTokens + ') — the old last-span quote under-priced by the kept walls')
   assert.equal(pick.foldCostTokens, expected)
+})
+
+test('BP-5 (review Major 4): an over-threshold pick SPLITS and the result line re-prices batch 1, not the whole pick', async () => {
+  const env = makeEnv()
+  // Oversized runs push the elected prefix past CONDENSE_BATCH_SPLIT_TOKENS (80000t) so the
+  // apply side splits it: batch 1 is submitted this call, the rest are named as follow-up.
+  const { session } = batchFixture('batch-split-fold', [150000, 120000, 90000])
+  const pick = elect(session, env, 5)
+  assert.ok(pick.tokens > 80000, 'the fixture elects an over-threshold prefix: ' + pick.tokens)
+  assert.ok(pick.spans.length >= 2, 'and it is a multi-span batch: ' + JSON.stringify(pick.spans))
+
+  const text = await compressCall(session, env, 'bp5', { condense: { summary: NOTE } })
+  // The advisory names the split AND stamps the LOCAL caliber (Major 3): every figure in the
+  // batch handoff is an estimate token, billed separately on the result line.
+  assert.match(text, /submitted batch 1 \(seqs \d+\.\.\d+, ~\d+t\) only/, 'the advisory submits batch 1: ' + text)
+  assert.match(text, /batch 2: seqs \d+\.\.\d+/, 'and names the remaining batches: ' + text)
+  assert.match(text, /LOCAL estimate tokens[\s\S]*not provider-billed/, 'Major 3 caliber label present: ' + text)
+  // Fold path (no carrier in this fixture): batch1Distills is false, so the result line must
+  // NOT claim a distillation — the 877f61cd "distilled 0 blocks" contradiction cannot appear.
+  assert.doesNotMatch(text, /distilled \d+ blocks/, 'a carrier-free batch 1 never prints the distill line: ' + text)
+})
+
+test('BP-6 (review Major 4): batch 1 CARRYING a carrier re-prices as a distillation with a NON-zero block count', async () => {
+  const env = makeEnv()
+  const session = Session.create('batch-split-distill')
+  appendTurn(session, 1)
+  // A carrier folded at the FRONT: when the oversized prefix elects and splits, batch 1 must
+  // carry this checkpoint so the re-price takes the distill path — the 877f61cd shape whose
+  // hardcoded `distilledBlocks: 0` printed "distilled 0 blocks" against its own carrier.
+  await foldOneGap(session, env, 0)
+  for (let run = 0; run < 3; run += 1) {
+    appendUser(session, prose('big' + run, 50000))
+    appendAssistant(session, prose('bigo' + run, 50000))
+  }
+  for (let i = 0; i < 3; i += 1) {
+    appendUser(session, prose('tailu' + i, 6000))
+    appendAssistant(session, prose('taily' + i, 6000))
+  }
+  const pick = elect(session, env, 5)
+  assert.ok(pick.tokens > 80000, 'the fixture elects an over-threshold prefix: ' + pick.tokens)
+
+  const text = await compressCall(session, env, 'bp6', { condense: { summary: NOTE } })
+  // batch 1 holds the carrier ⇒ re-price recomputes kind='distill' and a NON-zero count.
+  assert.match(text, /distilled [1-9]\d* blocks into 1/, 'batch 1 carrying a carrier distills >=1 block: ' + text)
+  assert.doesNotMatch(text, /distilled 0 blocks/, 'never the frozen-zero contradiction: ' + text)
 })

@@ -546,7 +546,11 @@ test('E-16: the distilled block is anchored — recall reads the new summary by 
   const env = makeEnv()
   const session = await fragmentedFixture('election-cross-recall', 4)
   const text = await compressCall(session, env, 'cross-recall', { condense: { summary: NOTE } })
-  assert.match(text, /distilled \d+ blocks into 1 across seqs \d+\.\.b\d+/, 'the result names the new block ref: ' + text)
+  // Minor 5 moved the printed RANGE to firstSpan.start..lastSpan.end — a block ref at the end
+  // would drop a plain gap chunk folded AFTER the carrier (the 877f61cd shape). The ref now
+  // rides the recall() pointer on the same line; assert both halves of that contract.
+  assert.match(text, /distilled \d+ blocks into 1 across seqs \d+\.\.\d+/, 'the result names the folded range: ' + text)
+  assert.match(text, /recall\(\{ blockId: "b\d+" \}\)/, 'and keeps the new block ref for recall: ' + text)
   const blocks = activeBlocks(session)
   // M-3: the distill shape can arrive as a MULTI-span batch (carrier run + plain gap
   // run), so it lands more than one new block — the contract is that the live-carrier

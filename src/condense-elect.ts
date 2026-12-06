@@ -15,7 +15,7 @@ import { buildCompressibleSeqRanges, belowSurfaceFloor, MIN_CONDENSE_SPAN_TOKENS
 
 import { billedRatioOf, caliberLabelOf } from './usage.ts'
 
-import { condenseNoCandidateReason, MAX_NOTE_WEIGHT_RATIO, TYPICAL_HANDOFF_NOTE_TOKENS, FORCED_BATCH_MIN_ADVANTAGE } from './condense-note.ts'
+import { condenseNoCandidateReason, MAX_NOTE_WEIGHT_RATIO, TYPICAL_HANDOFF_NOTE_TOKENS, FORCED_BATCH_MIN_ADVANTAGE, CONDENSE_BATCH_SPLIT_TOKENS } from './condense-note.ts'
 
 export interface CondenseSpan {
   readonly start: number
@@ -155,6 +155,74 @@ export function condenseNoteBudget(tokens: number): number {
 }
 
 /**
+ * Chunk `items[from..to]` into plain spans at ITEM boundaries: the first chunk
+ * fills up to `firstBudget`, every later chunk up to CONDENSE_BATCH_SPLIT_TOKENS.
+ * Item boundaries are safe span edges — every item is a barrier-delimited
+ * compressible run and an elected prefix is wall-free, so consecutive items
+ * concatenate without crossing a guard, and each chunk stays a legal plain range.
+ * A single item larger than its budget cannot be split here (splitting INSIDE one
+ * needs balanced-edge resolution, which lives a layer up with the session) and
+ * stays whole. Under budget this returns exactly ONE span spanning from..to.
+ *
+ * A chunk below MIN_CONDENSE_SPAN_TOKENS keeps absorbing the next item EVEN WHEN
+ * that overshoots the budget (live regression 877f61cd / review M1): a no-carrier
+ * prefix like [500t, 90000t] would otherwise split into batch1=[500t], and the
+ * kernel's minCompressRange pre-check (src/kernel/compress.ts — total tokens of a
+ * block-boundary-free range under the floor) hard-refuses the WHOLE compress call.
+ * Lifting every sub-minimum chunk to the floor keeps batch1 legal; an absorbed
+ * chunk may exceed CONDENSE_BATCH_SPLIT_TOKENS, which is fine because the apply-side
+ * batch split never cuts a SINGLE span — it submits the oversized span whole.
+ */
+function chunkItems(
+  items: ReadonlyArray<CondenseTimelineItem>,
+  from: number,
+  to: number,
+  firstBudget: number,
+): CondenseSpan[] {
+  const spans: CondenseSpan[] = []
+  let chunkFrom = from
+  let budget = firstBudget
+  while (chunkFrom <= to) {
+    let chunkTo = chunkFrom
+    let chunkTokens = 0
+    // chunkTokens < MIN keeps a sub-minimum chunk absorbing the next item even past
+    // the budget — see the note above (M1: batch1 below the kernel floor is refused).
+    while (chunkTo <= to && (chunkTokens === 0 || chunkTokens < MIN_CONDENSE_SPAN_TOKENS || chunkTokens + items[chunkTo]!.tokens <= budget)) {
+      chunkTokens += items[chunkTo]!.tokens
+      chunkTo += 1
+    }
+    spans.push({
+      start: items[chunkFrom]!.start,
+      end: items[chunkTo - 1]!.end,
+      endBlock: null,
+      carriers: [],
+      tokens: chunkTokens,
+    })
+    chunkFrom = chunkTo
+    budget = CONDENSE_BATCH_SPLIT_TOKENS
+  }
+  // A TRAILING chunk below the minimum can never be folded on its own — the capacity
+  // gate refuses submittedTokens < MIN_CONDENSE_SPAN_TOKENS, so an advisory telling the
+  // model to "call condense again" for it would strand a dead batch (review A: no-carrier
+  // [80000t, 100t] split into batch2=[100t]). Merge it back into its predecessor even past
+  // the budget; apply's batch split submits an oversized single span whole, matching the
+  // pre-chunking behavior. Only the LAST chunk can be sub-minimum (the inner loop lifts
+  // every interior one), so one merge suffices.
+  if (spans.length > 1 && spans[spans.length - 1]!.tokens < MIN_CONDENSE_SPAN_TOKENS) {
+    const last = spans.pop()!
+    const prev = spans.length - 1
+    spans[prev] = {
+      start: spans[prev]!.start,
+      end: last.end,
+      endBlock: null,
+      carriers: [],
+      tokens: spans[prev]!.tokens + last.tokens,
+    }
+  }
+  return spans
+}
+
+/**
  * Split the elected prefix into the ranges `applyCompression` receives.
  *
  * WHY one range is the cheapest shape — barriers, re-prefills and kept AREA, not
@@ -196,17 +264,13 @@ export function condenseRangesOf(items: ReadonlyArray<CondenseTimelineItem>): Co
   }
   let lastCarrier = -1
   for (let i = 0; i < items.length; i += 1) if (items[i]!.block !== null) lastCarrier = i
-  const last = items[items.length - 1]!
-  // No carrier at all: the prefix is pure gap, so a plain seq range is legal
-  // (it crosses no live carrier).
+  // No carrier at all: the prefix is pure gap, so plain seq ranges are legal
+  // (they cross no live carrier). Chunked like any tail — under the note budget
+  // `chunkItems` collapses to exactly ONE span (the former atomic return); above
+  // it the batch split gets honest note-sized batches instead of a single >80K
+  // span submitted whole behind a truncated note.
   if (lastCarrier < 0) {
-    return [{
-      start: items[0]!.start,
-      end: last.end,
-      endBlock: null,
-      carriers: [],
-      tokens: tokensIn(0, items.length - 1),
-    }]
+    return chunkItems(items, 0, items.length - 1, CONDENSE_BATCH_SPLIT_TOKENS)
   }
   const mainEnd = items[lastCarrier]!
   const spans: CondenseSpan[] = [{
@@ -219,17 +283,39 @@ export function condenseRangesOf(items: ReadonlyArray<CondenseTimelineItem>): Co
   // A gap that sits AFTER the last carrier cannot join the main range: the main
   // range's terminal arm must stay a block ref (that is what makes it legal), and
   // extending past it would leave BOTH arms as plain seqs while still crossing
-  // every carrier inside. It is submitted as its own gap-only range instead — it
-  // crosses no carrier, so the guard does not apply.
+  // every carrier inside. They are submitted as their own gap-only ranges — they
+  // cross no carrier, so the guard does not apply.
+  //
+  // An oversized tail is chunked at ITEM boundaries into note-sized spans (live
+  // session 877f61cd 2026-12-06): left as ONE span it forced the M-1 batch split
+  // to isolate the thin carrier distill as batch 1 — a ~4.3K reclaim that
+  // re-prefilled the whole ~190K tail (the next request billed 332,230t uncached,
+  // a payback the engine's own result line admitted). The FIRST chunk is sized to
+  // leave room for the distill span — but only when its first item can actually
+  // fit beside it: an item that cannot share batch 1 anyway must not strand the
+  // leftover budget as a sub-minimum fragment (review counterexample: main=79000,
+  // tail=[2000,2000,40000] — leftover sizing isolated a 2000t chunk that lands in
+  // batch 2 regardless; the full budget packs it with its neighbours). A single
+  // item larger than its budget cannot be split here and stays whole.
   if (lastCarrier < items.length - 1) {
     const tailFrom = lastCarrier + 1
-    spans.push({
-      start: items[tailFrom]!.start,
-      end: last.end,
-      endBlock: null,
-      carriers: [],
-      tokens: tokensIn(tailFrom, items.length - 1),
-    })
+    const remaining = CONDENSE_BATCH_SPLIT_TOKENS - spans[0]!.tokens
+    // Size the first chunk to `remaining` ONLY when the tail can fill a minimum-legal
+    // chunk inside it. Summing from tailFrom until MIN_CONDENSE_SPAN_TOKENS gives the
+    // smallest prefix that clears the floor; if even that overflows `remaining`, sizing
+    // to remaining strands a sub-minimum fragment — the MIN-absorbing chunker then
+    // overshoots and apply splits a thin batch 2 (review M2: main=77000, remaining=3000,
+    // tail=[2000,5000,70000,4000] isolated a 7000t batch). Fall back to the full budget
+    // so the chunks pack densely instead.
+    let minPrefixTokens = 0
+    for (let i = tailFrom; i <= items.length - 1; i += 1) {
+      minPrefixTokens += items[i]!.tokens
+      if (minPrefixTokens >= MIN_CONDENSE_SPAN_TOKENS) break
+    }
+    const firstBudget = remaining >= MIN_CONDENSE_SPAN_TOKENS && minPrefixTokens <= remaining
+      ? remaining
+      : CONDENSE_BATCH_SPLIT_TOKENS
+    spans.push(...chunkItems(items, tailFrom, items.length - 1, firstBudget))
   }
   return spans
 }
