@@ -1429,12 +1429,22 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
               // batch-1 distill can carry a large plain gap chunk AFTER the carrier (the
               // 877f61cd shape), so naming only the block ref would drop that chunk from
               // the span; show firstSpan.start..lastSpan.end and keep recall() on the ref.
-              // The "under MIN" clause is only true when the gap prose really is sub-minimum
-              // — a big chunk1 makes it false, so fall back to neutral wording.
-              const gapCopy = condensePick.tokens < MIN_CONDENSE_SPAN_TOKENS
-                ? `the same call also folded ~${billed(condensePick.tokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs`
-                : `the same call also folded ~${billed(condensePick.tokens)}t of adjacent gap prose alongside the distill`
-              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}; ${gapCopy}. Figures in ${caliber}.`
+              // BUG-3 (review Minor 4): the gap figure must be the PLAIN gap chunks only.
+              // condensePick.tokens includes the carrier span itself, so a pure distill of one
+              // big block used to print "folded ~Xt of adjacent gap prose" — naming the distilled
+              // subject as if it were gap. Sum the endBlock===null spans (the runs beside the
+              // carrier); none means say nothing rather than mislabel the distill. The "under MIN"
+              // clause stays for a genuinely sub-minimum gap chunk.
+              const pureGapTokens = condensePick.spans
+                .filter((span) => span.endBlock === null)
+                .reduce((sum, span) => sum + span.tokens, 0)
+              const gapCopy = pureGapTokens === 0
+                ? ''
+                : pureGapTokens < MIN_CONDENSE_SPAN_TOKENS
+                  ? `the same call also folded ~${billed(pureGapTokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs`
+                  : `the same call also folded ~${billed(pureGapTokens)}t of adjacent gap prose alongside the distill`
+              const gapClause = gapCopy === '' ? '' : `; ${gapCopy}`
+              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}${gapClause}. Figures in ${caliber}.`
             }
             const digest = condensePick.carrierCount > 0
               ? `, distilling ${condensePick.carrierCount} block(s)`

@@ -841,3 +841,33 @@ test('problem 4 (P-d): the Still-foldable prefix description never prints a reve
   assert.equal(single, '1 span(s) in position order (checkpoint seqs sit high): 762..789',
     'even a lone mixed-edge span never prints `seqs 789..762`: ' + single)
 })
+
+test('E-21 (BUG-3 review Minor 4): a MIXED distill numbers the gap clause on the PLAIN spans only, never the whole pick', async () => {
+  const env = makeEnv()
+  const session = await fragmentedFixture('election-gap-clause', 4)
+  const pick = elect(session, env, 5, PRICING)
+  assert.equal(pick.kind, 'distill', 'the fixture elects a distillation: ' + pick.kind)
+  // Measured shape on fragmentedFixture(4): [carrier span 15805t endBlock=b4, gap span
+  // 5179t endBlock=null]. The gap clause must number Σ(endBlock===null) — the plain runs
+  // beside the carrier — NOT condensePick.tokens. The pre-BUG-3 code summed the whole pick
+  // and printed "~20984t of adjacent gap prose", naming the distilled carriers as if they
+  // were gap. Reverting BUG-3 turns both assertions below red.
+  //
+  // COVERAGE NOTE (the other two gap branches, statically reachable but NOT fixture-built):
+  // pureGapTokens===0 (pure carrier distill → NO clause) is pinned on batch-foldprice BP-6;
+  // the sub-minimum branch ("gap prose that was under the ~2572t a normal fold needs") needs
+  // a carrier large enough to clear the capacity gate beside a <MIN plain tail — the helpers
+  // here only build small carriers (foldOneGap ≈91t), so that shape is reachable at the
+  // condenseRangesOf timeline level (a main(bN) + [tiny] pick, Σ≥MIN) but not with an
+  // apply-level fixture without new helper machinery. Recorded rather than forced.
+  const pureGapTokens = pick.spans
+    .filter((span) => span.endBlock === null)
+    .reduce((sum, span) => sum + span.tokens, 0)
+  assert.ok(pureGapTokens > 0 && pureGapTokens < pick.tokens,
+    'the fixture really mixes carrier + plain gap: ' + pureGapTokens + ' < ' + pick.tokens)
+  const text = await compressCall(session, env, 'gap-clause', { condense: { summary: NOTE } })
+  assert.match(text, new RegExp('also folded ~' + pureGapTokens + 't of adjacent gap prose alongside the distill'),
+    'the clause numbers the plain gap spans only: ' + text)
+  assert.doesNotMatch(text, new RegExp('also folded ~' + pick.tokens + 't'),
+    'never the whole-pick figure as the gap number: ' + text)
+})

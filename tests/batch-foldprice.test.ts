@@ -341,4 +341,11 @@ test('BP-6 (review Major 4): batch 1 CARRYING a carrier re-prices as a distillat
   // batch 1 holds the carrier ⇒ re-price recomputes kind='distill' and a NON-zero count.
   assert.match(text, /distilled [1-9]\d* blocks into 1/, 'batch 1 carrying a carrier distills >=1 block: ' + text)
   assert.doesNotMatch(text, /distilled 0 blocks/, 'never the frozen-zero contradiction: ' + text)
+  // BUG-3 (review Minor 4): batch 1 here is a PURE carrier distill — measured spans are
+  // [{91t,endBlock:b1},{81693t,null}] and the split leaves batch 1 = the 91t carrier span
+  // ALONE, so pureGapTokens===0 and NO gap clause may print. The pre-BUG-3 code summed
+  // condensePick.tokens (the whole pick) and called it "adjacent gap prose", naming the
+  // distilled subject as if it were gap. Reverting BUG-3 turns this red.
+  assert.doesNotMatch(text, /gap prose/, 'a pure distill never prints a gap clause: ' + text)
 })
+
