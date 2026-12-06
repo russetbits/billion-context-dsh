@@ -6336,6 +6336,17 @@ function lastRequestBreakdown(session) {
 function foldAwaitingBill(session) {
   return pendingFoldQuote.get(session) !== void 0;
 }
+function billPredatesLatestRewrite(session) {
+  const usage = lastRequestUsage(session);
+  if (usage === void 0) return false;
+  const events = surfaceEventsOf(session);
+  let latestRewriteSeq = -1;
+  for (const event of events) {
+    if (!isCheckpointNode(event)) continue;
+    if (event.seq > latestRewriteSeq) latestRewriteSeq = event.seq;
+  }
+  return latestRewriteSeq > usage.seq;
+}
 function recordFoldOutcome(session, billedSeq, breakdown) {
   const pending = pendingFoldQuote.get(session);
   if (pending === void 0 || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return;
@@ -6774,7 +6785,7 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
   };
   const nudge = turn.nudge;
   if (nudge === void 0 || !nudge.shouldInject) return null;
-  if (foldAwaitingBill(session)) {
+  if (foldAwaitingBill(session) || billPredatesLatestRewrite(session)) {
     unwindRecord();
     return null;
   }
@@ -7469,7 +7480,7 @@ function condenseNoCandidateReason(input) {
     if (nearest.tokens < MIN_CONDENSE_SPAN_TOKENS) {
       lines.push(`  \xB7 capacity gate: ~${show(nearest.tokens)} tokens is under the ~${show(MIN_CONDENSE_SPAN_TOKENS)}-token minimum a condense must reach to carry a handoff note at all`);
     } else {
-      lines.push(`  \xB7 capacity gate: folding it leaves ~${show(nearest.workingSet)} tokens of REAL conversation (injected rows and the note are not working memory), under the working-set floor ~${show(input.floorTokens)} (short by ~${show(Math.max(0, input.floorTokens - nearest.workingSet))}). The floor is not bypassable by waiting \u2014 only \`force:true\` crosses it`);
+      lines.push(`  \xB7 capacity gate: folding it leaves ~${show(nearest.keptTokens)} tokens visible on the surface (the WHOLE visible figure \u2014 injected rows and the note included, per the 2026-11-29 ruling), under the fold floor ~${show(input.floorTokens)} (short by ~${show(Math.max(0, input.floorTokens - nearest.keptTokens))}). The floor is not bypassable by waiting \u2014 only \`force:true\` crosses it`);
     }
   }
   lines.push(`${input.eligibleRangeCount} foldable run(s) remain; ${input.guardedRowCount} more row(s) are guard-protected (current instruction copies, the newest skill catalog, the active user turn) and cannot join any fold. This election has NO fallback: it folds a shape that passes the capacity gate, or it folds nothing.`);
@@ -7488,7 +7499,7 @@ function condenseFloorRefusal(pick, floor, requestLiveTokens, caliber) {
   const lines = [];
   if (!pick.gates.capacity) {
     const headNote = requestLiveTokens === void 0 ? " \u2014 the request-input live shown by acp_status additionally counts the fixed head (system prompt, tool registry, injected rows)" : ` (surface estimate; request input live is ~${requestLiveTokens} \u2014 the difference is the fixed head: system prompt, tool registry, injected rows)`;
-    lines.push(`  \xB7 floor gate: ~${show(pick.workingSetTokens)} tokens of REAL conversation stay on the surface${headNote} \u2014 under the working-set floor ~${show(floor)} (short by ~${show(Math.max(0, floor - pick.workingSetTokens))}), so folding it strands the working set. Fold a SMALLER span instead \u2014 a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`);
+    lines.push(`  \xB7 floor gate: ~${show(pick.keptTokens)} tokens stay visible on the surface after the fold (the WHOLE visible figure \u2014 injected rows and the note included, per the 2026-11-29 ruling)${headNote} \u2014 under the fold floor ~${show(floor)} (short by ~${show(Math.max(0, floor - pick.keptTokens))}), so folding it strands the working set. Fold a SMALLER span instead \u2014 a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`);
     lines.push(`  If you ACCEPT the smaller working set deliberately (operator judgement \u2014 imminent overflow qualifies), bypass with force: compress({ condense: { summary }, force: true }) \u2014 the floor exists to protect a shallow working set (arXiv 2611.05306 App. D), not to forbid compression.`);
   }
   if (lines.length === 0) {
@@ -7618,6 +7629,42 @@ function indexOfSurfaceSeq(session, seq) {
 function condenseNoteBudget(tokens) {
   return Math.max(0, Math.min(TYPICAL_HANDOFF_NOTE_TOKENS, Math.floor(MAX_NOTE_WEIGHT_RATIO * tokens)));
 }
+function chunkItems(items, from, to, firstBudget) {
+  const spans = [];
+  let chunkFrom = from;
+  let budget = firstBudget;
+  while (chunkFrom <= to) {
+    let chunkTo = chunkFrom;
+    let chunkTokens = 0;
+    while (chunkTo <= to && (chunkTokens === 0 || chunkTokens < MIN_CONDENSE_SPAN_TOKENS || budget === CONDENSE_BATCH_SPLIT_TOKENS && chunkTokens < CONDENSE_BATCH_SPLIT_TOKENS / 4 && items[chunkTo].tokens > CONDENSE_BATCH_SPLIT_TOKENS || chunkTokens + items[chunkTo].tokens <= budget)) {
+      chunkTokens += items[chunkTo].tokens;
+      chunkTo += 1;
+    }
+    spans.push({
+      start: items[chunkFrom].start,
+      end: items[chunkTo - 1].end,
+      endBlock: null,
+      carriers: [],
+      tokens: chunkTokens
+    });
+    chunkFrom = chunkTo;
+    budget = CONDENSE_BATCH_SPLIT_TOKENS;
+  }
+  const lastIdx = spans.length - 1;
+  const mergeTrailing = spans.length > 1 && (spans[lastIdx].tokens < MIN_CONDENSE_SPAN_TOKENS || spans[lastIdx - 1].tokens > CONDENSE_BATCH_SPLIT_TOKENS && spans[lastIdx].tokens < CONDENSE_BATCH_SPLIT_TOKENS / 4);
+  if (mergeTrailing) {
+    const last = spans.pop();
+    const prev = spans.length - 1;
+    spans[prev] = {
+      start: spans[prev].start,
+      end: last.end,
+      endBlock: null,
+      carriers: [],
+      tokens: spans[prev].tokens + last.tokens
+    };
+  }
+  return spans;
+}
 function condenseRangesOf(items) {
   if (items.length === 0) return [];
   const carriersIn = (from, to) => {
@@ -7635,15 +7682,8 @@ function condenseRangesOf(items) {
   };
   let lastCarrier = -1;
   for (let i = 0; i < items.length; i += 1) if (items[i].block !== null) lastCarrier = i;
-  const last = items[items.length - 1];
   if (lastCarrier < 0) {
-    return [{
-      start: items[0].start,
-      end: last.end,
-      endBlock: null,
-      carriers: [],
-      tokens: tokensIn(0, items.length - 1)
-    }];
+    return chunkItems(items, 0, items.length - 1, CONDENSE_BATCH_SPLIT_TOKENS);
   }
   const mainEnd = items[lastCarrier];
   const spans = [{
@@ -7655,13 +7695,14 @@ function condenseRangesOf(items) {
   }];
   if (lastCarrier < items.length - 1) {
     const tailFrom = lastCarrier + 1;
-    spans.push({
-      start: items[tailFrom].start,
-      end: last.end,
-      endBlock: null,
-      carriers: [],
-      tokens: tokensIn(tailFrom, items.length - 1)
-    });
+    const remaining = CONDENSE_BATCH_SPLIT_TOKENS - spans[0].tokens;
+    let minPrefixTokens = 0;
+    for (let i = tailFrom; i <= items.length - 1; i += 1) {
+      minPrefixTokens += items[i].tokens;
+      if (minPrefixTokens >= MIN_CONDENSE_SPAN_TOKENS) break;
+    }
+    const firstBudget = remaining >= MIN_CONDENSE_SPAN_TOKENS && minPrefixTokens <= remaining ? remaining : CONDENSE_BATCH_SPLIT_TOKENS;
+    spans.push(...chunkItems(items, tailFrom, items.length - 1, firstBudget));
   }
   return spans;
 }
@@ -8206,10 +8247,11 @@ async function handleCompress(env, args, exec) {
     const pick = pickCondenseSpan(session, turn, 5, foldPricingFor(env), { force: forcedElection });
     if ("reason" in pick) {
       const rows = pick.candidates.map(
-        (range) => "  - seq " + range.start + ".." + range.end + " \u2014 " + range.count + " messages, ~" + billed(range.tokens) + " tokens \u2014 fold costs ~" + billed(range.foldCostTokens) + " once"
+        (range) => "  - seq " + range.start + ".." + range.end + " \u2014 " + range.count + " messages, ~" + billed(range.tokens) + " tokens \u2014 fold costs ~" + billed(range.foldCostTokens) + " once" + (range.belowFloor ? " \u2014 BELOW the fold floor: an explicit fold here is refused unless force:true" : "")
       );
+      const foldableCount = pick.candidates.filter((range) => !range.belowFloor).length;
       return {
-        text: "compress: condense folded nothing \u2014 " + pick.reason + ".\nFor scale: a host checkpoint re-prefills everything cold (~130 s here); folding here costs a fraction of that \u2014 waiting is cheaper only while nothing is consumed.\n" + (rows.length > 0 ? "Eligible runs you can fold explicitly:\n" + rows.join("\n") : "No eligible run yet \u2014 keep working; consumed spans reappear in the next nudge.")
+        text: "compress: condense folded nothing \u2014 " + pick.reason + ".\nFor scale: a host checkpoint re-prefills everything cold (~130 s here); folding here costs a fraction of that \u2014 waiting is cheaper only while nothing is consumed.\n" + (rows.length > 0 ? foldableCount > 0 ? "Eligible runs you can fold explicitly:\n" + rows.join("\n") : "Every geometric run is BELOW the fold floor \u2014 an explicit fold of any is refused unless force:true:\n" + rows.join("\n") : "No eligible run yet \u2014 keep working; consumed spans reappear in the next nudge.")
       };
     }
     const forced = forcedElection;
@@ -8257,10 +8299,10 @@ async function handleCompress(env, args, exec) {
           const batchTokens = batch.reduce((total, span) => total + span.tokens, 0);
           const firstSpan = batch[0];
           const lastSpan = batch[batch.length - 1];
-          return `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} \u2014 ${batch.length} span(s), ~${billed(batchTokens)}t (call condense again when this batch has landed; each call pays its own re-prefill)`;
+          return batchTokens < MIN_CONDENSE_SPAN_TOKENS ? `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} \u2014 ${batch.length} span(s), ~${batchTokens}t is under the ~${MIN_CONDENSE_SPAN_TOKENS}t a condense fold needs, so it cannot be folded on its own; do not call condense for it by itself \u2014 it may join a larger eligible stretch once batch 1's new summary carrier or ageing neighbouring rows bring the combined span above that minimum` : `  batch ${index + 2}: seqs ${firstSpan.start}..${lastSpan.end} \u2014 ${batch.length} span(s), ~${batchTokens}t (call condense again when this batch has landed; each call pays its own re-prefill)`;
         });
         condenseNoteAdvisories.push(
-          "  condense batch is ~" + pick.tokens + "t, over the ~" + CONDENSE_BATCH_SPLIT_TOKENS + "t a single note can cover honestly \u2014 submitted batch 1 (seqs " + spansToSubmit[0].start + ".." + spansToSubmit[spansToSubmit.length - 1].end + ", ~" + submittedTokens + "t) only. Remaining batches:\n" + remainingLines.join("\n") + "\n  These seqs are the EXPECTED remainder, not a promise: once batch 1 lands the engine re-elects against the shorter surface, and it may pick a different shape \u2014 read the next result line for what actually folds."
+          "  condense batch is ~" + pick.tokens + "t, over the ~" + CONDENSE_BATCH_SPLIT_TOKENS + "t a single note can cover honestly \u2014 submitted batch 1 (seqs " + spansToSubmit[0].start + ".." + spansToSubmit[spansToSubmit.length - 1].end + ", ~" + submittedTokens + "t) only. Remaining batches:\n" + remainingLines.join("\n") + "\n  These seqs are the EXPECTED remainder, not a promise: once batch 1 lands the engine re-elects against the shorter surface, and it may pick a different shape \u2014 read the next result line for what actually folds.\n  Figures above are LOCAL estimate tokens (the split-threshold / note-budget caliber), not provider-billed \u2014 the result line below bills them separately."
         );
         const surfaceTotal = pick.keptTokens + pick.tokens - pick.noteTokens - pick.reinjectTokens;
         const submittedNoteBudget = condenseNoteBudget(submittedTokens);
@@ -8270,6 +8312,7 @@ async function handleCompress(env, args, exec) {
         const submittedWorking = Math.max(0, pick.workingSetTotal - removedReal);
         const batch1FoldCost = pick.foldCostTokens + Math.max(0, pick.tokens - submittedTokens);
         const payback = submittedTokens > 0 ? batch1FoldCost / submittedTokens : Number.POSITIVE_INFINITY;
+        const batch1Distills = spansToSubmit.some((span) => span.endBlock !== null || span.carriers.length > 0);
         condensePick = {
           ...pick,
           spans: spansToSubmit,
@@ -8280,7 +8323,8 @@ async function handleCompress(env, args, exec) {
           workingSetTotal: pick.workingSetTotal,
           belowFloor: belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens),
           carrierCount: spansToSubmit.reduce((total, span) => total + span.carriers.length, 0),
-          distilledBlocks: 0,
+          kind: batch1Distills ? "distill" : "fold",
+          distilledBlocks: batch1Distills ? spansToSubmit.reduce((total, span) => total + span.carriers.length, 0) : 0,
           foldCostTokens: batch1FoldCost,
           paybackRequests: payback,
           gates: {
@@ -8389,7 +8433,21 @@ async function handleCompress(env, args, exec) {
     const priced = foldSpanPricing(session, resolved.start, resolved.end, foldPricingFor(env));
     if (priced.belowFloor && args.force !== true && args.condense?.force !== true) {
       return {
-        refuse: "  seq " + resolved.start + ".." + resolved.end + " would leave ~" + billed(priced.liveAfterTokens) + " tokens visible on the surface (kept rows, the host's re-injected copy and the note included), under the fold floor ~" + billed(foldPricingFor(env).floorTokens ?? 0) + " \u2014 one fold costs the SAME single re-prefill, so this span is too thin to earn it back. Do NOT just widen blindly: current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so widen only across rows that stay eligible, or fold several disjoint slices in ONE call. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only \u2014 never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged."
+        // Copy rulings (Gemini + subagent review 2026-12-06): (m2) the figure printed is
+        // `liveAfterTokens`, priced with noteTokens=0 — the note this fold WOULD write is
+        // NOT in it, so the old "and the note included" was a false claim (the guard is
+        // deliberately conservative by ~one note in the [floor−note, floor) band).
+        // (Minor-2) "the single re-prefill cannot buy that back" is payback thinking: on a
+        // floor refusal of a LARGE span the re-prefill usually DOES repay — the only true
+        // reason is the stranded remainder, so that clause is gone. (Major-1/m8) the old
+        // tail "so widen only across rows that stay eligible, or fold several disjoint
+        // slices in ONE call" contradicted the NARROW instruction AND recommended a shape
+        // that bypasses the cumulative floor check (planResolved prices each range against
+        // the PRE-fold surface, so two slices that each clear the floor can land together
+        // and strand it). (m1) "NARROW until clears" is unreachable when the surface sits
+        // within ~MIN of the floor — no legal span small enough to fold can clear it — so
+        // narrowing is stated as a DIRECTION with the dead-end named, not a guarantee.
+        refuse: "  seq " + resolved.start + ".." + resolved.end + " would leave ~" + billed(priced.liveAfterTokens) + " tokens visible on the surface (kept rows and the host's re-injected copy), under the fold floor ~" + billed(foldPricingFor(env).floorTokens ?? 0) + " \u2014 this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either \u2014 then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only \u2014 never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged."
       };
     }
     const startBlockRef = blockRefForSummarySeq(session, resolved.start);
@@ -8728,7 +8786,10 @@ async function handleCompress(env, args, exec) {
     const reinjectCopy = condensePick.reinjectTokens > 0 ? ` (incl. ~${billed(condensePick.reinjectTokens)}t the host re-injects after the fold \u2014 instruction baseline and/or skill catalog, so that part is NOT a saving)` : "";
     if (condensePick.kind === "distill") {
       const lands = condensePick.spans.map((span) => span.endBlock).find((block) => block !== null) ?? "b?";
-      return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lands} (tier 2 \u2014 the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}; the same call also folded ~${billed(condensePick.tokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs. Figures in ${caliber}.`;
+      const pureGapTokens = condensePick.spans.filter((span) => span.endBlock === null).reduce((sum, span) => sum + span.tokens, 0);
+      const gapCopy = pureGapTokens === 0 ? "" : pureGapTokens < MIN_CONDENSE_SPAN_TOKENS ? `the same call also folded ~${billed(pureGapTokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs` : `the same call also folded ~${billed(pureGapTokens)}t of adjacent gap prose alongside the distill`;
+      const gapClause = gapCopy === "" ? "" : `; ${gapCopy}`;
+      return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 \u2014 the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}${gapClause}. Figures in ${caliber}.`;
     }
     const digest = condensePick.carrierCount > 0 ? `, distilling ${condensePick.carrierCount} block(s)` : "";
     const paybackCopy = foldCost === 0 ? "costs nothing to rewrite (nothing sits after the rewrite point)" : `pays back in ${formatPayback(foldCost, netSaving)} at that bound`;
@@ -9112,7 +9173,7 @@ async function handleStatus(env, rawArgs, exec) {
   if (floorTokens !== void 0 && floorTokens > 0) {
     const floorShown = billed(floorTokens);
     const close = live > 0 && live < floorShown * 2;
-    lines.push("", `Fold floor (${caliberLabelOf(session)}): a fold must leave at least ~${floorShown} tokens of REAL conversation (injected rows and the note are not working memory), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? " \u2014 close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing" : ""})` : ""}`);
+    lines.push("", `Fold floor (${caliberLabelOf(session)}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? " \u2014 close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing" : ""})` : ""}`);
   }
   const actionable = actionableFoldVolume(session, 5, statusPricing);
   lines.push("", actionable.tokens > 0 ? `Actionable fold volume (${caliberLabelOf(session)}): ${billed(actionable.tokens)}t \u2014 the largest single fold the current guards and the working-set floor allow (${actionable.runs} of ${actionable.candidates} unguarded run(s) clear the gates). The kernel ready figure above is a cross-barrier pending sum, not a foldable amount.` : `Actionable fold volume (${caliberLabelOf(session)}): 0t \u2014 no unguarded run clears both the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t election minimum and the working-set floor, so a fold would be refused; the kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`);

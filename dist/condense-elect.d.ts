@@ -29,12 +29,15 @@ export interface CondensePick {
     readonly noteTokens: number;
     readonly keptTokens: number;
     /**
-     * Working-set (REAL, non-injected) tokens remaining after this fold — the figure
-     * the floor is judged against (a review pass). `keptTokens` stays the CAPACITY
-     * figure: injected rows and the note occupy every later request too.
+     * Working-set (REAL, non-injected) tokens remaining after this fold — a DIAGNOSTIC,
+     * it gates nothing. The capacity gate (`gates.capacity`) is judged on `keptTokens`,
+     * the CAPACITY figure: injected rows and the note occupy every later request too
+     * (2026-11-29 ruling — "the fold floor reads the WHOLE visible surface"; judging it
+     * on real rows only let a mostly-injected surface pass while the conversation was
+     * gone). This field only surfaces how much of the kept figure is real conversation.
      */
     readonly workingSetTokens: number;
-    /** The non-injected surface total this pick's floor was judged against. */
+    /** The non-injected surface total — DIAGNOSTIC companion of `workingSetTokens`. */
     readonly workingSetTotal: number;
     readonly floorTokens: number;
     readonly belowFloor: boolean;
@@ -105,7 +108,7 @@ export interface CondenseMiss {
         readonly end: number;
         readonly tokens: number;
         readonly keptTokens: number;
-        /** REAL tokens left by the closest shape — the quantity the floor gate failed on. */
+        /** REAL tokens left by the closest shape — DIAGNOSTIC; the capacity gate fails on `keptTokens`. */
         readonly workingSetTokens: number;
         readonly workingSetTotal: number;
         readonly floorTokens: number;

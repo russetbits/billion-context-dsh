@@ -27,7 +27,7 @@ export declare function condenseNoCandidateReason(input: {
         readonly endSeq: number;
         readonly tokens: number;
         readonly keptTokens: number;
-        /** REAL (non-injected) tokens left on the surface — the quantity the floor compares. */
+        /** REAL (non-injected) tokens left on the surface — DIAGNOSTIC; the capacity gate fails on `keptTokens` (2026-11-29 ruling). */
         readonly workingSet: number;
         readonly foldCostTokens: number;
         readonly failed: ReadonlyArray<'capacity'>;
