@@ -519,6 +519,25 @@ export function pickCondenseSpan(
     return reinjectWithin(session, from, to)
   }
 
+  /**
+   * The re-prefill a fold pays, priced from the REWRITE POINT: everything after
+   * the fold's START seq is re-read once, including the shadowed holes and the
+   * kept rows BETWEEN folds inside the range. `suffix[endIndex + 1]` equals this
+   * only when the folded bytes are contiguous (start − tokens == end + 1); when
+   * the range crosses a shadowed hole (a checkpoint node, a prior fold's carrier),
+   * the end-suffix form under-reads every row the fold does NOT remove between the
+   * rewrite point and the range end — live 2026-12-08, session eb90f472: a single
+   * plain fold 3310..3356 crossing prior carriers quoted `re-prefills ~1396t`
+   * against a next bill of 193,859, an impossible number. Same algorithm the
+   * distill path already uses (below): suffix at start, minus what the fold
+   * removes, plus the note it adds back, plus the re-inject allowance.
+   */
+  const foldCostFromStart = (startSeq: number, foldedTokens: number, noteTokens: number, reinjectTokens: number): number => {
+    const startIndex = indexOfSeq.get(startSeq)
+    if (startIndex === undefined) return 0
+    return Math.max(0, (suffix[startIndex] ?? 0) - foldedTokens + noteTokens) + reinjectTokens
+  }
+
   interface Geometry {
     readonly startSeq: number
     readonly endSeq: number
@@ -589,7 +608,10 @@ export function pickCondenseSpan(
       const keptTokens = Math.max(0, surfaceTotal - tokens + reinjectTokens + noteTokens)
       const startIndex = indexOfSeq.get(head.start) ?? head.index
       const endIndex = indexOfSeq.get(tail.end) ?? tail.index
-      const foldCostTokens = (suffix[endIndex + 1] ?? 0) + reinjectTokens
+      // Priced from the rewrite point (head.start), not the end: a run that
+      // crosses a shadowed hole keeps the hole's neighbours billed after the
+      // fold too — the end-suffix form dropped exactly those rows.
+      const foldCostTokens = foldCostFromStart(head.start, tokens, noteTokens, reinjectTokens)
       const gates = gatesOf(tokens, keptTokens)
       geometries.push({
         startSeq: head.start,
@@ -639,7 +661,7 @@ export function pickCondenseSpan(
       const reinjectTokens = reinjectWithin(session, from, to)
       const keptTokens = Math.max(0, surfaceTotal - tokens + reinjectTokens + noteTokens)
       const workingSet = workingSetAfter(from, to)
-      const foldCostTokens = (suffix[to + 1] ?? 0) + reinjectTokens
+      const foldCostTokens = foldCostFromStart(resolved.start, tokens, noteTokens, reinjectTokens)
       const gates = gatesOf(tokens, keptTokens)
       if (failedOf(gates).length > 0) continue
       // Keep growing: the LARGEST cut that still passes the capacity gate is the one
@@ -720,14 +742,9 @@ export function pickCondenseSpan(
       const reinjectTokens = reinjectOf(spans[0]!.start, endSeq)
       const keptTokens = Math.max(0, surfaceTotal - folded + reinjectTokens + noteTokens)
       const workingSet = workingSetAfterSpans(spans)
-      // The rewrite point is the FIRST span's start, not the last span's end. `suffix[endIndex + 1]`
-      // equals the real price only when the folded bytes are contiguous (true for one plain
-      // run, where start − tokens == end + 1); for a distillation it under-reads the rows it
-      // never folded.
-      const costStartIndex = indexOfSeq.get(spans[0]!.start)
-      const foldCostTokens = costStartIndex === undefined
-        ? 0
-        : Math.max(0, (suffix[costStartIndex] ?? 0) - folded + noteTokens) + reinjectTokens
+      // The rewrite point is the FIRST span's start, not the last span's end —
+      // the same arithmetic the plain paths now share via foldCostFromStart.
+      const foldCostTokens = foldCostFromStart(spans[0]!.start, folded, noteTokens, reinjectTokens)
       candidates.push({
         geometry: {
           startSeq: spans[0]!.start,
@@ -829,7 +846,7 @@ export function pickCondenseSpan(
     // suffix entry the re-prefill price is UNKNOWN, not zero — a 0 would let the
     // candidate pass the payback and cost gates on a number the engine never priced.
     if (firstStartIndex === undefined) return undefined
-    const foldCostTokens = Math.max(0, (suffix[firstStartIndex] ?? 0) - folded) + batchReinject
+    const foldCostTokens = foldCostFromStart(spans[0]!.start, folded, noteTokens, batchReinject)
     return {
       geometry: {
         startSeq: spans[0]!.start,
@@ -1105,7 +1122,7 @@ export function pickCondenseSpan(
   // unknown-start branch must NOT add the pick-level allowance a second time.
   const foldCostTokens = firstStartIndex === undefined
     ? chosen.foldCostTokens
-    : Math.max(0, (suffix[firstStartIndex] ?? 0) - folded) + reinjectTokens
+    : foldCostFromStart(spans[0]!.start, folded, noteTokens, reinjectTokens)
   const gates = gatesOf(folded, kept)
   return {
     spans,

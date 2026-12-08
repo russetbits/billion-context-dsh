@@ -7,7 +7,10 @@
  * durable replace rewrites the surface at the FIRST span's start edge (the
  * first range's checkpoint node lands there), so the ONE re-prefill is
  *
- *     suffix[firstStartIdx] − Σ(spans.tokens)
+ *     suffix[firstStartIdx] − Σ(spans.tokens) + noteTokens
+ *
+ * (noteTokens added 2026-12-08: the note is new permanent surface inside the
+ * re-prefilled stretch — the unified `foldCostFromStart` prices it.)
  *
  * For a single contiguous span the identity `suffix[startIdx] − tokens =
  * suffix[endIndex + 1]` makes this exactly the old single-row formula — which
@@ -215,7 +218,7 @@ test('BP-2: the condense pick prices a multi-span batch at the EARLIEST rewrite 
       'the batch swallowed only SUPERSEDED copies (the newest wall stays on the surface) ⇒ nothing re-injects')
     assert.ok(foldsSuperseded, 'the batch really did swallow a superseded wall: ' + JSON.stringify(pick.spans))
   }
-  const expected = Math.max(0, (suffix[startIdx] ?? 0) - pick.tokens) + pick.reinjectTokens
+  const expected = Math.max(0, (suffix[startIdx] ?? 0) - pick.tokens + pick.noteTokens) + pick.reinjectTokens
   assert.ok(expected > 0, 'the expected batch price is non-zero: ' + expected)
   assert.equal(pick.foldCostTokens, expected,
     'the pick prices the batch at the earliest rewrite point: ' + pick.foldCostTokens + ' vs ' + expected)
@@ -284,7 +287,7 @@ test('BP-4: position order and price order CROSS — the cheapest row is the las
   const suffix = surfaceSuffixTokens(session)
   const firstStart = pick.spans[0]!.start
   const startIdx = session.surface.nodes.indexOf(firstStart)
-  const expected = Math.max(0, (suffix[startIdx] ?? 0) - pick.tokens) + pick.reinjectTokens
+  const expected = Math.max(0, (suffix[startIdx] ?? 0) - pick.tokens + pick.noteTokens) + pick.reinjectTokens
   const lastRow = rows.reduce((a, b) => (b.start > a.start ? b : a))
   assert.ok(expected > lastRow.foldCostTokens,
     'the earliest-rewrite-point price (' + expected + ') exceeds the cheapest row ('

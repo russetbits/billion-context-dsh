@@ -416,7 +416,13 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
         let removedReal = 0
         for (const span of spansToSubmit) removedReal += workingSetTokensInSpan(session, span.start, span.end)
         const submittedWorking = Math.max(0, pick.workingSetTotal - removedReal)
-        const batch1FoldCost = pick.foldCostTokens + Math.max(0, pick.tokens - submittedTokens)
+        // The pick-level foldCost now prices the note back in (it is new permanent
+        // surface inside the re-prefilled stretch), so the split re-price carries the
+        // note delta too: cost = S_start − folded + note + reinject, and only the
+        // folded/note terms differ between the pick and batch 1.
+        const batch1FoldCost = pick.foldCostTokens
+          + Math.max(0, pick.tokens - submittedTokens)
+          - Math.max(0, pick.noteTokens - submittedNoteBudget)
         const payback = submittedTokens > 0 ? batch1FoldCost / submittedTokens : Number.POSITIVE_INFINITY
         // Batch-1 re-price: the submitted prefix can hold FEWER carriers than the whole
         // pick — the split may leave the distill carriers in a later batch — so both the

@@ -169,9 +169,70 @@ test('FC-2: a plain condense reports the PRE-FOLD re-prefill price in `re-prefil
   const text = await compressCall(session, env, 'fc2', { condense: { summary: NOTE } })
   const reported = reportedFoldCost(/re-prefills ~?(\d+)t once/, text)
   assert.ok(reported > 0, 'the plain-branch re-prefill is non-zero: ' + text)
-  assert.equal(reported, pick.foldCostTokens,
-    'the reported price equals the election-time pricing: ' + reported + ' vs ' + pick.foldCostTokens)
+  // A FLOOR, not an equality (same discipline as BP-2): the real call carries its
+  // own in-flight compress node on the surface (rule 8), so the tool's election can
+  // start one node earlier than a bare elect — its folded volume and note budget
+  // both shift, and the floor is the only stable contract. The bare-elect exact
+  // formula is pinned by FC-6 against the live surface.
+  assert.ok(reported >= pick.foldCostTokens - pick.noteTokens,
+    'the reported price covers the election-time pricing net of the note-budget shift: '
+    + reported + ' vs pick ' + pick.foldCostTokens + '/note ' + pick.noteTokens)
   assert.match(text, /pays back in \d/, 'and the payback copy stays non-degenerate: ' + text)
+})
+
+test('FC-6: a plain fold crossing shadowed holes prices from the REWRITE POINT, not the range end', async () => {
+  // Live 2026-12-08, session eb90f472: a single plain fold 3310..3356 whose span
+  // crossed prior folds' carriers quoted `re-prefills ~1396t` against a next bill
+  // of 193,859 — the end-suffix form (`suffix[endIndex + 1]`) dropped every kept
+  // row BETWEEN the rewrite point and the range end whenever the folded bytes were
+  // not contiguous. The price must come from the start's suffix.
+  const env = makeEnv()
+  // The holey shape: an early carrier (a prior fold's checkpoint) with foldable
+  // rows on BOTH sides, so the elected plain run starts BEFORE the carrier and
+  // ends after it — the folded bytes are not contiguous, and the end-suffix form
+  // drops the carrier's neighbours between the rewrite point and the range end.
+  const session = Session.create('foldcost-holey')
+  appendUser(session, prose('kickoff', 3000))
+  appendAssistant(session, prose('early', 40000))
+  await foldOneGap(session, env, 0) // carrier + pads → checkpoint in the middle
+  appendUser(session, prose('after', 30000))
+  appendAssistant(session, prose('late', 40000))
+  const pick = elect(session, env, 5)
+  // A distill candidate would change the shape — refuse it here.
+  if (pick.kind === 'distill') {
+    // Still assert the distill's own start-based arithmetic (same helper), then
+    // bail: this test pins the PLAIN path.
+    const suffix = surfaceSuffixTokens(session)
+    const nodes = session.surface.nodes
+    const startIndex = nodes.indexOf(pick.spans[0]!.start)
+    const expected = Math.max(0, (suffix[startIndex] ?? 0) - pick.tokens + pick.noteTokens)
+    assert.equal(pick.foldCostTokens, expected, 'distill prices from its first span start')
+    return
+  }
+  // The checkable invariant: the price equals the start-based arithmetic computed
+  // independently from the live surface (suffix at the rewrite point, minus the
+  // folded tokens, plus the note). The end-suffix form reads strictly smaller
+  // whenever the folded bytes are not contiguous — that gap IS the regression.
+  const suffix = surfaceSuffixTokens(session)
+  const nodes = session.surface.nodes
+  const startSeq = pick.kind === 'fold' ? (pick as { startSeq: number }).startSeq : pick.spans[0]!.start
+  const startIndex = nodes.indexOf(startSeq)
+  assert.ok(startIndex >= 0, 'the folded start sits on the live surface')
+  const expected = Math.max(0, (suffix[startIndex] ?? 0) - pick.tokens + pick.noteTokens)
+  assert.equal(
+    pick.foldCostTokens,
+    expected,
+    `the plain fold must price from its rewrite point: got ${pick.foldCostTokens}, start-suffix arithmetic says ${expected}`,
+  )
+  // And the old end-suffix form must disagree — otherwise the fixture does not
+  // exercise the holey shape and the test proves nothing.
+  const endSeq = pick.kind === 'fold' ? (pick as { endSeq: number }).endSeq : pick.spans[pick.spans.length - 1]!.end
+  const endIndex = nodes.indexOf(endSeq)
+  const endForm = Math.max(0, (suffix[endIndex + 1] ?? 0))
+  assert.ok(
+    pick.foldCostTokens > endForm,
+    `fixture must be holey (start-form ${pick.foldCostTokens} > end-form ${endForm}); contiguous fixture proves nothing`,
+  )
 })
 
 test('FC-3: the election price is a pre-fold suffix — it is strictly the live surface after the rewrite point', async () => {
