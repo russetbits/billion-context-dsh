@@ -1582,9 +1582,18 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     if (reserved > 0 && rawLimit - reserved >= degenerateLine) {
       emergencyLines.push(rawLimit - reserved);
     }
-    if (hostCeiling !== undefined && hostCeiling > 0
-      && hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS >= degenerateLine) {
-      emergencyLines.push(hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS);
+    // The degeneracy test reads the CEILING ITSELF, exactly as applyHostCeiling
+    // does on the engine side. Testing the margin-subtracted line instead formed
+    // a 4096-wide band (ceiling in [0.1·raw, 0.1·raw + margin)) where the engine
+    // ACCEPTED the ceiling — tightening `limit` to it — while this side pushed
+    // nothing, so the host would fold at `ceiling` with no EMERGENCY at all.
+    // The line is clamped to the degeneracy floor inside the band instead: the
+    // warning survives, only its lead shrinks (measured engine/kernel split,
+    // found in review 2026-12-08).
+    if (hostCeiling !== undefined && hostCeiling > 0 && hostCeiling >= degenerateLine) {
+      emergencyLines.push(
+        Math.max(degenerateLine, hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS),
+      );
     }
   }
   const emergencyAt =

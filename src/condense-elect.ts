@@ -535,7 +535,11 @@ export function pickCondenseSpan(
   const foldCostFromStart = (startSeq: number, foldedTokens: number, noteTokens: number, reinjectTokens: number): number => {
     const startIndex = indexOfSeq.get(startSeq)
     // Fail-closed like the batch path below: an unknown rewrite point must not
-    // quote a free fold (0 would pass every cost gate).
+    // quote a FREE fold. There is no cost gate left to fool (the payback and
+    // cost ceilings were deleted — `gatesOf` holds only `capacity`), but a 0
+    // would still sort first by cost and print as a fold that pays for itself;
+    // an unpriceable fold must sort last and print as no figure (the printing
+    // side drops non-finite prices, see condense-apply's `billed`).
     if (startIndex === undefined) return Number.POSITIVE_INFINITY
     const start = suffix[startIndex]
     if (start === undefined) return Number.POSITIVE_INFINITY

@@ -347,6 +347,13 @@ test('BP-5 (review Major 4): an over-threshold pick SPLITS and the result line r
   // a copy of the answer.
 
 
+  // SENSITIVITY NOTE (measured 2026-12-08, review): this fixture's batch 1 is
+  // 182_112t against a pick of 183_615t, so `condenseNoteBudget(submittedReal)`
+  // = min(900, 0.35 × submitted) is already pinned at the 900 cap and noteDelta
+  // is 0 here — deleting the note-delta term from the implementation would leave
+  // THIS assertion green. What it does pin is the `pick.tokens − submitted` term
+  // (1_503t): drop that and the identity breaks. A fixture whose batch 1 falls
+  // under 900/0.35 ≈ 2_572t is still needed to cover the note-delta term itself.
   const noteDelta = Math.max(0, pick2.noteTokens - condenseNoteBudget(submittedReal))
 
   const localExpected = pick2.foldCostTokens + Math.max(0, pick2.tokens - submittedReal) - noteDelta

@@ -15,6 +15,28 @@ import { kernelConfigFor } from '../src/config.ts'
 
 const repo = new URL('..', import.meta.url)
 
+/**
+ * The exact source text of applyHostCeiling's below-10% branch.
+ *
+ * Anchored by ONE regex over the whole `if` HEAD and its closing brace, not by
+ * chained `indexOf` probes into neighbouring literals: a probe whose target text
+ * is reworded returns -1, and `indexOf(needle, -1)` silently restarts at 0, so
+ * the slice covers unrelated code and the assertions below judge the wrong bytes
+ * (it went red on a reword only because that stretch happened to contain the
+ * very field being searched for). The regex fails loudly instead.
+ */
+function belowTenPercentBranch(): string {
+  const src = readFileSync(new URL('src/index.ts', repo), 'utf8')
+  const m = src.match(
+    /if \(ceiling < Math\.max\(1024, Math\.floor\(raw \* 0\.1\)\)\) \{[\s\S]*?\n    \}/,
+  )
+  assert.ok(
+    m,
+    'applyHostCeiling must keep its below-10% guard in shape `if (ceiling < Math.max(1024, Math.floor(raw * 0.1))) { … }` — this test reads that branch, so a reword must fail loudly rather than drift',
+  )
+  return m[0]
+}
+
 test('RAW-W1: kernelConfigFor forwards both caliber fields', () => {
   const config = kernelConfigFor({
     modelContextLimit: 234_000,
@@ -96,13 +118,7 @@ test('RAW-W6: the degenerate-ceiling branch carries NO caliber fields at all', (
   // warning — applyHostCeiling ignores it, and the branch must neither apply
   // it as the limit nor leak it to the kernel as a decision line (the kernel
   // runs its own degeneracy test, RAW-8; this pins the WIRING side).
-  const src = readFileSync(new URL('src/index.ts', repo), 'utf8')
-  const at = src.indexOf('is below 10% of the window')
-  assert.ok(at >= 0, 'the below-10% warn branch must exist')
-  // The warn TEMPLATE names headroomTokens, so judge only the CODE the branch
-  // returns: everything from the closing of the warn call to the branch's
-  // closing brace.
-  const returns = src.slice(src.indexOf(')', src.indexOf('set modelContextLimit', at)), src.indexOf('}', at))
+  const returns = belowTenPercentBranch()
   assert.match(returns, /return window/)
   assert.doesNotMatch(
     returns,
@@ -115,8 +131,6 @@ test('RAW-W7: the below-10% branch keeps the whole window unchanged', () => {
   // The ignored ceiling must not rebase rawLimit/outputReserved either — a
   // half-applied window (raw from one branch, limit from another) would be a
   // third caliber.
-  const src = readFileSync(new URL('src/index.ts', repo), 'utf8')
-  const at = src.indexOf('is below 10% of the window')
-  const returns = src.slice(src.indexOf(')', src.indexOf('set modelContextLimit', at)), src.indexOf('}', at))
+  const returns = belowTenPercentBranch()
   assert.doesNotMatch(returns, /rawLimit:|limit:|outputReserved:/)
 })

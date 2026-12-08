@@ -1378,11 +1378,52 @@ test('RAW-8: a degenerate absolute or host line cannot pin the emergency band lo
   const resCfg = kernelConfigFor(base)
   ;(resCfg as { outputReservationTokens?: number }).outputReservationTokens = 32_000
   assert.equal(drive(resCfg, 20_000), 0, 'raw - reserved <= 0 must not fire emergency')
-  // A host ceiling barely above the margin would have pinned the line at 1024
-  // under the old Math.max floor; below the 10% degeneracy floor it must vanish.
+  // A host ceiling STRICTLY below the 10% degeneracy floor is broken config:
+  // applyHostCeiling rejects it on the engine side, so it must not compete.
+  // (Exactly 10% is NOT degenerate — the engine accepts it and tightens `limit`
+  // to it, so the emergency band must follow; see RAW-9.)
   const hostCfg = kernelConfigFor(base)
-  ;(hostCfg as { hostCompactionCeilingTokens?: number }).hostCompactionCeilingTokens = 3_200
+  ;(hostCfg as { hostCompactionCeilingTokens?: number }).hostCompactionCeilingTokens = 3_000
   assert.equal(drive(hostCfg, 20_000), 0, 'a sub-10% host ceiling must not fire emergency')
   // The pct line still governs the same shape once the degenerate lines vanish.
   assert.equal(drive(hostCfg, 26_000), 1, 'the pct line still fires past 78%')
+})
+
+test('RAW-9: the engine/kernel degeneracy tests read the SAME quantity', () => {
+  // The engine accepts a ceiling when `ceiling >= max(1024, floor(raw*0.1))`
+  // and then TIGHTENS `limit` to it. The kernel used to test the
+  // margin-subtracted line instead, so ceilings in the 4096-wide band between
+  // the two formed a hole: the engine accepted (limit = ceiling, the session's
+  // whole budget) while the nudge said nothing at all, and the host folded with
+  // no EMERGENCY. Found in review, 2026-12-08.
+  const drive = (config: ReturnType<typeof kernelConfigFor>, tokenCount: number) => {
+    const env = makeEnv(32_000)
+    const session = buildTextSession(10)
+    const turn = env.kernel.processTurn({
+      messages: allLogMessages(session),
+      state: env.store.stateFor(session),
+      config,
+      tokenCount,
+    })
+    return turn.nudge?.breakdown?.emergencyOverride ?? 0
+  }
+  const base = {
+    modelContextLimit: 32_000,
+    modelContextRawLimit: 32_000,
+    nudgeChangeFloorPct: 0.08,
+    nudgeMaxContextLimitPct: 0.6,
+    nudgeEmergencyThresholdPct: 0.78,
+  }
+  // raw = 32_000 → degeneracy floor = 3_200, margin = 4_096.
+  // ceiling = 5_000 sits INSIDE the band: the accepted ceiling must still arm
+  // the band, clamped to the floor rather than dropped or pushed to 904.
+  const cfg = kernelConfigFor(base)
+  ;(cfg as { hostCompactionCeilingTokens?: number }).hostCompactionCeilingTokens = 5_000
+  assert.equal(drive(cfg, 3_000), 0, 'below the clamped line the band stays quiet')
+  assert.equal(drive(cfg, 3_500), 1, 'the clamped line arms at 10% of raw, not at ceiling-margin')
+  // Above the band the plain arithmetic holds: ceiling − margin.
+  const wide = kernelConfigFor(base)
+  ;(wide as { hostCompactionCeilingTokens?: number }).hostCompactionCeilingTokens = 20_000
+  assert.equal(drive(wide, 15_000), 0, 'ceiling 20000 − margin 4096 = 15904, so 15000 is quiet')
+  assert.equal(drive(wide, 16_000), 1, 'and 16000 arms it')
 })

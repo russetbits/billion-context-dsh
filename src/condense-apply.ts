@@ -1283,7 +1283,12 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     // A fold costs the token offset of its rewrite point, not a constant. The rewrite
     // point is the START: the durable replace changes the prompt from there onward, so
     // naming the start seq is what makes the number checkable against the range table.
-    const foldCostLabel = foldCost > 0
+    // `Number.isFinite` here is a real guard, not belt-and-braces: an elected pick
+    // whose rewrite point could not be located carries POSITIVE_INFINITY as its
+    // price (condense-elect fails closed), and `billed` would print it verbatim as
+    // "re-prefills ~Infinityt once" next to a "pays back in ∞" from the payback
+    // formatter (which does guard). An unpriceable fold prints no price at all.
+    const foldCostLabel = foldCost > 0 && Number.isFinite(foldCost)
       ? `, re-prefills ~${billed(foldCost)}t once (everything from seq ${start} onward)`
       : ''
     const note = range.recovered === true
@@ -1415,6 +1420,12 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
             // batches (a live tier-2 batch showed `one re-prefill of ~0t`). The pick value is
             // the pre-fold suffix, which IS the bill the next request pays.
             const foldCost = condensePick.foldCostTokens
+            // A pick whose rewrite point could not be located prices at
+            // POSITIVE_INFINITY (condense-elect fails closed). Print no price for
+            // it rather than "~Infinityt" — see the same guard on the plain path.
+            const foldPrice = Number.isFinite(foldCost)
+              ? `~${billed(foldCost)}t`
+              : 'an unknown price'
             // Same discipline as the plain path: print the bound, remember it, and let the
             // provider's next usage row say what it was really worth.
             recordPendingFoldQuote(session, foldCost)
@@ -1456,7 +1467,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
                   ? `the same call also folded ~${billed(pureGapTokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs`
                   : `the same call also folded ~${billed(pureGapTokens)}t of adjacent gap prose alongside the distill`
               const gapClause = gapCopy === '' ? '' : `; ${gapCopy}`
-              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}${gapClause}. Figures in ${caliber}.`
+              return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 — the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ${foldPrice}${reinjectCopy}${gapClause}. Figures in ${caliber}.`
             }
             const digest = condensePick.carrierCount > 0
               ? `, distilling ${condensePick.carrierCount} block(s)`
@@ -1464,7 +1475,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
             const paybackCopy = foldCost === 0
               ? 'costs nothing to rewrite (nothing sits after the rewrite point)'
               : `pays back in ${formatPayback(foldCost, netSaving)} at that bound`
-            return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? ' in ' + condensePick.spans.length + ' ranges' : ''})${digest}, re-prefills ~${billed(foldCost)}t once${reinjectCopy} — an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session)}${
+            return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? ' in ' + condensePick.spans.length + ' ranges' : ''})${digest}, re-prefills ${foldPrice} once${reinjectCopy} — an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session)}${
               // Same correction as the plain path: the row the model read was priced at
               // turn start, the fold pays against the surface as it is now.
               quoteStalenessNote(quoteForFold(session, firstSpan.start, lastSpan.end), billed(foldCost), billed) ?? ''
