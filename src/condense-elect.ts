@@ -534,8 +534,12 @@ export function pickCondenseSpan(
    */
   const foldCostFromStart = (startSeq: number, foldedTokens: number, noteTokens: number, reinjectTokens: number): number => {
     const startIndex = indexOfSeq.get(startSeq)
-    if (startIndex === undefined) return 0
-    return Math.max(0, (suffix[startIndex] ?? 0) - foldedTokens + noteTokens) + reinjectTokens
+    // Fail-closed like the batch path below: an unknown rewrite point must not
+    // quote a free fold (0 would pass every cost gate).
+    if (startIndex === undefined) return Number.POSITIVE_INFINITY
+    const start = suffix[startIndex]
+    if (start === undefined) return Number.POSITIVE_INFINITY
+    return Math.max(0, start - foldedTokens + noteTokens) + reinjectTokens
   }
 
   interface Geometry {

@@ -1348,3 +1348,41 @@ test('RAW-3: without raw fields the legacy sustainable semantics stand in', () =
   // 95,001/100,000 = 95.001% ≥ 0.95 → pct emergency fires with no reservation.
   assert.equal(turn.nudge?.breakdown.emergencyOverride, 1, 'legacy pct emergency still fires without raw fields')
 })
+
+// RAW-8 (rv-algo F1): a degenerate host ceiling or an over-eating reservation is
+// BROKEN CONFIG, not an earlier warning — the line must not compete in the min.
+test('RAW-8: a degenerate absolute or host line cannot pin the emergency band low', () => {
+  const drive = (config: ReturnType<typeof kernelConfigFor>, tokenCount: number) => {
+    const env = makeEnv(32_000)
+    const session = buildTextSession(10)
+    const turn = env.kernel.processTurn({
+      messages: allLogMessages(session),
+      state: env.store.stateFor(session),
+      config,
+      tokenCount,
+    })
+    return turn.nudge?.breakdown?.emergencyOverride ?? 0
+  }
+  // kernelConfigFor takes the RESOLVED thresholds (preset expansion happens at
+  // the engine layer), so pass efficient's values explicitly: floor 0.08,
+  // max 0.60, emergency 0.78.
+  const base = {
+    modelContextLimit: 32_000,
+    modelContextRawLimit: 32_000,
+    nudgeChangeFloorPct: 0.08,
+    nudgeMaxContextLimitPct: 0.6,
+    nudgeEmergencyThresholdPct: 0.78,
+  }
+  // A reservation that eats the whole window makes the absolute line degenerate —
+  // it must vanish, not pin the emergency band at ~0.
+  const resCfg = kernelConfigFor(base)
+  ;(resCfg as { outputReservationTokens?: number }).outputReservationTokens = 32_000
+  assert.equal(drive(resCfg, 20_000), 0, 'raw - reserved <= 0 must not fire emergency')
+  // A host ceiling barely above the margin would have pinned the line at 1024
+  // under the old Math.max floor; below the 10% degeneracy floor it must vanish.
+  const hostCfg = kernelConfigFor(base)
+  ;(hostCfg as { hostCompactionCeilingTokens?: number }).hostCompactionCeilingTokens = 3_200
+  assert.equal(drive(hostCfg, 20_000), 0, 'a sub-10% host ceiling must not fire emergency')
+  // The pct line still governs the same shape once the degenerate lines vanish.
+  assert.equal(drive(hostCfg, 26_000), 1, 'the pct line still fires past 78%')
+})

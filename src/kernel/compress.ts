@@ -1559,7 +1559,6 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   const emergencyLines: number[] = [];
   if (rawLimit > 0) {
     emergencyLines.push(rawLimit * config.nudge.emergencyThresholdPct);
-    if (reserved > 0) emergencyLines.push(rawLimit - reserved);
     // The host's own trigger line is the expensive outcome this band exists to
     // preempt: once the host's compaction fires, an English LLM summary round
     // replaces the model's own cheap fold. A decision line at or past that
@@ -1572,12 +1571,20 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     // removed (58% reading as "limit reached"). A ceiling at or above the raw
     // window means no host line applies on this session — the pct line stands.
     const hostCeiling = config.hostCompactionCeilingTokens;
-    if (hostCeiling !== undefined && hostCeiling > 0 && hostCeiling < rawLimit) {
-      // The 1024 floor keeps a hand-set (coreOverrides) ceiling from pushing
-      // the margin line to 0, which would pin the emergency band on every step.
-      emergencyLines.push(
-        Math.max(1024, hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS),
-      );
+    // A floor on the LINE itself is the same disease at another value (a
+    // ceiling <= margin+1024 would pin the emergency band at 1024 from the
+    // session's first step): the real guard is the DEGENERACY test — a line
+    // that fell below the same 10%-of-window threshold applyHostCeiling
+    // rejects the host config with (or a reservation that eats the whole
+    // window) is broken config, not an earlier warning, and must not compete
+    // in the min at all.
+    const degenerateLine = Math.max(1024, Math.floor(rawLimit * 0.1));
+    if (reserved > 0 && rawLimit - reserved >= degenerateLine) {
+      emergencyLines.push(rawLimit - reserved);
+    }
+    if (hostCeiling !== undefined && hostCeiling > 0
+      && hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS >= degenerateLine) {
+      emergencyLines.push(hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS);
     }
   }
   const emergencyAt =
