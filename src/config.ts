@@ -21,6 +21,22 @@ import { DEFAULT_FOLD_FLOOR_PCT, KV_BLOCK_TOKENS, type FoldPricing } from './reg
 /** The kernel-facing knobs shared by the nudge path and the compress tool. */
 export interface KernelConfigInput {
   readonly modelContextLimit: number
+  /**
+   * The provider's raw context window (before the output reservation), when
+   * the host resolves it separately. Nudge pressure and occupancy percentages
+   * measure against it so the displayed figure and the verdict share one
+   * caliber. Absent = `modelContextLimit` stands in for both.
+   */
+  readonly modelContextRawLimit?: number
+  /** The adapter's per-request output cap; with `modelContextRawLimit` it
+   *  turns the nudge emergency band into the absolute provider line
+   *  `raw - reservation`. Absent = the pct emergency threshold stands in. */
+  readonly outputReservationTokens?: number
+  /** Where the HOST backend's own compaction triggers (`window.limit` after
+   *  `hostPressureCeiling` replaced it). Caps the nudge emergency line at a
+   *  fixed margin below it so ACP always warns BEFORE the host folds. Absent
+   *  = the pct emergency threshold stands in. */
+  readonly hostCompactionCeilingTokens?: number
   /** Nudge window lower bound (usage fraction; validation only — the growth-driven trigger has no percentage floor). Kernel default: 0.45. */
   readonly nudgeChangeFloorPct?: number
   /** Nudge window upper bound — over-limit guarantee line. Kernel default: 0.75. */
@@ -119,7 +135,15 @@ export function kernelConfigFor(input: KernelConfigInput): Config {
   if (input.nudgeMaxContextLimitPct !== undefined) nudgePatch.maxContextLimitPct = input.nudgeMaxContextLimitPct
   if (input.nudgeEmergencyThresholdPct !== undefined) nudgePatch.emergencyThresholdPct = input.nudgeEmergencyThresholdPct
 
-  const overrides: Partial<Config> = { ...input.coreOverrides }
+  const overrides: Partial<Config> = {}
+  if (input.modelContextRawLimit !== undefined) overrides.modelContextRawLimit = input.modelContextRawLimit
+  if (input.outputReservationTokens !== undefined) overrides.outputReservationTokens = input.outputReservationTokens
+  if (input.hostCompactionCeilingTokens !== undefined) overrides.hostCompactionCeilingTokens = input.hostCompactionCeilingTokens
+  // `coreOverrides` lands LAST, matching the contract stated for `nudge` below:
+  // the six production call sites ALWAYS pass a window-derived value here, so
+  // writing the operator's escape hatch first would make it a switch that can
+  // never be flipped.
+  Object.assign(overrides, input.coreOverrides ?? {})
   if (Object.keys(nudgePatch).length > 0 || input.coreOverrides?.nudge) {
     // The engine always ships explicit pct defaults (0.70/0.85, see
     // DEFAULT_CONFIG), so nudgePatch is never empty and the plain replace

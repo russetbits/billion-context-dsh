@@ -5,7 +5,7 @@
 > **本仓是自维护分支（fork）**
 > 上游 [Tyan66666/billion-context-dsh](https://github.com/Tyan66666/billion-context-dsh) 已于 2026-10 停止维护并指向官方统一版 [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context)。本分支继续维护 **DSH 专用适配层**，按 DSH 宿主版本更新 peer 范围与依赖；文中指向 `Tyan66666/…` 的 issue/PR 链接仍是上游仓库的历史记录（那些编号在本仓不存在）。
 > **⚠️ 测试版声明——请勿用于生产环境**
-> 本项目（已发布的最新 tag 是 **v0.3.1**，2026-12-03）仍处于开发中的测试版；v0.3.1 之后的改动都落在 dev 分支上，还没有随任何 tag 发布。[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 本身也处于**公开测试版**阶段。**请勿将两者用于工程化 / 生产环境**——预期会有破坏性变更与粗糙之处。
+> 本项目（已发布的最新 tag 是 **v0.3.2**，2026-12-03）仍处于开发中的测试版；v0.3.2 之后的改动都落在 dev 分支上，还没有随任何 tag 发布。[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 本身也处于**公开测试版**阶段。**请勿将两者用于工程化 / 生产环境**——预期会有破坏性变更与粗糙之处。
 
 <p align="center">
 <strong>衷心感谢以下项目——请给它们一个 ⭐：</strong>
@@ -102,7 +102,7 @@ npm install billion-context-dsh
 **git 源安装（`github:` 规格，插件商店展示的形态）。** 自 2026-11-30 起 `dist/` 不再提交到仓库（历史已剥离），git 源安装**需要先构建**：clone 后 `npm install && npm run build`，再把产物放进你的 profile（或 fork 后推一个带 `dist/` 的自有 tag）。从 npm 安装仍是开箱即用的（npm 包自带构建产物），pnpm 11 默认拦截构建脚本（`allowBuilds`）的机制只影响从源码构建的路径：
 
 ```bash
-dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.3.1
+dsh plugin --profile web add github:matrikslee/billion-context-dsh#v0.3.2
 ```
 
 建议带 `#<tag>` 安装，拿到与对应 npm 版本完全一致的产物；不带 ref 则装默认分支的最新构建。只有 clone 仓库自行从源码构建（`npm run build`）才需要放行构建。背景与方案取舍见 [docs/git-source-install-design.md](docs/git-source-install-design.md)（issue #92）。
@@ -258,7 +258,7 @@ DSH 的每个模型请求都派生自其 append-only 会话日志（*surface*）
 | 键 | 默认值 | 含义 |
 |---|---|---|
 | `modelContextLimit` | 自动探测（回退 `128000`） | 用于内核压力决策的上下文窗口；显式配置时优先且跳过探测。省略时优先读宿主会话投影 `contextPressure.contextWindow`（按**当前真实路由**披露的新窗口，切模型会话自动跟随，无需重启），无投影时再从模型 API 探测；显式配置同样跳过输出预留扣减（分母完全由操作者定义）（运行时热调：`/acp-prune config`） |
-| `autoModelContextLimit` | `true` | 从模型 API 自动探测真实窗口（`agent.ctx.llm.resolveModelInfo`）；探测失败回退默认值，`/acp-prune` 命令展示窗口来源（模型工具 `acp_status` 不含窗口信息）。省略时窗口先读宿主投影（`windowFor` → `projectedContextWindow`，`src/window.ts`）再走探测；投影与探测在 `autoModelContextLimit: false` 时均跳过。探测失败会在宿主日志与 `/acp-prune` 面板提示（`restart to re-probe`）——失败结果同样被缓存，修复网关后需重启或显式设置 `modelContextLimit` 才会重新探测。探测成功后还会**扣减 adapter 的每请求输出上限**（`defaultMaxTokens`，窗口末端每请求保证的输出预留）：所有下游压力决策（nudge 档位、truncate、growth）以「可持续输入预算」（窗口 − 输出预留）为分母——96K 窗口 + 16K 上限实际最多承载 80K 输入，原裸窗口分母会把用量低估 cap/window（此处 ≈17%；小上下文窗口模型比例更高）；上限未披露、显式配置或探测失败时保持裸窗口行为，`/acp-prune status` 展示扣减明细（raw − reservation）。经 `/acp-prune config` 改动 `modelContextLimit`/`autoModelContextLimit` 会清空窗口缓存，改完即重探 |
+| `autoModelContextLimit` | `true` | 从模型 API 自动探测真实窗口（`agent.ctx.llm.resolveModelInfo`）；探测失败回退默认值，`/acp-prune` 命令展示窗口来源（模型工具 `acp_status` 不含窗口信息）。省略时窗口先读宿主投影（`windowFor` → `projectedContextWindow`，`src/window.ts`）再走探测；投影与探测在 `autoModelContextLimit: false` 时均跳过。探测失败会在宿主日志与 `/acp-prune` 面板提示（`restart to re-probe`）——失败结果同样被缓存，修复网关后需重启或显式设置 `modelContextLimit` 才会重新探测。探测成功后还会**扣减 adapter 的每请求输出上限**（`defaultMaxTokens`，窗口末端每请求保证的输出预留）：请求物理适配类决策（truncate、growth 底线）以「可持续输入预算」（窗口 − 输出预留）为分母；nudge 的压力读数与档位阈值则一律以**原始窗口**为分母（`modelContextRawLimit`，见 `coreOverrides` 行）——96K 窗口 + 16K 上限实际最多承载 80K 输入，原裸窗口分母会把用量低估 cap/window（此处 ≈17%；小上下文窗口模型比例更高）；上限未披露、显式配置或探测失败时保持裸窗口行为，`/acp-prune status` 展示扣减明细（raw − reservation）。经 `/acp-prune config` 改动 `modelContextLimit`/`autoModelContextLimit` 会清空窗口缓存，改完即重探 |
 | `hostPressureMode` | `detect` | 把压力分母压到**宿主后端的真实触发线**：`min(原始窗口 × thresholdRatio, 原始窗口 − 输出预留 − headroomTokens)`——即宿主 `compaction-basic` 的 `resolveCompactSpec` 公式。`detect`（默认）读同 realm 里活着的 compaction provider 实例：它的 resolved config 是普通属性（`this.config`，不是 `#` 私有字段），所以真实的 `headroomTokens`/`thresholdRatio` 和按 provider/model 精确匹配的 `modelPolicies` 覆盖都读得到；`mirror` 不做查找、直接用宿主的文档默认（65536 / 0.8，属于假设而非测量，status 面板会标出来）；`off` 恢复「窗口 − 输出预留」。查不到 provider（没有 basic，或那个服务就是我们自己）时不猜，保持原行为。**只读不写**——宿主压缩仍是兜底，插件不去改它的组合行（AGENTS rule 8）。显式 `modelContextLimit` 永远优先。实测一例：262144 窗口、请求未带输出上限时宿主线是 196608（窗口 75%），而旧分母是裸的 262144——真实占用才 30% 就开始催压，紧急线则落在宿主线之后永远轮不到。分母小于原始窗口的 10% 视为算术异常、忽略并 warn（手滑写错 headroom 会让每个会话常驻紧急档）。组合行专用，不进 settings 层 |
 | `hostHeadroomTokens` | （未设） | 覆盖「读到的 / 镜像的」宿主 `headroomTokens`。宿主把它 deepFreeze 在自己的 config 里，插件既改不了它、也没有宿主全局设置可写，所以这里是「把宿主那个值告诉我们」的唯一入口 |
 | `hostThresholdRatio` | （未设） | 覆盖「读到的 / 镜像的」宿主 `thresholdRatio`（区间 (0, 1]） |
@@ -268,6 +268,7 @@ DSH 的每个模型请求都派生自其 append-only 会话日志（*surface*）
 | `foldFloorPct` | `0.15` | 折叠后仍必须留在可见表面上的比例（保留行、宿主重注入副本、块摘要与新 note 都算），**并 clamp 到 8K–16K token**。低于它 ⇒ range 行标 `below floor`，`condense` 与显式 range 都拒绝（除非 `force: true`；`force` 只绕这条下限，不绕受保护行）。依据 arXiv 2611.05306 Appendix D：开权模型在浅工作集档位崩分（Qwen 3 Coder Next 53.0→3.6）；设 `0` 关闭守卫。上限 16K＝正好一个 KV 块：更大的常驻是**每个后续请求**都要付的（实测 16K 69.9 tok/s、127K 58.1），更小的下限只是每次多折一次，长会话里前者更贵；折叠频率是推导值、未实测。**整个 surface 本身小于下限时不守卫**——那时没有任何「可保留的空间」可言，守卫它只会让短会话的每一次 compress 都被拒。上限 16K 就是 `KV_BLOCK_TOKENS` 这一个常量（正好一个 KV 块），也不做成配置旋钮：旋钮会让人去调那个未实测的量（折叠频率）。模型路径守下限、自动溢出路径不守——这是**刻意的不对称**：自动折发生在宿主已经报 `CONTEXT_WINDOW_EXCEEDED` 之后，此时「剩得浅」远好过请求被硬拒，而模型路径还能选更大的段或从文件窄读，所以它宁可不折 |
 | `preset` | — | （可选）一句话选择 nudge 的激进程度：`preserve` / `relaxed` / `balanced` / `efficient` / `aggressive`（详见下文「预设」）。只填充你**未显式设置**的三个 nudge 阈值，优先级 显式值 > `preset` > engine 默认；未知名称在构造期报错，与显式阈值合并后若窗口反向（`min` / `max` / `emergency` 顺序错误）同样在构造期报错。不影响其他键（`modelContextLimit` / `autoNudge` / `prompts` / `coreOverrides`） （组合行专用：`preset` 尚未接入 `/acp-prune config`，见 issue #75 后续） |
 | `coreOverrides` | — | 任何其他内核 `Config` 覆盖（billion-context-pi 的 `coreOverrides` 逃生口）。合并顺序：内核默认 → 顶层 pct 配置 → `coreOverrides.nudge` 最后落地——同名键以它为准（只读：组合行专用，不经 settings 层）。**单位口径**：`compress.minCompressRange` 已按 **token** 计（本仓内核 fork #511 的改动，随 main 合入、尚未随任何 tag 发布；默认 `1250`，等价于旧的 5000 字符下限在拉丁文本上的行为）；此前显式覆盖过该键的话，请按 token 重算 |
+| `coreOverrides`（口径字段） | — | 三个由引擎自动传入内核的窗口口径字段，通常无需手填：`modelContextRawLimit`（原始窗口，nudge 压力读数与档位的分母）、`outputReservationTokens`（输出预留，披露时紧急线追加绝对线 `raw − reservation`）、`hostCompactionCeilingTokens`（宿主 `compaction-basic` 实际触发线，紧急线取三线最早并保留 4096 token 余量，保证在宿主动手前提示）。同名键显式覆盖仍然生效（逃生口语义不变） |
 | `countTokens` | — | （可选）注入自定义 token 计数器 `(text: string) => number`，替换内核默认的 `defaultCountTokens` 估算口径；只影响显示与决策用的估算，事件计价仍是宿主口径（规则 12）。它是函数，写不进 YAML 组合行，只能由代码构造引擎时传入（见 `src/index.ts` 与 AGENTS.md §4b） |
 | `autoTools` | `true` | 在 `ctx.tools` 注册三个模型工具；`false` 时注册与「宿主重建 registry 后的补偿注册」一起关闭（`autoNudge` 仍开着的话，提示语会指向不存在的工具，建议一起关掉） |
 | `autoCommand` | `true` | 在 `ctx.commands` 注册 `/acp-prune` 命令；`false` 同样覆盖补偿注册 |

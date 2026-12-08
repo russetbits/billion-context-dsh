@@ -49,7 +49,7 @@ import { healRegistrations } from './registration.ts'
 import { buildNudge, EMERGENCY_NUDGE_MAX_PER_TURN, meterMediaPriceResolver, resolveTokenCount, type NudgeGate } from './nudge.ts'
 import { ACP_SYSTEM_PROMPT_ORDER } from './system-prompt.ts'
 import { applyTextOverrides, renderSystemPrompt, resolvePrompts, textOverrideWarningLines, type AcpPrompts, type ResolvedPrompts, type TextOverrides } from './prompts.ts'
-import { DEFAULT_CONTEXT_WINDOW, probeModelWindow, projectedContextWindow, routeFor, type AcpWindow } from './window.ts'
+import { DEFAULT_CONTEXT_WINDOW, hostCeilingOf, probeModelWindow, projectedContextWindow, routeFor, type AcpWindow } from './window.ts'
 import { hostPressureCeiling, hostPressureDiag, hostPressureFacts, hostPressureFor, liveRequestMaxTokens, type HostPressureMode } from './host-pressure.ts'
 import {
   buildCompressibleSeqRanges,
@@ -1317,9 +1317,16 @@ export class AcpCompactionEngine extends CompactionEngine {
           {
             ...env,
             modelContextLimit: window.limit,
-            // The nudge prints BOTH denominators: the raw window (the host UI's
-            // caliber) and this ceiling (what every decision here measures
-            // against). Only the second one decides who folds the session.
+            // ONE caliber for the figure and the verdict behind it: the provider's
+            // raw window. `modelContextLimit` is the SUSTAINABLE input budget (raw
+            // minus the output reservation, then capped at the host's trigger line)
+            // and still bounds what physically fits a request; it is no longer the
+            // denominator the nudge measures pressure against, because printing
+            // "58% of the window" beside a verdict computed at 74% of a smaller
+            // number is two calibers in one text (live 2026-12-07).
+            modelContextRawLimit: window.rawLimit ?? window.limit,
+            outputReservationTokens: window.outputReserved ?? 0,
+            hostCompactionCeilingTokens: hostCeilingOf(window),
             hostPressure: hostPressureFacts(window) ?? undefined,
             // Consumed here, not inside buildNudge: the note rides the nudge this
             // step injects, and a step without a nudge must not silently spend it.
@@ -1603,13 +1610,17 @@ export class AcpCompactionEngine extends CompactionEngine {
    * probe failures cached too) and finally to DEFAULT_CONTEXT_WINDOW when
    * auto-detection is disabled or unavailable. On the auto-detected paths the
    * adapter's per-request output cap is then SUBTRACTED from the window
-   * (applyReservation): every downstream usage computation must run against
-   * the SUSTAINABLE input budget (window minus output reservation), not the
-   * raw window — a 96K window with a 16K cap carries at most 80K of input,
-   * so the raw denominator understates usage by cap/window (≈17% there, and
-   * far worse on short-window models). An explicit limit keeps the operator's
-   * exact value (they own the denominator); a failed probe keeps the raw
-   * fallback.
+   * (applyReservation): the RESULT is the sustainable input budget (window
+   * minus output reservation) — it still governs whether a request physically
+   * fits (emergency truncation, terminal floor) and bounds the change floor.
+   * The nudge's PRESSURE figure and band thresholds measure against the RAW
+   * window instead (`modelContextRawLimit`): the provider bills the raw
+   * window, and a percentage printed against the raw window beside a verdict
+   * computed at a fraction of a smaller number was two calibers in one text
+   * (live 2026-12-07). The host's own compaction trigger line rides along as
+   * `hostCeilingComputed` (applied or not) so the emergency band can keep a
+   * margin in front of it. An explicit limit keeps the operator's exact
+   * value (they own the denominator); a failed probe keeps the raw fallback.
    */
   async windowFor(agent: Agent): Promise<AcpWindow> {
     const live = this.readSettingsSource()
@@ -1704,7 +1715,14 @@ export class AcpCompactionEngine extends CompactionEngine {
     const raw = window.rawLimit ?? window.limit
     const reserved = liveRequestMaxTokens(agent) ?? cap ?? 0
     const ceiling = hostPressureCeiling(raw, reserved, pressure)
-    if (ceiling === null || ceiling >= window.limit) return { ...window, hostPressureDiag: diag }
+    if (ceiling === null) return { ...window, hostPressureDiag: diag }
+    if (ceiling >= window.limit) {
+      // The host's trigger line was computed and is real — it just sits at or
+      // beyond the sustainable budget, so `limit` keeps the tighter budget.
+      // Carry the computed line for the nudge's emergency margin: the host
+      // WILL fold at that line, and the warning must land before it.
+      return { ...window, hostCeilingComputed: ceiling, hostPressureDiag: diag }
+    }
     if (ceiling < Math.max(1024, Math.floor(raw * 0.1))) {
       this.ctx.logger.warn(
         `billion-context-dsh: host pressure ceiling (${ceiling} of ${raw} raw, reserving ${reserved} output + ${pressure.headroomTokens} headroom, ratio ${pressure.thresholdRatio}, source ${pressure.source}) is below 10% of the window — ignoring it (check hostHeadroomTokens / hostThresholdRatio or set modelContextLimit)`,
@@ -1716,6 +1734,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       ...window,
       rawLimit: raw,
       outputReserved: window.outputReserved ?? reserved,
+      hostCeilingComputed: ceiling,
       limit: ceiling,
       hostHeadroom: pressure.headroomTokens,
       hostThresholdRatio: pressure.thresholdRatio,
@@ -1760,9 +1779,11 @@ export class AcpCompactionEngine extends CompactionEngine {
 
   /**
    * Subtract the output reservation from a resolved window: `limit` becomes
-   * the SUSTAINABLE input budget (`rawLimit - outputReserved`) that every
-   * downstream usage computation (nudge tiers, truncate, growth) measures
-   * against. No-op when the cap is unknown or not smaller than the window
+   * the SUSTAINABLE input budget (`rawLimit - outputReserved`) — the budget
+   * requests must physically fit into (emergency truncation, terminal floor,
+   * the change floor's denominator). The nudge's pressure figure and band
+   * thresholds read `rawLimit` instead (see kernelConfigFor's caliber fields).
+   * No-op when the cap is unknown or not smaller than the window
    * (degenerate config) — the raw-window behavior is preserved.
    */
   private applyReservation(window: AcpWindow, cap: number | null): AcpWindow {
@@ -1786,7 +1807,13 @@ export class AcpCompactionEngine extends CompactionEngine {
     const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session))
     const tokenCount = resolveTokenCount(agent, surfaceMessages)
     const window = await this.windowFor(agent)
-    const config = kernelConfigFor({ ...this.env, modelContextLimit: window.limit })
+    const config = kernelConfigFor({
+      ...this.env,
+      modelContextLimit: window.limit,
+      modelContextRawLimit: window.rawLimit ?? window.limit,
+      outputReservationTokens: window.outputReserved ?? 0,
+      hostCompactionCeilingTokens: hostCeilingOf(window),
+    })
     // The ref map the kernel transaction needs (the same contract handleCompress relies on) is
     // derived INSIDE `foldPass`, per pass: pass 0 appends a `compaction/summary` plus a
     // checkpoint node, so a snapshot taken before the loop could not see the surface the next
@@ -2045,7 +2072,13 @@ export class AcpCompactionEngine extends CompactionEngine {
     const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session))
     const tokenCount = resolveTokenCount(agent, surfaceMessages)
     const window = await this.windowFor(agent)
-    const config = kernelConfigFor({ ...this.env, modelContextLimit: window.limit })
+    const config = kernelConfigFor({
+      ...this.env,
+      modelContextLimit: window.limit,
+      modelContextRawLimit: window.rawLimit ?? window.limit,
+      outputReservationTokens: window.outputReserved ?? 0,
+      hostCompactionCeilingTokens: hostCeilingOf(window),
+    })
     const messages = allLogMessages(session)
     const turn = this.kernel.processTurn({ messages, state: this.store.stateFor(session), config, tokenCount })
     const stateNow = turn.state

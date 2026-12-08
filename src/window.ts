@@ -86,6 +86,32 @@ export interface AcpWindow {
    * apart from "the host backend is in a realm we cannot see".
    */
   readonly hostPressureDiag?: string
+  /**
+   * The host backend's trigger line AS COMPUTED, even when it was NOT applied
+   * as `limit` — the `ceiling >= window.limit` case, where the host's own
+   * trigger sits at or beyond the sustainable budget (a disclosed output cap
+   * puts the headroom arithmetic above the ratio arithmetic). The nudge's
+   * emergency margin still needs that number: it must warn before the HOST
+   * acts, and "the host acts later than the sustainable budget" does not
+   * mean it never acts. Set only when a ceiling was computed and not rejected
+   * as degenerate (the below-10% guard leaves it unset — that ceiling is
+   * broken config, not a line to race).
+   */
+  readonly hostCeilingComputed?: number
+}
+
+/**
+ * The host backend's own compaction trigger line for this window, when one was
+ * read and APPLIED — `window.limit` is exactly that number after
+ * `hostPressureCeiling` replaced it (src/index.ts), and `hostHeadroom` is set
+ * on the same branch and nowhere else. Callers hand this to the kernel as
+ * `hostCompactionCeilingTokens` so the nudge's emergency line never fires
+ * after the host has already decided to fold. Undefined = no applied host
+ * ceiling (explicit config, mirror off, provider unreadable, or the ceiling
+ * was not below the effective limit) — the pct emergency line stands in.
+ */
+export function hostCeilingOf(window: AcpWindow): number | undefined {
+  return window.hostCeilingComputed ?? (window.hostHeadroom === undefined ? undefined : window.limit)
 }
 
 /** Human label for an AcpWindow's source (used by /acp-prune status). */

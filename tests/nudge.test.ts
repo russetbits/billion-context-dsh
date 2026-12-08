@@ -1131,3 +1131,220 @@ test('M4-drift: a fold leaves the bill verbatim until the next bill takes over',
   // the arithmetic that printed a fold as GROWTH in session e5e60ad5, 2026-11-30.)
   assert.equal(resolveTokenCount(agent, surfaceMsgs()), 120000, 'between bills the billed number stands')
 })
+
+// ---------------------------------------------------------------------------
+// Raw-window caliber: the nudge's occupancy percentage and every band threshold
+// read against the PROVIDER's raw window, not the sustainable input budget, so
+// the displayed figure and the verdict behind it share one denominator (live
+// 2026-12-07: "58% of the 300000t window" printed beside an over-limit verdict
+// computed at 74% of the host's 0.78 line — two calibers in one text).
+// ---------------------------------------------------------------------------
+
+test('RAW-1: occupancy reads the RAW window under the DEPLOYED preset', () => {
+  // The deployed profile is `preset: efficient` => maxContextLimitPct 0.60,
+  // emergencyThresholdPct 0.78. Written out explicitly, NOT inherited from the
+  // kernel default (0.75): the default is what let an earlier version of this
+  // test stay green while the bug it claimed to pin was still live.
+  const env = makeEnv(234_000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = {
+    ...base,
+    modelContextRawLimit: 300_000,
+    outputReservationTokens: 66_000,
+    nudge: {
+      ...base.nudge,
+      changeFloorPct: 0.08,
+      maxContextLimitPct: 0.60,
+      emergencyThresholdPct: 0.78,
+    },
+  }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 199_000
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 173_324,
+  })
+  const b = turn.nudge?.breakdown
+  assert.ok(b, 'the kernel always returns a decision object')
+  // The live complaint: 173,324 / 300,000 = 57.8% of the provider window.
+  // Against the sustainable 234,000 it read 74.1% — and that is the number that
+  // selected the "Context limit reached" copy.
+  assert.ok(
+    Math.abs(b!.usage - 173_324 / 300_000) < 1e-9,
+    `usage must divide by the RAW window (got ${b!.usage})`,
+  )
+  assert.equal(b!.overLimit, 0, '57.8% of raw is below the 0.60 operating line')
+  assert.equal(b!.emergencyOverride, 0, 'well below the 0.78 emergency line')
+})
+
+test('RAW-2: the absolute reservation line fires where the pct line cannot', () => {
+  // sustainable == raw ON PURPOSE: with the pct fallback at 0.78 a bill of
+  // 201,000 is 67% of the window, so ONLY the absolute line
+  // (raw - reservation = 300,000 - 100,000 = 200,000) can fire. Delete that
+  // branch and this assertion fails — which is the whole point of the test.
+  const env = makeEnv(300_000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = {
+    ...base,
+    modelContextRawLimit: 300_000,
+    outputReservationTokens: 100_000,
+    nudge: {
+      ...base.nudge,
+      changeFloorPct: 0.08,
+      maxContextLimitPct: 0.60,
+      emergencyThresholdPct: 0.78,
+    },
+  }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 199_000
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 201_000,
+  })
+  const b = turn.nudge?.breakdown
+  assert.ok(b)
+  assert.ok(Math.abs(b!.usage - 0.67) < 1e-9, '67% of the window: below the 0.78 pct line')
+  assert.equal(b!.emergencyOverride, 1, 'the absolute reservation line alone must fire here')
+  assert.equal(b!.change, 2_000, 'the change rider is still the record delta (+2.0K)')
+})
+
+test('RAW-6: the emergency line stays ahead of the HOST compaction trigger', () => {
+  // Live 2026-12-07, the deployed profile shape: host backend readable
+  // (compaction-basic, raw 300,000, reserved undisclosed => 0), so the host
+  // ceiling is min(raw*0.8, raw-0-65536) = 234,464 — printed "78%" in the
+  // nudge. The pct line ALONE (0.78 * 300,000 = 234,000) lands 464 tokens
+  // before it: less than the nudge's own injection, so ACP and the host acted
+  // at the same pre-step and the model never got its cheap fold. The
+  // emergency line must carry a fixed margin BELOW the host line.
+  const env = makeEnv(234_464)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = {
+    ...base,
+    modelContextRawLimit: 300_000,
+    outputReservationTokens: 0,
+    hostCompactionCeilingTokens: 234_464,
+    nudge: {
+      ...base.nudge,
+      changeFloorPct: 0.08,
+      maxContextLimitPct: 0.60,
+      emergencyThresholdPct: 0.78,
+    },
+  }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 199_000
+  // 230,000: past the margin-capped host line (234,464 - 4096 = 230,368 is
+  // NOT yet crossed at 230,000 — pick 231,000 to cross it) but below the pct
+  // line (234,000) and below the host ceiling itself.
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 231_000,
+  })
+  const b = turn.nudge?.breakdown
+  assert.ok(b, 'the kernel always returns a decision object')
+  assert.equal(
+    b!.emergencyOverride,
+    1,
+    '231,000 is inside the 4096-token margin below the host line — warn NOW, before the host folds',
+  )
+})
+
+test('RAW-6b: three lines coexist — the earliest of pct, absolute and host-margin wins', () => {
+  // reserved > 0 AND a host ceiling: the absolute line (raw - reserved) sits
+  // between the pct line and the host margin — it must win.
+  const env = makeEnv(234_464)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = {
+    ...base,
+    modelContextRawLimit: 300_000,
+    outputReservationTokens: 66_000,      // absolute line: 234,000
+    hostCompactionCeilingTokens: 260_000, // host line 260,000 → margin 255,904
+    nudge: {
+      ...base.nudge,
+      changeFloorPct: 0.08,
+      maxContextLimitPct: 0.60,
+      emergencyThresholdPct: 0.78,        // pct line: 234,000
+    },
+  }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 199_000
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 233_999, // below pct 234,000, above nothing else — must NOT fire
+  })
+  assert.equal(turn.nudge?.breakdown?.emergencyOverride, 0, '233,999 is below all three lines')
+  const turn2 = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state: (() => { const s2 = env.store.stateFor(session); s2.nudge.lastNudgeShownTokens = 199_000; return s2 })(),
+    config,
+    tokenCount: 234_000, // exactly the pct line AND the absolute line — must fire
+  })
+  assert.equal(turn2.nudge?.breakdown?.emergencyOverride, 1, '234,000 reaches both the pct and the absolute line')
+})
+
+test('RAW-7: a pct line still earlier than the host margin keeps its own line', () => {
+  // The margin must not DELAY an operator-configured earlier warning: with a
+  // small raw window the pct line (0.78 * 100,000 = 78,000) sits far below
+  // the host margin (200,000 - 4096), so the emergency must fire at the pct
+  // line, not be pushed toward the host.
+  const env = makeEnv(80_000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = {
+    ...base,
+    modelContextRawLimit: 100_000,
+    outputReservationTokens: 0,
+    hostCompactionCeilingTokens: 200_000, // degenerate: above raw — ignored
+    nudge: {
+      ...base.nudge,
+      changeFloorPct: 0.08,
+      maxContextLimitPct: 0.60,
+      emergencyThresholdPct: 0.78,
+    },
+  }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 50_000
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 78_000,
+  })
+  const b = turn.nudge?.breakdown
+  assert.ok(b, 'the kernel always returns a decision object')
+  assert.equal(b!.emergencyOverride, 1, 'the pct line governs when it is the earlier one')
+})
+
+test('RAW-3: without raw fields the legacy sustainable semantics stand in', () => {
+  // A host that does not resolve a separate raw window must get exactly the
+  // pre-change behavior: modelContextLimit is both denominators, and the
+  // emergency band keys on the pct threshold.
+  const env = makeEnv(100_000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const config = {
+    ...base,
+    nudge: { ...base.nudge, changeFloorPct: 1.0, emergencyThresholdPct: 0.95 },
+  }
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 95_000
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config,
+    tokenCount: 95_001,
+  })
+  // 95,001/100,000 = 95.001% ≥ 0.95 → pct emergency fires with no reservation.
+  assert.equal(turn.nudge?.breakdown.emergencyOverride, 1, 'legacy pct emergency still fires without raw fields')
+})

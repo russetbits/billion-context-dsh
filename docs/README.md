@@ -4,7 +4,7 @@
 
 > **🔧 Maintained fork** — this is the DSH-specific adapter line, maintained under [matrikslee/billion-context-dsh](https://github.com/matrikslee/billion-context-dsh) and tracking the DSH host release line. The unified upstream [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context) covers pi / OpenCode / Claude Code and other hosts; the compression core lives in this repo as `src/kernel/`, so a kernel defect is an ordinary change here — there is no kernel upstream to file against.
 
-> **⚠️ Beta** — this project (latest released tag: v0.3.1) and the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) are both in **public beta**: do not use in engineering / production environments.
+> **⚠️ Beta** — this project (latest released tag: v0.3.2) and the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) are both in **public beta**: do not use in engineering / production environments.
 
 Model-driven context management (Active Context Pruning / ACP) for the DeepSeek Harness, ported from [billion-context-pi](https://github.com/ranxianglei/billion-context-pi). The compression core started as [acp-kernel](https://github.com/ranxianglei/acp-kernel) and is now this repo's own source (`src/kernel/`).
 

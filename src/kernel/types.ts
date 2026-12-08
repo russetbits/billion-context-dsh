@@ -214,6 +214,39 @@ export interface Config {
     preserveRecentMessages: number;
     preserveRecentTokens: number;
     modelContextLimit: number;
+    /**
+     * The provider's TOTAL context window (the raw number the provider bills
+     * against), when the host resolves it separately from the sustainable
+     * `modelContextLimit`. Nudge pressure, occupancy percentages and the
+     * over-limit/emergency bands measure against THIS denominator, so the
+     * displayed percentage and the verdict behind it share one caliber — the
+     * provider's own. `modelContextLimit` keeps governing whether a request
+     * physically fits (emergency truncation, terminal-floor detection).
+     * Absent = `modelContextLimit` stands in for both (legacy hosts).
+     */
+    modelContextRawLimit?: number;
+    /**
+     * The adapter's per-request output cap, reserved at the end of the window
+     * on every request. When set together with `modelContextRawLimit`, the
+     * nudge's emergency band becomes an ABSOLUTE provider-caliber line:
+     * `tokenCount >= rawLimit - reservation` — the point where the billed
+     * prompt plus one full-size completion would exactly fill the window the
+     * provider enforces. Absent = the pct emergency threshold stands in.
+     */
+    outputReservationTokens?: number;
+    /**
+     * Where the HOST backend's own compaction triggers on this session
+     * (`window.limit` after `hostPressureCeiling` replaced it — the same
+     * number `compaction-basic` computes in `resolveCompactSpec`). When set,
+     * the nudge's emergency line never fires later than a fixed margin below
+     * it: the host folding the session is the expensive outcome the emergency
+     * band exists to prevent, so an emergency decision line past that point
+     * would only ever fire at the same pre-step the host acts on (measured
+     * 2026-12-07: pct×raw landed 464 tokens before the host line — less than
+     * the nudge's own injection cost). Absent = the pct line stands in (no
+     * host backend readable, or the ceiling was not applied).
+     */
+    hostCompactionCeilingTokens?: number;
 }
 export interface CompressibleRange {
     startRef: string;

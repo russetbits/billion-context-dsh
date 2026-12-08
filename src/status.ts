@@ -32,6 +32,7 @@ import { sessionEventsOf } from './session-events.ts'
 import { DEFAULT_TOOL_PARAM_TEXTS } from './prompts.ts'
 
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { hostCeilingOf } from './window.ts'
 import { ToolEnvironment, TextOutput, requireAgent, resolveEffectiveWindow } from './shared.ts'
 import { unwrapEnvelope } from './compress-args.ts'
 
@@ -82,7 +83,13 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
   const surfaceMessages = eventsToCoreMessages(surface, toolNames)
   const tokenCount = resolveTokenCount(agent, surfaceMessages)
   const window = await resolveEffectiveWindow(env, agent)
-  const config = kernelConfigFor({ ...env, modelContextLimit: window.limit })
+  const config = kernelConfigFor({
+    ...env,
+    modelContextLimit: window.limit,
+    modelContextRawLimit: window.rawLimit ?? window.limit,
+    outputReservationTokens: window.outputReserved ?? 0,
+    hostCompactionCeilingTokens: hostCeilingOf(window),
+  })
   // Run the same pipeline the context transform runs, so what acp_status
   // reports matches what the model actually receives. The returned turn.state
   // carries the freshly assigned refs; it is NOT persisted — acp_status is a

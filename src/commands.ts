@@ -10,6 +10,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { guardedRowsInSpan, liveCarrierRejectionNote, protectedRowRejectionNote, resolveEffectiveWindow, type ToolEnvironment } from './shared.ts'
 import { resolveTokenCount } from './nudge.ts'
 import { kernelConfigFor } from './config.ts'
+import { hostCeilingOf } from './window.ts'
 import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
 import {
   parseSettingValue,
@@ -97,7 +98,7 @@ async function statusText(env: ToolEnvironment, agent: Agent): Promise<string> {
   // Nudge arbitration on the SAME inputs the nudge path uses — a read-only
   // diagnostic, so run on a cloned state and never write it back to the store.
   const state = structuredClone(env.store.stateFor(session))
-  const config = kernelConfigFor({ ...env, modelContextLimit: limit })
+  const config = kernelConfigFor({ ...env, modelContextLimit: limit, modelContextRawLimit: window.rawLimit ?? limit, outputReservationTokens: window.outputReserved ?? 0, hostCompactionCeilingTokens: hostCeilingOf(window) })
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount: estimated })
   const nudge = turn.nudge
   if (nudge !== undefined) {
@@ -105,7 +106,12 @@ async function statusText(env: ToolEnvironment, agent: Agent): Promise<string> {
     lines.push(`  nudge: ${label} — ${nudge.reason}`)
     if (!nudge.shouldInject) {
       const maxPct = config.nudge.maxContextLimitPct
-      const toNudge = Math.max(0, Math.round(maxPct * limit - estimated))
+      // The operating line is a fraction of the RAW window (the same denominator
+      // the kernel's `overLimit` now uses). Computing it against the sustainable
+      // budget here printed a countdown that was 0.60 × (300000 − 234000) ≈ 39.6K
+      // tokens short of the real trigger point.
+      const pressureLimit = window.rawLimit ?? limit
+      const toNudge = Math.max(0, Math.round(maxPct * pressureLimit - estimated))
       lines.push(`  next nudge: ~${toNudge.toLocaleString()} tokens to go (usage ${Math.round(nudge.contextUsage * 100)}% → ${Math.round(maxPct * 100)}% line)`)
     }
   }

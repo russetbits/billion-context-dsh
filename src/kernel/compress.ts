@@ -53,6 +53,18 @@ import type {
   StatusReport,
 } from "./types.ts";
 
+/**
+ * Fixed lead the emergency band keeps below the host's own compaction trigger
+ * line (when the engine could read one). Sized to cover the nudge's own
+ * injection cost (~1.5K, measured on the six-row range table) — the
+ * "one step of prompt growth" part is UNMEASURED: a large tool result can
+ * move the prompt more than this in one step, and the emergency would then
+ * fire at the same pre-step the host acts on anyway. Deliberately small —
+ * the emergency band stays a capacity warning, not a policy line; widen it
+ * only with a measurement of real per-step growth.
+ */
+const NUDGE_EMERGENCY_HOST_MARGIN_TOKENS = 4096;
+
 export interface Ports {
   countTokens?: (text: string) => number;
 }
@@ -1502,14 +1514,29 @@ function pendingByTier(
  */
 function decideNudge(input: NudgeInput): NudgeDecision {
   const { config, state, tokenCount, recommendation, countTokens } = input;
-  const limit = config.modelContextLimit;
-  const usage = limit > 0 ? tokenCount / limit : 0;
+  // ONE caliber for pressure: the provider's raw window, not the sustainable
+  // input budget. The host's own compaction line (a policy, not a measurement)
+  // used to shrink this denominator, which printed "58% of the window" beside
+  // a verdict computed at 74% of a smaller number — two calibers in one text.
+  // The provider's window is the only figure the provider bills against, so
+  // usage, the displayed percentage and every band threshold read against it.
+  const rawLimit =
+    config.modelContextRawLimit && config.modelContextRawLimit > 0
+      ? config.modelContextRawLimit
+      : config.modelContextLimit;
+  const usage = rawLimit > 0 ? tokenCount / rawLimit : 0;
+  const reserved = Math.max(0, config.outputReservationTokens ?? 0);
 
+  // The change gate keeps the SUSTAINABLE denominator on purpose: it measures how
+  // much the surface must MOVE before interrupting the model, which has nothing to
+  // do with the provider's ceiling. Re-basing it on the raw window made the
+  // efficient preset 28% blunter (18,720 → 24,000 on a 300K window) as a side
+  // effect nobody asked for.
   const floor =
-    limit > 0
+    config.modelContextLimit > 0
       ? Math.max(
           config.compress.minCompressRange,
-          Math.round(limit * config.nudge.changeFloorPct),
+          Math.round(config.modelContextLimit * config.nudge.changeFloorPct),
         )
       : Math.max(1, config.compress.minCompressRange);
 
@@ -1518,9 +1545,45 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   const changeSince = Math.abs(signedChange);
 
   // Inside the last sliver of the window the next request may be rejected outright,
-  // so the emergency band speaks on EVERY step, movement or not.
-  const emergency = limit > 0 && usage >= config.nudge.emergencyThresholdPct;
-  const overLimit = limit > 0 && usage >= config.nudge.maxContextLimitPct;
+  // so the emergency band speaks on EVERY step, movement or not. Two lines claim that
+  // sliver and the EARLIER one wins:
+  //   - the operator's own configured fraction (`emergencyThresholdPct`), which is a
+  //     deliberate "warn me this early" instruction and must never be silently
+  //     overruled; and
+  //   - the provider's absolute capacity `rawLimit - outputReservationTokens` — the
+  //     exact point where the billed prompt plus one full-size completion fills the
+  //     window the provider enforces.
+  // Taking the minimum keeps both promises. Replacing the fraction with the absolute
+  // line instead postponed the efficient preset's emergency from 60.8% of the raw
+  // window to 94.7% (a 101K silence) — a config knob that no longer decides anything.
+  const emergencyLines: number[] = [];
+  if (rawLimit > 0) {
+    emergencyLines.push(rawLimit * config.nudge.emergencyThresholdPct);
+    if (reserved > 0) emergencyLines.push(rawLimit - reserved);
+    // The host's own trigger line is the expensive outcome this band exists to
+    // preempt: once the host's compaction fires, an English LLM summary round
+    // replaces the model's own cheap fold. A decision line at or past that
+    // point only ever fires at the same pre-step the host acts on (measured
+    // 2026-12-07: pct×raw landed 464 tokens before the host line — less than
+    // the nudge's own injection cost), so cap the emergency line at a fixed
+    // margin BELOW the host ceiling. The margin covers the nudge's injection
+    // (~1.5K) plus one step of prompt growth — nothing more: a larger one
+    // would re-create the emergency-on-a-policy-line blur this caliber change
+    // removed (58% reading as "limit reached"). A ceiling at or above the raw
+    // window means no host line applies on this session — the pct line stands.
+    const hostCeiling = config.hostCompactionCeilingTokens;
+    if (hostCeiling !== undefined && hostCeiling > 0 && hostCeiling < rawLimit) {
+      // The 1024 floor keeps a hand-set (coreOverrides) ceiling from pushing
+      // the margin line to 0, which would pin the emergency band on every step.
+      emergencyLines.push(
+        Math.max(1024, hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS),
+      );
+    }
+  }
+  const emergencyAt =
+    emergencyLines.length > 0 ? Math.min(...emergencyLines) : null;
+  const emergency = emergencyAt !== null && tokenCount >= emergencyAt;
+  const overLimit = rawLimit > 0 && usage >= config.nudge.maxContextLimitPct;
   const ready = emergency || changeSince >= floor;
 
   const rec = recommendation;

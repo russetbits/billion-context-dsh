@@ -943,7 +943,12 @@ export function buildNudge(
   // Pressure tier for this nudge (B-2). `emergency` is the kernel's own override;
   // otherwise hard = at or above the max threshold, soft = anything else that
   // still earned an injection.
-  const limitTokens = env.modelContextLimit ?? 0
+  // The engine-side pressure tier speaks the SAME caliber as the kernel's
+  // over-limit band: a fraction of the provider's raw window. Reading the
+  // sustainable budget here made one nudge carry two percentages (live
+  // 2026-12-07: the text said 58% of the window while this tier marked the
+  // session as already past its 0.60 operating line at 74.1%).
+  const limitTokens = env.modelContextRawLimit ?? env.modelContextLimit ?? 0
   const tier = emergency
     ? 2
     : limitTokens > 0 && tokenCount / limitTokens >= (env.nudgeMaxContextLimitPct ?? 0.7) ? 1 : 0

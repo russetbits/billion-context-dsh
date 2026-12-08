@@ -251,8 +251,15 @@ export function renderNudgeText(
     decision.protectedRanges ?? [],
   );
   const blockMapStr = formatBlockMap(decision.activeBlockSpans ?? []);
-  const isEmergency =
-    !!decision.breakdown?.emergencyOverride || !!decision.breakdown?.overLimit;
+  // ONLY a real emergency may say "Context limit reached". `overLimit`
+  // (usage past `maxContextLimitPct`) is an OPERATING line, not the provider's
+  // capacity: on the efficient preset it sat at 60% of the raw window, so
+  // reusing the overflow copy there printed "58% of the 300000t window" beside
+  // "Context limit reached — compress now" and the two figures flatly
+  // contradicted each other (live 2026-12-07). The operating line still rides
+  // `breakdown.overLimit` and the decision reason for diagnostics; it never
+  // claims the window is exhausted.
+  const isEmergency = !!decision.breakdown?.emergencyOverride;
 
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;

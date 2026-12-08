@@ -16,7 +16,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 
 import { foldPricingFor, kernelConfigFor } from './config.ts'
 import { resolveTokenCount } from './nudge.ts'
-import { routeFor } from './window.ts'
+import { hostCeilingOf, routeFor } from './window.ts'
 import { AlreadyCompressedRangeError, blockRefForSummarySeq, belowSurfaceFloor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, compactionIdsOfKernelBlocks, guardedSurfaceSeqsOf, isExactSurfaceSpan, rebuildBlockLedger, resolveSurfaceRange, runCompactionTransaction, liveCheckpointCarriersInSpan, shadowedSeqsOf, stripOrphanedSurfaceToolMessages, openToolCallIds, workingSetTokensInSpan, foldSpanPricing, foldBatchSnapshot, foldBatchCost, reinjectAllowanceOf, reinjectAllowanceOfHost, surfaceTokens, type ResolvedSurfaceRange } from './region.ts'
 import { allLogMessages, eventsToCoreMessages, surfaceEventsOf, withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from './messages.ts'
 import { shadowedTokensViaMeter } from './host-tokens.ts'
@@ -167,7 +167,13 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session))
   const tokenCount = resolveTokenCount(agent, surfaceMessages)
   const window = await resolveEffectiveWindow(env, agent)
-  const config = kernelConfigFor({ ...env, modelContextLimit: window.limit })
+  const config = kernelConfigFor({
+    ...env,
+    modelContextLimit: window.limit,
+    modelContextRawLimit: window.rawLimit ?? window.limit,
+    outputReservationTokens: window.outputReserved ?? 0,
+    hostCompactionCeilingTokens: hostCeilingOf(window),
+  })
 
   // Assign refs / advance state exactly like a turn would.
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount })
