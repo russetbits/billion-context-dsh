@@ -279,6 +279,7 @@ export function setCalibrationRoute(session: Session, routeKey: string): void {
   // a fold's real bill belongs to the provider, so samples from the previous route must not
   // calibrate this one's column.
   lastFoldBill.delete(session)
+  supersededFoldBill.delete(session)
   pendingFoldQuote.delete(session)
 }
 
@@ -312,10 +313,23 @@ const pendingFoldQuote = new WeakMap<Session, PendingFoldQuote>()
 
 export type FoldBill = { quote: number; billed: number; cached: number; prompt: number }
 const lastFoldBill = new WeakMap<Session, FoldBill>()
+/**
+ * A full-miss sample (cached === 0) describes the surface AS IT WAS when that bill
+ * was paid. The next fold REWRITES that surface, so the sample stops describing what
+ * a new reader needs and becomes an easy false prior — a live session (2026-12-08)
+ * read a stale "NOTHING reused" line as a coin-flip warning about ITS OWN fold and
+ * wrote a wrong prediction branch for it. Such samples are flagged here and the
+ * shared phrase demotes them to history.
+ */
+const supersededFoldBill = new WeakMap<Session, boolean>()
 
 /** Stamp the quote of a fold that just landed, dated by the newest seq on the session. */
 export function recordPendingFoldQuote(session: Session, quote: number): void {
   if (quote <= 0) return
+  // The fold about to be quoted rewrites the surface the previous bill described.
+  // A full-miss sample must not ride into the new result line as a live warning.
+  const previous = lastFoldBill.get(session)
+  if (previous !== undefined && previous.cached === 0) supersededFoldBill.set(session, true)
   pendingFoldQuote.set(session, { quote, foldSeq: lastRecordedSeq(session) })
 }
 
@@ -394,6 +408,7 @@ export function recordFoldOutcome(session: Session, billedSeq: number, breakdown
   const pending = pendingFoldQuote.get(session)
   if (pending === undefined || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return
   pendingFoldQuote.delete(session)
+  supersededFoldBill.delete(session)
   lastFoldBill.set(session, { quote: pending.quote, billed: breakdown.uncached, cached: breakdown.cached, prompt: breakdown.prompt })
 }
 
@@ -409,10 +424,14 @@ export function foldBillPhrase(session: Session): string {
   const bill = lastFoldBill.get(session)
   if (bill === undefined) return ''
   const shown = (n: number) => n.toLocaleString('en-US')
-  return ` The previous fold was quoted ~${shown(bill.quote)}t and its next request billed ~${shown(bill.billed)}t`
-    + (bill.cached === 0
-      ? ` with NOTHING reused — that request re-read its whole prompt, so its bill is not the fold's.`
-      : ` (its request reused ~${shown(bill.cached)}t).`)
+  const superseded = supersededFoldBill.get(session) === true
+  const head = superseded ? 'An earlier fold' : 'The previous fold'
+  const tail = bill.cached === 0
+    ? (superseded
+      ? ` with NOTHING reused — historical note only: that bill described the surface BEFORE the fold quoted below (it re-read its whole prompt, likely a changed request head), so it does not predict this fold's price.`
+      : ` with NOTHING reused — that request re-read its whole prompt, so its bill is not the fold's.`)
+    : ` (its request reused ~${shown(bill.cached)}t).`
+  return ` ${head} was quoted ~${shown(bill.quote)}t and its next request billed ~${shown(bill.billed)}t${tail}`
 }
 
 /**
