@@ -90,3 +90,33 @@ test('RAW-W5: no call site flattens an undisclosed reservation into 0 silently',
   const src = readFileSync(new URL('src/index.ts', repo), 'utf8')
   assert.match(src, /window\.outputReserved \?\? 0/)
 })
+
+test('RAW-W6: the degenerate-ceiling branch carries NO caliber fields at all', () => {
+  // A ceiling below 10% of the raw window is BROKEN CONFIG, not an earlier
+  // warning — applyHostCeiling ignores it, and the branch must neither apply
+  // it as the limit nor leak it to the kernel as a decision line (the kernel
+  // runs its own degeneracy test, RAW-8; this pins the WIRING side).
+  const src = readFileSync(new URL('src/index.ts', repo), 'utf8')
+  const at = src.indexOf('is below 10% of the window')
+  assert.ok(at >= 0, 'the below-10% warn branch must exist')
+  // The warn TEMPLATE names headroomTokens, so judge only the CODE the branch
+  // returns: everything from the closing of the warn call to the branch's
+  // closing brace.
+  const returns = src.slice(src.indexOf(')', src.indexOf('set modelContextLimit', at)), src.indexOf('}', at))
+  assert.match(returns, /return window/)
+  assert.doesNotMatch(
+    returns,
+    /hostCeilingComputed|hostHeadroom:|modelContextRawLimit|outputReserved/,
+    'the below-10% branch returns the window untouched — no caliber field may leak',
+  )
+})
+
+test('RAW-W7: the below-10% branch keeps the whole window unchanged', () => {
+  // The ignored ceiling must not rebase rawLimit/outputReserved either — a
+  // half-applied window (raw from one branch, limit from another) would be a
+  // third caliber.
+  const src = readFileSync(new URL('src/index.ts', repo), 'utf8')
+  const at = src.indexOf('is below 10% of the window')
+  const returns = src.slice(src.indexOf(')', src.indexOf('set modelContextLimit', at)), src.indexOf('}', at))
+  assert.doesNotMatch(returns, /rawLimit:|limit:|outputReserved:/)
+})

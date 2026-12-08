@@ -43,6 +43,7 @@ import {
   type CondensePick,
   type ToolEnvironment,
 } from '../src/tools.ts'
+import { condenseNoteBudget } from '../src/condense-elect.ts'
 import { foldPlanOf } from '../src/nudge.ts'
 import { billedRatioOf } from '../src/usage.ts'
 import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
@@ -313,6 +314,49 @@ test('BP-5 (review Major 4): an over-threshold pick SPLITS and the result line r
   // Fold path (no carrier in this fixture): batch1Distills is false, so the result line must
   // NOT claim a distillation — the 877f61cd "distilled 0 blocks" contradiction cannot appear.
   assert.doesNotMatch(text, /distilled \d+ blocks/, 'a carrier-free batch 1 never prints the distill line: ' + text)
+  // GAP-2 (rv-tests): the split re-price is a NUMBER with an identity, not just prose.
+  // batch1FoldCost = S_start − folded + note(T1) + reinject; the pick-level foldCost
+  // already prices the note back in, so the split carries the note DELTA too
+  // (src/condense-apply.ts: pick.foldCostTokens + max(0, pick.tokens−submitted)
+  // − max(0, pick.noteTokens−submittedNoteBudget)). Assert the printed figure equals
+  // the pick's foldCost MINUS the tokens batch 1 does NOT submit, adjusted by the
+  // note delta — recomputed here from the pick the test elected, not copied from src.
+  const pick2 = pick as { tokens: number; noteTokens: number; foldCostTokens: number }
+  // Anchor on the CONDENSE line (the split re-price lives there); a split call also
+  // carries per-block/plain re-prefill rows that quote OTHER spans' prices.
+  const condenseLine = text.match(/condense folds ~[\d,]+t[\s\S]*?re-prefills ~([\d,]+)t once/)
+  assert.ok(condenseLine, 'the condense line prints a re-prefill figure: ' + text)
+  const printed = Number(condenseLine![1]!.replace(/,/g, ''))
+  // Batch 1 = the FIRST spans up to the split; recompute its submitted tokens from
+  // the advisory's own batch-1 seq range so the arithmetic is independent of the
+  // apply-side internals.
+  const b1 = text.match(/submitted batch 1 \(seqs (\d+)\.\.(\d+), ~(\d+)t\)/)
+  assert.ok(b1, 'the advisory carries the batch-1 token figure: ' + text)
+  const submitted = Number(b1![3]!.replace(/,/g, ''))
+  // The apply side splits at CONDENSE_BATCH_SPLIT_TOKENS boundaries recomputed from
+  // the REAL spans it submits, not from the advisory figure — derive batch 1 from the
+  // pick's own spans (all spans whose seq range lies inside the advisory's batch-1
+  // range) so the arithmetic uses the same numbers the implementation used.
+  const b1Start = Number(b1![1]!), b1End = Number(b1![2]!)
+  const batch1Spans = pick.spans.filter((sp: { start: number; end: number }) => sp.start >= b1Start && sp.end <= b1End)
+  assert.ok(batch1Spans.length > 0, 'the pick has spans inside the submitted batch: ' + JSON.stringify(pick.spans))
+  const submittedReal = batch1Spans.reduce((sum: number, sp: { tokens: number }) => sum + sp.tokens, 0)
+  // submittedNoteBudget is exactly condenseNoteBudget(submitted) — the apply
+  // side recomputes the budget from the submitted tokens with the same function
+  // (src/condense-apply.ts), so recomputing it here is the SAME arithmetic, not
+  // a copy of the answer.
+
+
+  const noteDelta = Math.max(0, pick2.noteTokens - condenseNoteBudget(submittedReal))
+
+  const localExpected = pick2.foldCostTokens + Math.max(0, pick2.tokens - submittedReal) - noteDelta
+  // The printed figure is in the session's billed caliber; the pick arithmetic is
+  // local (BP-2's caliber note applies here too).
+  const expected = Math.round(localExpected * billedRatioOf(session))
+  assert.ok(
+    Math.abs(printed - expected) <= Math.max(64, expected * 0.02),
+    `the split re-price must match the pick arithmetic: printed ${printed} vs expected ~${expected} (local ${localExpected}, pick ${pick2.foldCostTokens}t, submitted ${submitted}t)`,
+  )
   // COVERAGE NOTE (BUG-4 <MIN remaining branch): this fixture's remaining batches are all
   // ≥MIN, so the "cannot be folded on its own" advisory is NOT exercised here. That branch
   // needs a ≈80K carrier main + a sub-MIN single tail (the T11 timeline shape) — the no-carrier
