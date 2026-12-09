@@ -41,9 +41,13 @@
 
 ## 继承
 
-所有下游消费者都已经把 `window.limit` 当 `modelContextLimit` 接收（nudge
-分层经 `agent/pre-step`、`compress` / `acp_status` 的 kernel 配置、truncate、
-growth）——在缝合处扣减一次，所有站点一次性修正，无需逐点改动。
+下游消费者分两类接收，都在 `kernelConfigFor`（`src/config.ts`）一处装配：
+`compress` / `acp_status` 的 kernel 配置、truncate、growth 把 `window.limit`
+（可持续预算）当 `modelContextLimit` 收；**nudge 的压力口径另走
+`modelContextRawLimit`（= `window.rawLimit`）**——百分比、`overLimit` 与
+band 阈值都必须对提供商计费的原始窗口，否则「58% of the window」会和按更小
+分母算出的判定并列在同一段文字里，形成两套口径（2026-12-07 实测）。
+扣减仍只在缝合处做一次。
 
 ## 验证
 

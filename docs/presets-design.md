@@ -28,9 +28,9 @@
 
 ## 3. 五档取值
 
-三列均为上下文窗口的占比（fraction），满足内核不变量 `min ≤ max ≤ emergency`。**注意内核自身对反向窗口只 `console.warn`、并不拒绝**（`validateConfig` 在每轮 `processTurn` 里推警告串，`dist/index.js:377-385` / `:1331-1333`），所以「preset + 一个显式覆盖」完全可能合成一个反向窗口——这道校验由引擎在 `resolveAcpConfig` 里补上并在构造期抛错（见 §4）。
+三列均为 **raw window（提供商计费的原始窗口）** 的占比（fraction），满足内核不变量 `min ≤ max ≤ emergency`。**注意内核自身对反向窗口只 `console.warn`、并不拒绝**（`validateConfig` 在每轮 `processTurn` 里推警告串，`dist/index.js:377-385` / `:1331-1333`），所以「preset + 一个显式覆盖」完全可能合成一个反向窗口——这道校验由引擎在 `resolveAcpConfig` 里补上并在构造期抛错（见 §4）。
 
-五档构成单调谱系：越靠下，`max` / `emergency` 越小 = 越早提醒压缩。**真正驱动触发的是 `max`**（内核 `overLimit = usage ≥ maxContextLimitPct`，`emergency` 只在超过后做标签升级并把每轮上限从 1 提到 3）；**与宿主 compaction-basic 的 80% 自动压缩线赛跑的也只有 `max`**——`preserve` / `relaxed` 的 emergency（0.93 / 0.90）高于宿主这条线，宿主先压缩时根本不会到达，它们只是「宿主没动手时」的兜底标签。另外 `min` 在当前内核里被 `validateConfig` 读取，**不影响运行时决策**（同 `src/index.ts` 里 `nudgeMinContextLimitPct` 的说明）。
+五档构成单调谱系：越靠下，`max` / `emergency` 越小 = 越早提醒压缩。两个阈值分工不同：**`max` 只决定标签**（内核 `overLimit = usage ≥ maxContextLimitPct`，渲染成 OVER-LIMIT 档），**它不产生任何可见警告**——策略线冒充物理线正是 2026-12-07 那个 bug；**只有 `emergency` 会渲染 `⚠️ Context limit reached`**，它的触发线取三条里**最早**的一条：配置的 `emergency × raw`、提供商绝对线（`raw − 输出预留`，预留已披露时）、以及宿主 compaction-basic 触发线减固定 margin（4096t）。因此 emergency 总是赶在宿主动手之前——`preserve` / `relaxed` 的 0.93 / 0.90 不再「高于宿主线所以永远到不了」：宿主线那条候选会先把实际触发线拉到宿主之前。另外 `min` 在当前内核里被 `validateConfig` 读取，**不影响运行时决策**（同 `src/index.ts` 里 `nudgeMinContextLimitPct` 的说明）。
 
 | `preset` | min | max | emergency | 定位 |
 |---|---|---|---|---|

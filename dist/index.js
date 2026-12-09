@@ -1632,6 +1632,7 @@ function runPipeline(nodes, initial, ctx) {
 }
 
 // src/kernel/compress.ts
+var NUDGE_EMERGENCY_HOST_MARGIN_TOKENS = 4096;
 function rangeError(spec, message) {
   return `range ${spec.startRef}..${spec.endRef}: ${message}`;
 }
@@ -2551,17 +2552,33 @@ function pendingByTier(state, recommendation, countTokens, minCompressRange) {
 }
 function decideNudge(input) {
   const { config, state, tokenCount, recommendation, countTokens } = input;
-  const limit = config.modelContextLimit;
-  const usage = limit > 0 ? tokenCount / limit : 0;
-  const floor = limit > 0 ? Math.max(
+  const rawLimit = config.modelContextRawLimit && config.modelContextRawLimit > 0 ? config.modelContextRawLimit : config.modelContextLimit;
+  const usage = rawLimit > 0 ? tokenCount / rawLimit : 0;
+  const reserved = Math.max(0, config.outputReservationTokens ?? 0);
+  const floor = config.modelContextLimit > 0 ? Math.max(
     config.compress.minCompressRange,
-    Math.round(limit * config.nudge.changeFloorPct)
+    Math.round(config.modelContextLimit * config.nudge.changeFloorPct)
   ) : Math.max(1, config.compress.minCompressRange);
   const record = state.nudge.lastNudgeShownTokens;
   const signedChange = record > 0 ? tokenCount - record : tokenCount;
   const changeSince = Math.abs(signedChange);
-  const emergency = limit > 0 && usage >= config.nudge.emergencyThresholdPct;
-  const overLimit = limit > 0 && usage >= config.nudge.maxContextLimitPct;
+  const emergencyLines = [];
+  if (rawLimit > 0) {
+    emergencyLines.push(rawLimit * config.nudge.emergencyThresholdPct);
+    const hostCeiling = config.hostCompactionCeilingTokens;
+    const degenerateLine = Math.max(1024, Math.floor(rawLimit * 0.1));
+    if (reserved > 0 && rawLimit - reserved >= degenerateLine) {
+      emergencyLines.push(rawLimit - reserved);
+    }
+    if (hostCeiling !== void 0 && hostCeiling > 0 && hostCeiling >= degenerateLine) {
+      emergencyLines.push(
+        Math.max(degenerateLine, hostCeiling - NUDGE_EMERGENCY_HOST_MARGIN_TOKENS)
+      );
+    }
+  }
+  const emergencyAt = emergencyLines.length > 0 ? Math.min(...emergencyLines) : null;
+  const emergency = emergencyAt !== null && tokenCount >= emergencyAt;
+  const overLimit = rawLimit > 0 && usage >= config.nudge.maxContextLimitPct;
   const ready = emergency || changeSince >= floor;
   const rec = recommendation;
   const tiers = pendingByTier(
@@ -2965,7 +2982,7 @@ function renderNudgeText(decision, prompts = defaultPrompts, sections = {}) {
     decision.protectedRanges ?? []
   );
   const blockMapStr = formatBlockMap(decision.activeBlockSpans ?? []);
-  const isEmergency = !!decision.breakdown?.emergencyOverride || !!decision.breakdown?.overLimit;
+  const isEmergency = !!decision.breakdown?.emergencyOverride;
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;
     const targets = decision.tierTargetBlocks ?? [];
@@ -6200,7 +6217,11 @@ function kernelConfigFor(input) {
   if (input.nudgeChangeFloorPct !== void 0) nudgePatch.changeFloorPct = input.nudgeChangeFloorPct;
   if (input.nudgeMaxContextLimitPct !== void 0) nudgePatch.maxContextLimitPct = input.nudgeMaxContextLimitPct;
   if (input.nudgeEmergencyThresholdPct !== void 0) nudgePatch.emergencyThresholdPct = input.nudgeEmergencyThresholdPct;
-  const overrides = { ...input.coreOverrides };
+  const overrides = {};
+  if (input.modelContextRawLimit !== void 0) overrides.modelContextRawLimit = input.modelContextRawLimit;
+  if (input.outputReservationTokens !== void 0) overrides.outputReservationTokens = input.outputReservationTokens;
+  if (input.hostCompactionCeilingTokens !== void 0) overrides.hostCompactionCeilingTokens = input.hostCompactionCeilingTokens;
+  Object.assign(overrides, input.coreOverrides ?? {});
   if (Object.keys(nudgePatch).length > 0 || input.coreOverrides?.nudge) {
     overrides.nudge = {
       ...defaultConfig(input.modelContextLimit).nudge,
@@ -6303,6 +6324,7 @@ function setCalibrationRoute(session, routeKey) {
   surfaceAtPrevStep.delete(session);
   lastPaired.delete(session);
   lastFoldBill.delete(session);
+  supersededFoldBill.delete(session);
   pendingFoldQuote.delete(session);
 }
 function recordRequestPair(session, billed, surface) {
@@ -6316,8 +6338,11 @@ function pairedInflation(session) {
 }
 var pendingFoldQuote = /* @__PURE__ */ new WeakMap();
 var lastFoldBill = /* @__PURE__ */ new WeakMap();
+var supersededFoldBill = /* @__PURE__ */ new WeakMap();
 function recordPendingFoldQuote(session, quote) {
   if (quote <= 0) return;
+  const previous = lastFoldBill.get(session);
+  if (previous !== void 0 && previous.cached === 0) supersededFoldBill.set(session, true);
   pendingFoldQuote.set(session, { quote, foldSeq: lastRecordedSeq(session) });
 }
 function lastRequestBreakdown(session) {
@@ -6351,13 +6376,17 @@ function recordFoldOutcome(session, billedSeq, breakdown) {
   const pending = pendingFoldQuote.get(session);
   if (pending === void 0 || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return;
   pendingFoldQuote.delete(session);
+  supersededFoldBill.delete(session);
   lastFoldBill.set(session, { quote: pending.quote, billed: breakdown.uncached, cached: breakdown.cached, prompt: breakdown.prompt });
 }
 function foldBillPhrase(session) {
   const bill = lastFoldBill.get(session);
   if (bill === void 0) return "";
   const shown = (n) => n.toLocaleString("en-US");
-  return ` The previous fold was quoted ~${shown(bill.quote)}t and its next request billed ~${shown(bill.billed)}t` + (bill.cached === 0 ? ` with NOTHING reused \u2014 that request re-read its whole prompt, so its bill is not the fold's.` : ` (its request reused ~${shown(bill.cached)}t).`);
+  const superseded = supersededFoldBill.get(session) === true;
+  const head = superseded ? "An earlier fold" : "The previous fold";
+  const tail = bill.cached === 0 ? superseded ? ` with NOTHING reused \u2014 historical note only: that bill described the surface BEFORE the fold quoted below (it re-read its whole prompt, likely a changed request head), so it does not predict this fold's price.` : ` with NOTHING reused \u2014 that request re-read its whole prompt, so its bill is not the fold's.` : ` (its request reused ~${shown(bill.cached)}t).`;
+  return ` ${head} was quoted ~${shown(bill.quote)}t and its next request billed ~${shown(bill.billed)}t${tail}`;
 }
 function lastFoldBillOf(session) {
   return lastFoldBill.get(session);
@@ -6802,7 +6831,7 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
   );
   const emergency = nudge.breakdown?.emergencyOverride === 1;
   const turnNumber = findOpenTurn(sessionEventsOf(session)) ?? 0;
-  const limitTokens = env.modelContextLimit ?? 0;
+  const limitTokens = env.modelContextRawLimit ?? env.modelContextLimit ?? 0;
   const tier = emergency ? 2 : limitTokens > 0 && tokenCount / limitTokens >= (env.nudgeMaxContextLimitPct ?? 0.7) ? 1 : 0;
   if (!emergency) {
     const gate = lastNudgeTurn.get(session.id);
@@ -7016,6 +7045,9 @@ function renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts
 
 // src/window.ts
 var DEFAULT_CONTEXT_WINDOW = 128e3;
+function hostCeilingOf(window) {
+  return window.hostCeilingComputed ?? (window.hostHeadroom === void 0 ? void 0 : window.limit);
+}
 function windowSourceLabel(window) {
   if (window.source === "explicit") return "configured";
   if (window.source === "projection") {
@@ -7800,6 +7832,13 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
     if (from === void 0 || to === void 0 || to < from) return 0;
     return reinjectWithin(session, from, to);
   };
+  const foldCostFromStart = (startSeq, foldedTokens, noteTokens2, reinjectTokens2) => {
+    const startIndex = indexOfSeq.get(startSeq);
+    if (startIndex === void 0) return Number.POSITIVE_INFINITY;
+    const start = suffix[startIndex];
+    if (start === void 0) return Number.POSITIVE_INFINITY;
+    return Math.max(0, start - foldedTokens + noteTokens2) + reinjectTokens2;
+  };
   const gatesOf = (tokens, keptTokens) => ({
     // Two capacity conditions in one gate: the stretch must be able to CARRY a handoff
     // note at all (the stored-weight cap would reject a smaller one at write time), and
@@ -7835,7 +7874,7 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
       const keptTokens = Math.max(0, surfaceTotal - tokens + reinjectTokens2 + noteTokens2);
       const startIndex = indexOfSeq.get(head.start) ?? head.index;
       const endIndex = indexOfSeq.get(tail.end) ?? tail.index;
-      const foldCostTokens2 = (suffix[endIndex + 1] ?? 0) + reinjectTokens2;
+      const foldCostTokens2 = foldCostFromStart(head.start, tokens, noteTokens2, reinjectTokens2);
       const gates2 = gatesOf(tokens, keptTokens);
       geometries.push({
         startSeq: head.start,
@@ -7877,7 +7916,7 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
       const reinjectTokens2 = reinjectWithin(session, from, to);
       const keptTokens = Math.max(0, surfaceTotal - tokens + reinjectTokens2 + noteTokens2);
       const workingSet2 = workingSetAfter(from, to);
-      const foldCostTokens2 = (suffix[to + 1] ?? 0) + reinjectTokens2;
+      const foldCostTokens2 = foldCostFromStart(resolved.start, tokens, noteTokens2, reinjectTokens2);
       const gates2 = gatesOf(tokens, keptTokens);
       if (failedOf(gates2).length > 0) continue;
       if (best !== void 0 && tokens <= best.tokens) continue;
@@ -7918,8 +7957,7 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
       const reinjectTokens2 = reinjectOf(spans2[0].start, endSeq);
       const keptTokens = Math.max(0, surfaceTotal - folded2 + reinjectTokens2 + noteTokens2);
       const workingSet2 = workingSetAfterSpans(spans2);
-      const costStartIndex = indexOfSeq.get(spans2[0].start);
-      const foldCostTokens2 = costStartIndex === void 0 ? 0 : Math.max(0, (suffix[costStartIndex] ?? 0) - folded2 + noteTokens2) + reinjectTokens2;
+      const foldCostTokens2 = foldCostFromStart(spans2[0].start, folded2, noteTokens2, reinjectTokens2);
       candidates.push({
         geometry: {
           startSeq: spans2[0].start,
@@ -7984,7 +8022,7 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
     const workingSet2 = workingSetAfterSpans(spans2);
     const firstStartIndex2 = indexOfSeq.get(spans2[0].start);
     if (firstStartIndex2 === void 0) return void 0;
-    const foldCostTokens2 = Math.max(0, (suffix[firstStartIndex2] ?? 0) - folded2) + batchReinject;
+    const foldCostTokens2 = foldCostFromStart(spans2[0].start, folded2, noteTokens2, batchReinject);
     return {
       geometry: {
         startSeq: spans2[0].start,
@@ -8124,7 +8162,7 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
   const kept = Math.max(0, surfaceTotal - folded + reinjectTokens + noteTokens);
   const workingSet = workingSetAfterSpans(spans);
   const firstStartIndex = indexOfSeq.get(spans[0].start);
-  const foldCostTokens = firstStartIndex === void 0 ? chosen.foldCostTokens : Math.max(0, (suffix[firstStartIndex] ?? 0) - folded) + reinjectTokens;
+  const foldCostTokens = firstStartIndex === void 0 ? chosen.foldCostTokens : foldCostFromStart(spans[0].start, folded, noteTokens, reinjectTokens);
   const gates = gatesOf(folded, kept);
   return {
     spans,
@@ -8207,7 +8245,13 @@ async function handleCompress(env, args, exec) {
   const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session));
   const tokenCount = resolveTokenCount(agent, surfaceMessages);
   const window = await resolveEffectiveWindow(env, agent);
-  const config = kernelConfigFor({ ...env, modelContextLimit: window.limit });
+  const config = kernelConfigFor({
+    ...env,
+    modelContextLimit: window.limit,
+    modelContextRawLimit: window.rawLimit ?? window.limit,
+    outputReservationTokens: window.outputReserved ?? 0,
+    hostCompactionCeilingTokens: hostCeilingOf(window)
+  });
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount });
   env.store.set(session, turn.state);
   const byRaw = turn.state.messageRefs.byRaw;
@@ -8310,7 +8354,7 @@ async function handleCompress(env, args, exec) {
         let removedReal = 0;
         for (const span of spansToSubmit) removedReal += workingSetTokensInSpan(session, span.start, span.end);
         const submittedWorking = Math.max(0, pick.workingSetTotal - removedReal);
-        const batch1FoldCost = pick.foldCostTokens + Math.max(0, pick.tokens - submittedTokens);
+        const batch1FoldCost = pick.foldCostTokens + Math.max(0, pick.tokens - submittedTokens) - Math.max(0, pick.noteTokens - submittedNoteBudget);
         const payback = submittedTokens > 0 ? batch1FoldCost / submittedTokens : Number.POSITIVE_INFINITY;
         const batch1Distills = spansToSubmit.some((span) => span.endBlock !== null || span.carriers.length > 0);
         condensePick = {
@@ -8746,7 +8790,7 @@ async function handleCompress(env, args, exec) {
     const adjusted = start !== range.startSeq || end !== range.endSeq;
     const tierLabel2 = `, tier ${tier}`;
     const readingsLabel = range.verifiedReadings !== void 0 && range.verifiedReadings.length > 0 ? `, verified: ${range.verifiedReadings.join("; ")}` : "";
-    const foldCostLabel = foldCost > 0 ? `, re-prefills ~${billed(foldCost)}t once (everything from seq ${start} onward)` : "";
+    const foldCostLabel = foldCost > 0 && Number.isFinite(foldCost) ? `, re-prefills ~${billed(foldCost)}t once (everything from seq ${start} onward)` : "";
     const note = range.recovered === true ? ` (seqs ${range.startSeq}..${range.endSeq} were already shadowed \u2014 compressed the live remainder ${start}..${end})` : adjusted ? ` (adjusted from ${range.startSeq}..${range.endSeq} to balanced edges)` : "";
     const summaryCost = defaultCountTokens(summaryText);
     const summaryLabel = summaryCost > 0 ? `, summary ~${billed(summaryCost)}t resident` : "";
@@ -8782,6 +8826,7 @@ async function handleCompress(env, args, exec) {
     const firstSpan = condensePick.spans[0];
     const lastSpan = condensePick.spans[condensePick.spans.length - 1];
     const foldCost = condensePick.foldCostTokens;
+    const foldPrice = Number.isFinite(foldCost) ? `~${billed(foldCost)}t` : "an unknown price";
     recordPendingFoldQuote(session, foldCost);
     const reinjectCopy = condensePick.reinjectTokens > 0 ? ` (incl. ~${billed(condensePick.reinjectTokens)}t the host re-injects after the fold \u2014 instruction baseline and/or skill catalog, so that part is NOT a saving)` : "";
     if (condensePick.kind === "distill") {
@@ -8789,11 +8834,11 @@ async function handleCompress(env, args, exec) {
       const pureGapTokens = condensePick.spans.filter((span) => span.endBlock === null).reduce((sum, span) => sum + span.tokens, 0);
       const gapCopy = pureGapTokens === 0 ? "" : pureGapTokens < MIN_CONDENSE_SPAN_TOKENS ? `the same call also folded ~${billed(pureGapTokens)}t of gap prose that was under the ~${billed(MIN_CONDENSE_SPAN_TOKENS)}t a normal fold needs` : `the same call also folded ~${billed(pureGapTokens)}t of adjacent gap prose alongside the distill`;
       const gapClause = gapCopy === "" ? "" : `; ${gapCopy}`;
-      return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 \u2014 the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ~${billed(foldCost)}t${reinjectCopy}${gapClause}. Figures in ${caliber}.`;
+      return `  distilled ${condensePick.distilledBlocks} blocks into 1 across seqs ${firstSpan.start}..${lastSpan.end} (tier 2 \u2014 the originals left the visible surface but stay recall-readable: recall({ blockId: "${lands}" }) still pages the full original messages, the log keeps the bytes), one re-prefill of ${foldPrice}${reinjectCopy}${gapClause}. Figures in ${caliber}.`;
     }
     const digest = condensePick.carrierCount > 0 ? `, distilling ${condensePick.carrierCount} block(s)` : "";
     const paybackCopy = foldCost === 0 ? "costs nothing to rewrite (nothing sits after the rewrite point)" : `pays back in ${formatPayback(foldCost, netSaving)} at that bound`;
-    return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? " in " + condensePick.spans.length + " ranges" : ""})${digest}, re-prefills ~${billed(foldCost)}t once${reinjectCopy} \u2014 an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session)}${// Same correction as the plain path: the row the model read was priced at
+    return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? " in " + condensePick.spans.length + " ranges" : ""})${digest}, re-prefills ${foldPrice} once${reinjectCopy} \u2014 an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session)}${// Same correction as the plain path: the row the model read was priced at
     // turn start, the fold pays against the surface as it is now.
     quoteStalenessNote(quoteForFold(session, firstSpan.start, lastSpan.end), billed(foldCost), billed) ?? ""}
   Batching spans into ONE call pays a single re-prefill, measured from the EARLIEST rewrite point of that batch; splitting them across calls pays one re-prefill each, so batch only what you would fold anyway.`;
@@ -9089,7 +9134,13 @@ async function handleStatus(env, rawArgs, exec) {
   const surfaceMessages = eventsToCoreMessages(surface, toolNames);
   const tokenCount = resolveTokenCount(agent, surfaceMessages);
   const window = await resolveEffectiveWindow(env, agent);
-  const config = kernelConfigFor({ ...env, modelContextLimit: window.limit });
+  const config = kernelConfigFor({
+    ...env,
+    modelContextLimit: window.limit,
+    modelContextRawLimit: window.rawLimit ?? window.limit,
+    outputReservationTokens: window.outputReserved ?? 0,
+    hostCompactionCeilingTokens: hostCeilingOf(window)
+  });
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount });
   const statusMessages = eventsToCoreMessages(
     surface.filter((event) => isCheckpointNode(event) === false),
@@ -9543,7 +9594,7 @@ async function statusText(env, agent) {
     lines.push(`  \u26A0 window auto-detection failed \u2014 using the ${limit} fallback (change modelContextLimit or autoModelContextLimit via /acp-prune config \u2014 or restart \u2014 to re-probe)`);
   }
   const state = structuredClone(env.store.stateFor(session));
-  const config = kernelConfigFor({ ...env, modelContextLimit: limit });
+  const config = kernelConfigFor({ ...env, modelContextLimit: limit, modelContextRawLimit: window.rawLimit ?? limit, outputReservationTokens: window.outputReserved ?? 0, hostCompactionCeilingTokens: hostCeilingOf(window) });
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount: estimated });
   const nudge = turn.nudge;
   if (nudge !== void 0) {
@@ -9551,7 +9602,8 @@ async function statusText(env, agent) {
     lines.push(`  nudge: ${label} \u2014 ${nudge.reason}`);
     if (!nudge.shouldInject) {
       const maxPct = config.nudge.maxContextLimitPct;
-      const toNudge = Math.max(0, Math.round(maxPct * limit - estimated));
+      const pressureLimit = window.rawLimit ?? limit;
+      const toNudge = Math.max(0, Math.round(maxPct * pressureLimit - estimated));
       lines.push(`  next nudge: ~${toNudge.toLocaleString()} tokens to go (usage ${Math.round(nudge.contextUsage * 100)}% \u2192 ${Math.round(maxPct * 100)}% line)`);
     }
   }
@@ -10528,9 +10580,16 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
           {
             ...env,
             modelContextLimit: window.limit,
-            // The nudge prints BOTH denominators: the raw window (the host UI's
-            // caliber) and this ceiling (what every decision here measures
-            // against). Only the second one decides who folds the session.
+            // ONE caliber for the figure and the verdict behind it: the provider's
+            // raw window. `modelContextLimit` is the SUSTAINABLE input budget (raw
+            // minus the output reservation, then capped at the host's trigger line)
+            // and still bounds what physically fits a request; it is no longer the
+            // denominator the nudge measures pressure against, because printing
+            // "58% of the window" beside a verdict computed at 74% of a smaller
+            // number is two calibers in one text (live 2026-12-07).
+            modelContextRawLimit: window.rawLimit ?? window.limit,
+            outputReservationTokens: window.outputReserved ?? 0,
+            hostCompactionCeilingTokens: hostCeilingOf(window),
             hostPressure: hostPressureFacts(window) ?? void 0,
             // Consumed here, not inside buildNudge: the note rides the nudge this
             // step injects, and a step without a nudge must not silently spend it.
@@ -10740,13 +10799,17 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
    * probe failures cached too) and finally to DEFAULT_CONTEXT_WINDOW when
    * auto-detection is disabled or unavailable. On the auto-detected paths the
    * adapter's per-request output cap is then SUBTRACTED from the window
-   * (applyReservation): every downstream usage computation must run against
-   * the SUSTAINABLE input budget (window minus output reservation), not the
-   * raw window — a 96K window with a 16K cap carries at most 80K of input,
-   * so the raw denominator understates usage by cap/window (≈17% there, and
-   * far worse on short-window models). An explicit limit keeps the operator's
-   * exact value (they own the denominator); a failed probe keeps the raw
-   * fallback.
+   * (applyReservation): the RESULT is the sustainable input budget (window
+   * minus output reservation) — it still governs whether a request physically
+   * fits (emergency truncation, terminal floor) and bounds the change floor.
+   * The nudge's PRESSURE figure and band thresholds measure against the RAW
+   * window instead (`modelContextRawLimit`): the provider bills the raw
+   * window, and a percentage printed against the raw window beside a verdict
+   * computed at a fraction of a smaller number was two calibers in one text
+   * (live 2026-12-07). The host's own compaction trigger line rides along as
+   * `hostCeilingComputed` (applied or not) so the emergency band can keep a
+   * margin in front of it. An explicit limit keeps the operator's exact
+   * value (they own the denominator); a failed probe keeps the raw fallback.
    */
   async windowFor(agent) {
     const live = this.readSettingsSource();
@@ -10817,7 +10880,10 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
     const raw = window.rawLimit ?? window.limit;
     const reserved = liveRequestMaxTokens(agent) ?? cap ?? 0;
     const ceiling = hostPressureCeiling(raw, reserved, pressure);
-    if (ceiling === null || ceiling >= window.limit) return { ...window, hostPressureDiag: diag };
+    if (ceiling === null) return { ...window, hostPressureDiag: diag };
+    if (ceiling >= window.limit) {
+      return { ...window, hostCeilingComputed: ceiling, hostPressureDiag: diag };
+    }
     if (ceiling < Math.max(1024, Math.floor(raw * 0.1))) {
       this.ctx.logger.warn(
         `billion-context-dsh: host pressure ceiling (${ceiling} of ${raw} raw, reserving ${reserved} output + ${pressure.headroomTokens} headroom, ratio ${pressure.thresholdRatio}, source ${pressure.source}) is below 10% of the window \u2014 ignoring it (check hostHeadroomTokens / hostThresholdRatio or set modelContextLimit)`
@@ -10829,6 +10895,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       ...window,
       rawLimit: raw,
       outputReserved: window.outputReserved ?? reserved,
+      hostCeilingComputed: ceiling,
       limit: ceiling,
       hostHeadroom: pressure.headroomTokens,
       hostThresholdRatio: pressure.thresholdRatio,
@@ -10870,9 +10937,11 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
   }
   /**
    * Subtract the output reservation from a resolved window: `limit` becomes
-   * the SUSTAINABLE input budget (`rawLimit - outputReserved`) that every
-   * downstream usage computation (nudge tiers, truncate, growth) measures
-   * against. No-op when the cap is unknown or not smaller than the window
+   * the SUSTAINABLE input budget (`rawLimit - outputReserved`) — the budget
+   * requests must physically fit into (emergency truncation, terminal floor,
+   * the change floor's denominator). The nudge's pressure figure and band
+   * thresholds read `rawLimit` instead (see kernelConfigFor's caliber fields).
+   * No-op when the cap is unknown or not smaller than the window
    * (degenerate config) — the raw-window behavior is preserved.
    */
   applyReservation(window, cap) {
@@ -10896,7 +10965,13 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
     const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session));
     const tokenCount = resolveTokenCount(agent, surfaceMessages);
     const window = await this.windowFor(agent);
-    const config = kernelConfigFor({ ...this.env, modelContextLimit: window.limit });
+    const config = kernelConfigFor({
+      ...this.env,
+      modelContextLimit: window.limit,
+      modelContextRawLimit: window.rawLimit ?? window.limit,
+      outputReservationTokens: window.outputReserved ?? 0,
+      hostCompactionCeilingTokens: hostCeilingOf(window)
+    });
     const foldPricing = foldPricingFor(this.env);
     const minimumFold = Math.min(
       MIN_OVERFLOW_FOLD_TOKENS,
@@ -11034,7 +11109,13 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
     const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session));
     const tokenCount = resolveTokenCount(agent, surfaceMessages);
     const window = await this.windowFor(agent);
-    const config = kernelConfigFor({ ...this.env, modelContextLimit: window.limit });
+    const config = kernelConfigFor({
+      ...this.env,
+      modelContextLimit: window.limit,
+      modelContextRawLimit: window.rawLimit ?? window.limit,
+      outputReservationTokens: window.outputReserved ?? 0,
+      hostCompactionCeilingTokens: hostCeilingOf(window)
+    });
     const messages = allLogMessages(session);
     const turn = this.kernel.processTurn({ messages, state: this.store.stateFor(session), config, tokenCount });
     const stateNow = turn.state;

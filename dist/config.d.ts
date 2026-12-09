@@ -18,6 +18,22 @@ import { type FoldPricing } from './region.ts';
 /** The kernel-facing knobs shared by the nudge path and the compress tool. */
 export interface KernelConfigInput {
     readonly modelContextLimit: number;
+    /**
+     * The provider's raw context window (before the output reservation), when
+     * the host resolves it separately. Nudge pressure and occupancy percentages
+     * measure against it so the displayed figure and the verdict share one
+     * caliber. Absent = `modelContextLimit` stands in for both.
+     */
+    readonly modelContextRawLimit?: number;
+    /** The adapter's per-request output cap; with `modelContextRawLimit` it
+     *  turns the nudge emergency band into the absolute provider line
+     *  `raw - reservation`. Absent = the pct emergency threshold stands in. */
+    readonly outputReservationTokens?: number;
+    /** Where the HOST backend's own compaction triggers (`window.limit` after
+     *  `hostPressureCeiling` replaced it). Caps the nudge emergency line at a
+     *  fixed margin below it so ACP always warns BEFORE the host folds. Absent
+     *  = the pct emergency threshold stands in. */
+    readonly hostCompactionCeilingTokens?: number;
     /** Nudge window lower bound (usage fraction; validation only — the growth-driven trigger has no percentage floor). Kernel default: 0.45. */
     readonly nudgeChangeFloorPct?: number;
     /** Nudge window upper bound — over-limit guarantee line. Kernel default: 0.75. */

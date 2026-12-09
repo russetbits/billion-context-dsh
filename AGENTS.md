@@ -128,8 +128,9 @@ Named rulings in the same archive, each a bug that cost a live session:
 - **A repair the gate cannot reach is dead code — declare the shape you tolerate, and keep the field-named message.**
 - **The host's tool-result pruner rewrites content IN PLACE with no position protection — hoarding consumed spans is the expensive strategy.**
 - **`active` is not "still billed" — a summary bucket may only count carriers the request actually carries.**
+- **The emergency band takes the EARLIEST of three lines — and the host's is one of them** — the configured pct line, the provider's absolute line (`raw − reservation`), and the host compaction trigger minus a margin; the old `0.78 × sustainable` sat 51.9K early and arrived after the host had already folded (measured 2026-12-07).
 
-22 rules and 21 named rulings indexed; the archive is the source of truth.
+22 rules and 22 named rulings indexed; the archive is the source of truth.
 
 ## 4. Development standards
 
