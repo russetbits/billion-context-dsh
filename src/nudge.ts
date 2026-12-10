@@ -240,6 +240,16 @@ export interface FoldPlan {
   /** `foldCostTokens / reclaimTokens` — a REQUEST count, reported for display
    *  (M-3: payback is no longer a gate; the capacity gate is the only one). */
   readonly paybackRequests: number
+  /** The same election ranked by RECLAIM instead of payback — the figure the
+   *  `condense` route actually lands, because condense takes the OLDEST prefix
+   *  rather than the cheapest single row. Reported alongside the payback pick so
+   *  the two directions cannot read as one recommendation (the table order is
+   *  latest-first, the condense pick is oldest-first, and a lone "best batch"
+   *  number made the tool look like it wanted the 3K row while 38K sat in the
+   *  same table — live session 2026-12-10). */
+  readonly maxReclaimTokens: number
+  /** Rows in the max-reclaim election. */
+  readonly maxReclaimRows: number
 }
 
 /** 手写摘要的常驻成本。2026-11-27 随信息优先口径放宽为 900（恢复对折叠收益的
@@ -247,6 +257,23 @@ export interface FoldPlan {
  *  更保守，不会压制 note 本身），与 src/condense-note.ts 的
  *  TYPICAL_HANDOFF_NOTE_TOKENS 保持同一依据。 */
 export const TYPICAL_NOTE_TOKENS = 900
+
+/**
+ * The row that CONTAINS `range`, if any. Kernel ranges are cut at user turns and at
+ * protected rows, so one stretch of work can appear as both a wide span and a narrower
+ * span inside it (live 2026-12-10: `82msg 38253t` contained `40msg 16708t`). Folding the
+ * narrow row after the wide one pays a second fold for work already removed, so the table
+ * marks it. A pure function so the test pins the same judgement the renderer makes.
+ */
+export function nestedContainerOf<T extends { readonly start: number; readonly end: number }>(
+  ranges: readonly T[],
+  range: T,
+): T | undefined {
+  return ranges.find((other) => other !== range
+    && other.start <= range.start
+    && other.end >= range.end
+    && (other.start < range.start || other.end > range.end))
+}
 
 /**
  * A-9 / M-1（2026-11-23~24）：批量折叠计划。
@@ -279,6 +306,9 @@ export function foldPlanOf(
   const ordered = [...usable].sort((a, b) => a.start - b.start)
   const floor = pricing?.floorTokens
   let best: { payback: number; reclaim: number; cost: number; set: SeqCompressibleRange[] } | null = null
+  // Same candidates, opposite objective. Payback answers "what is cheapest to do",
+  // reclaim answers "what frees the most" — and `condense` is the second question.
+  let biggest: { reclaim: number; cost: number; set: SeqCompressibleRange[] } | null = null
   for (let index = 0; index < ordered.length; index += 1) {
     // 从 head 起按 seq 升序贪心取互不相交的段：同一 head 下多折一段只增
     // 收益、不增重读成本（它本来就在 suffix 里），所以取满是正确的。
@@ -339,6 +369,10 @@ export function foldPlanOf(
     const kept = Math.max(0, surfaceTotal - reclaim - notesTokens)
     if (reclaim < MIN_CONDENSE_SPAN_TOKENS) continue
     if (belowSurfaceFloor(surfaceTotal, kept, floor)) continue
+    if (biggest === null || reclaim > biggest.reclaim + 1e-9
+      || (Math.abs(reclaim - biggest.reclaim) < 1e-9 && cost < biggest.cost)) {
+      biggest = { reclaim, cost, set }
+    }
     const payback = cost / reclaim
     if (best === null || payback < best.payback - 1e-9
       || (Math.abs(payback - best.payback) < 1e-9 && reclaim > best.reclaim)) {
@@ -351,6 +385,8 @@ export function foldPlanOf(
     reclaimTokens: best.reclaim,
     foldCostTokens: Math.round(best.cost),
     paybackRequests: best.payback,
+    maxReclaimTokens: Math.round(biggest?.reclaim ?? best.reclaim),
+    maxReclaimRows: biggest?.set.length ?? best.set.length,
   }
 }
 
@@ -502,7 +538,19 @@ export function rangeTable(
         distillLine,
         prompts.rangeTable.footer,
       ].join('\n')
-  if (allRanges.length === 0) return distillOnlyTable()
+  // 没有一行单独够大、但整条 surface 上确实存在的段。它们不是「不可折」——`condense`
+  // 选举的是最老的前缀，`chunkItems` 会把挨着的小段连着前缀一起吸收进同一批，
+  // 所以只要前缀累计过阈值就折得掉。不说出来，模型看到空表就会以为无路可走，
+  // 而唯一有效的动作恰恰是 condense。
+  const strandedRanges = allRanges.filter((range) => range.tokens < MIN_CONDENSE_SPAN_TOKENS)
+  const strandedTokens = strandedRanges.reduce((sum, range) => sum + range.tokens, 0)
+  const strandedLine: string[] = strandedRanges.length === 0
+    ? []
+    : ['below-floor: ' + strandedRanges.length + ' span(s), ~' + billed(strandedTokens) + 't in total \u2014 each too small for a row of its own (a note-carrying fold needs ' + billed(MIN_CONDENSE_SPAN_TOKENS) + 't), but `condense` folds the oldest prefix and absorbs these spans into that batch, so none of them is unreachable.']
+  const withStranded = (table: string): string => strandedLine.length === 0
+    ? table
+    : [table, ...strandedLine].filter((line) => line !== '').join('\n')
+  if (allRanges.length === 0) return withStranded(distillOnlyTable())
   // 低于 MIN_CONDENSE_SPAN_TOKENS 的行在 condense 选举里永远不可当选：选举的
   // capacity 闸第一半要求 folded >= 该阈值（condense-elect 的三闸之一），而表行
   // 是模型 condense/content 选举的唯一输入，列出来只会占行数并误导模型去选一段
@@ -510,7 +558,7 @@ export function rangeTable(
   // 488.5` 这种死行）。唯一例外是 cross-barrier distill 顺带折 gap，它不依赖表行。
   // 0 候选时走上面的空表提前返回。
   const candidates = allRanges.filter((range) => range.tokens >= MIN_CONDENSE_SPAN_TOKENS)
-  if (candidates.length === 0) return distillOnlyTable()
+  if (candidates.length === 0) return withStranded(distillOnlyTable())
   // Cheapest rewrite point FIRST, not oldest first (cross-review 2026-11-24 G1).
   // `foldCostTokens` is everything after the rewrite point, so ascending order is
   // also the latest-first order: an earlier rewrite point re-reads more. The old
@@ -539,7 +587,7 @@ export function rangeTable(
         ? `name single carriers instead: compress({ content: [{ startSeq: 'bN', summary }] }) over the checkpoint seqs acp_status lists (block-id boundaries are the tier-2 distill path — condense itself refuses to fold across them).`
         : 'copy the endpoints from the distill line below (block-id boundaries are the tier-2 distill path — condense itself refuses to fold across them).')]
     : []
-  const lines = ranges.map((range) =>
+  const lineTexts = ranges.map((range) =>
     renderTemplate(prompts.rangeTable.line, {
       start: range.start,
       end: range.end,
@@ -561,6 +609,18 @@ export function rangeTable(
       tools: toolsSuffixOf(range),
     }),
   )
+  // Rows can NEST: the kernel splits a stretch of work at user turns and at protected
+  // rows, so the same messages show up as both a wide span and a narrower one inside it
+  // (live 2026-12-10: `82msg 38253t` contained `40msg 16708t`, `21msg 16864t` and two
+  // smaller ones). Folded one at a time, the narrow row pays a SECOND fold for work the
+  // wide row already removed. Marked rather than deleted: a narrow row is the right
+  // choice when only that part is consumed, and the model is the one who knows.
+  const lines = lineTexts.map((text, index) => {
+    const container = nestedContainerOf(ranges, ranges[index]!)
+    return container === undefined
+      ? text
+      : text + ' \u2282 inside seq ' + container.start + '..' + container.end + ' (folding that row already takes this one)'
+  })
   // Stamp ONLY what the rows actually printed. The default template no longer carries a cost
   // column, so on the default path nothing was ever shown to the model: remembering a quote
   // nobody read would make the fold result compare a real cost against a phantom price, which
@@ -611,6 +671,8 @@ export function rangeTable(
           reclaim: billed(plan.reclaimTokens),
           fold: billed(plan.foldCostTokens),
           payback: plan.paybackRequests.toFixed(1),
+          maxReclaim: billed(plan.maxReclaimTokens),
+          maxRows: plan.maxReclaimRows,
         })]),
     // The explicit DISTILL candidate (table-election alignment, 2026-11-27): a
     // dedicated line advertising the oldest..newest carrier pair so the model
@@ -622,6 +684,7 @@ export function rangeTable(
     // distils them (tier 2 — the originals behind them are gone). Advertised separately
     // from the rows because it is NOT a row and must not be compared with one.
     ...obstacleLine,
+    ...strandedLine,
     prompts.rangeTable.footer,
   ].join('\n')
 }

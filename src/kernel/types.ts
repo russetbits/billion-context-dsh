@@ -166,7 +166,7 @@ export interface NudgeConfig {
      *  about, so it reads the same at every window size.
      *
      *  The EMERGENCY band ignores this floor: near the ceiling, silence is the
-     *  failure, not the economy. Default 24576 (24K). */
+     *  failure, not the economy. Default 49152 (48K). */
     minFoldableTokens: number;
     /** Emergency override: always nudge when usage ≥ this fraction. Default 0.95
      *  (the DSH engine ships 0.85 on top of it — `DEFAULT_CONFIG` in `src/index.ts` —

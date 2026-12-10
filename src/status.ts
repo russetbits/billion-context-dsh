@@ -27,7 +27,7 @@ import { resolveTokenCount } from './nudge.ts'
 import { attachmentsOfEvent } from './messages.ts'
 import { allLogMessages, buildToolCallIndex, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from './messages.ts'
 import { caliberNameOf, displayInflation, lastFoldBillOf, lastRequestInput, peakRequestInput, providerUsage, totalRequestInput } from './usage.ts'
-import { rebuildBlockLedger, MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, surfaceCarrierEntries, surfaceSummary } from './region.ts'
+import { buildCompressibleSeqRanges, rebuildBlockLedger, MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, surfaceCarrierEntries, surfaceSummary } from './region.ts'
 import { sessionEventsOf } from './session-events.ts'
 import { DEFAULT_TOOL_PARAM_TEXTS } from './prompts.ts'
 
@@ -121,6 +121,34 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     visibleSummaryIds,
   })
   const lines = [report]
+  // 2026-12-10: the same honesty the nudge table owes. `acp_status` listed the foldable
+  // rows and said nothing about the spans below the per-range floor, so a fragmented
+  // surface read as "nothing left to do" when `condense` could still fold it. Counted
+  // here (the engine owns the surface; the kernel only ever sees its own recommendations)
+  // and printed as its own line so no reader mistakes it for a row.
+  {
+    const refs = turn.state.messageRefs
+    const byRaw = refs.byRaw
+    let first: number | undefined
+    let last: number | undefined
+    for (const seq of session.surface.nodes) {
+      if (byRaw[String(seq)] === undefined) continue
+      first ??= seq
+      last = seq
+    }
+    if (first !== undefined && last !== undefined) {
+      const all = buildCompressibleSeqRanges(
+        session,
+        { ranges: [{ startRef: byRaw[String(first)]!, endRef: byRaw[String(last)]! }], refs: { byRef: refs.byRef } },
+        { foldStaleInstructionRows: true },
+      )
+      const stranded = all.filter((range) => range.tokens < MIN_CONDENSE_SPAN_TOKENS)
+      if (stranded.length > 0) {
+        const total = stranded.reduce((sum, range) => sum + range.tokens, 0)
+        lines.push('', 'Below the per-range floor: ' + stranded.length + ' span(s), ~' + Math.round(total) + 't in total — no span is large enough to be a row of its own, but `condense` folds the oldest prefix and absorbs them into that batch, so they are reachable.')
+      }
+    }
+  }
   // Mirror upstream pi (`if (args.scope) return base`): a drilldown request
   // answers with the kernel report alone — the nudge decision line is an
   // overview concept. The Surface anchor stays in ALL modes: it is the model's

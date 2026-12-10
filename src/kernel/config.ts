@@ -12,7 +12,7 @@ export function defaultConfig(
       iterationThreshold: 15,
       force: "soft",
       changeFloorPct: 0.1,
-      minFoldableTokens: 24_576,
+      minFoldableTokens: 49_152,
       emergencyThresholdPct: 0.95,
     },
     promotionThreshold: 5,

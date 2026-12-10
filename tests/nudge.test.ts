@@ -9,7 +9,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor } from '../src/config.ts'
-import { buildNudge, buildNudgeText, checkpointNodeText, computeSurfaceBreakdown, rangeTable, resolveTokenCount, EMERGENCY_NUDGE_MAX_PER_TURN, type NudgeGate } from '../src/nudge.ts'
+import { EMERGENCY_NUDGE_MAX_PER_TURN, buildNudge, buildNudgeText, checkpointNodeText, computeSurfaceBreakdown, foldPlanOf, nestedContainerOf, rangeTable, resolveTokenCount, type NudgeGate } from '../src/nudge.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { rebuildBlockLedger, runCompactionTransaction } from '../src/region.ts'
 import { allLogMessages, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from '../src/messages.ts'
@@ -802,7 +802,7 @@ test('M4: range table drops rows below MIN_CONDENSE_SPAN_TOKENS (never electable
   assert.doesNotMatch(text, /payback \d\d\d\./, 'no tiny-row absurd payback (e.g. payback 488.5) survives')
 })
 
-test('M4: a range table whose every row is below MIN_CONDENSE_SPAN_TOKENS is empty (early return)', () => {
+test('M4: a range table whose every row is below MIN_CONDENSE_SPAN_TOKENS lists no ROW but says why, and points at condense', () => {
   // All-tiny surface: kernel ranges exist but every one is under the election
   // floor, so the table must collapse to '' — the same early return as a
   // zero-range surface — instead of printing a dead-row list.
@@ -813,7 +813,14 @@ test('M4: a range table whose every row is below MIN_CONDENSE_SPAN_TOKENS is emp
     if (i % 2 === 0) appendUser(session, tiny)
     else session.append('assistant/message', { turn: 1, step: i, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], source: { provider: 'test-provider', model: 'test-model' } }) }, { surfaceOp: 'append' })
   }
-  assert.equal(rangeTable(session, wholeSurfaceRangeView(session)), '', 'every row below the floor → no table at all')
+  const table = rangeTable(session, wholeSurfaceRangeView(session))
+  assert.ok(!/^- seq /m.test(table), 'every row is below the floor, so no row is offered: a row nobody can fold alone is a dead row')
+  // 2026-12-10: the silence used to be TOTAL, which let the model conclude there was
+  // nothing to do. These spans are reachable — `condense` elects the oldest prefix and
+  // `chunkItems` absorbs the small neighbours into that batch — so the table must name
+  // them and the tool that can take them, or the only working move goes unmentioned.
+  assert.match(table, /below-floor: \d+ span\(s\)/, 'the leftover spans are counted')
+  assert.match(table, /`condense` folds the oldest prefix/, 'and the working move is named')
 })
 
 test('CL-BF: a nudge whose pending tier cannot repay the interruption stays silent', () => {
@@ -1541,4 +1548,34 @@ test('RAW-9: the engine/kernel degeneracy tests read the SAME quantity', () => {
   ;(wide as { hostCompactionCeilingTokens?: number }).hostCompactionCeilingTokens = 20_000
   assert.equal(drive(wide, 15_000), 0, 'ceiling 20000 − margin 4096 = 15904, so 15000 is quiet')
   assert.equal(drive(wide, 16_000), 1, 'and 16000 arms it')
+})
+
+test('CL-N: the plan reports BOTH directions, because condense takes the oldest prefix and the table is latest-first', () => {
+  // Live 2026-12-10: one table held `82msg 38253t` and `2msg 3031t`, and the plan said
+  // "1 row(s) -> ~3031t less". The 38K row is the one `condense` lands; the 3K row is the
+  // cheapest SINGLE step. A lone number made the tool look like it wanted the 3K row.
+  const range = (start: number, end: number, tokens: number, foldCost: number, liveAfter = 400_000) => ({
+    start, end, count: 1, tokens, chars: tokens * 4, toolPct: 0, tools: [], images: 0, files: 0, spills: 0,
+    liveAfterFoldTokens: liveAfter, foldCostTokens: foldCost, netSavingTokens: tokens,
+    reinjectTokens: 0, belowFloor: false,
+  } as never)
+  // Wide/old row: frees a lot but re-reads a lot after its rewrite point (high cost).
+  // Narrow/new row: frees little, costs little (best payback).
+  const plan = foldPlanOf([range(1, 80, 38_253, 165_000), range(79, 80, 3_031, 9_000)] as never)
+  assert.ok(plan !== null)
+  assert.equal(plan!.reclaimTokens, 3_031, 'the cheapest single step wins the payback ranking')
+  assert.ok(
+    plan!.maxReclaimTokens >= 38_253,
+    'the max-reclaim direction must reach the wide row, not stop at the cheapest one (got ' + plan!.maxReclaimTokens + ')',
+  )
+  assert.ok(plan!.maxReclaimTokens > plan!.reclaimTokens, 'the two numbers must actually differ on this shape')
+})
+
+test('CL-N: a row nested inside another is marked, so it is not folded twice', () => {
+  const wide = { start: 24832, end: 25112 }
+  const inner = { start: 25095, end: 25112 }
+  const disjoint = { start: 100, end: 200 }
+  assert.equal(nestedContainerOf([wide, inner, disjoint], inner), wide, 'the narrow row names its container')
+  assert.equal(nestedContainerOf([wide, inner, disjoint], wide), undefined, 'the wide row is nobody\'s child')
+  assert.equal(nestedContainerOf([wide, inner, disjoint], disjoint), undefined, 'a disjoint row is untouched')
 })

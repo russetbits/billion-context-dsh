@@ -257,7 +257,7 @@ Surface: 12 nodes, seqs 1..12
 Row size: the token figure is a RAW LOCAL ESTIMATE (no provider bill paired yet, so the rows can add up to MORE than the billed Context above); the "exact Nch" character count is MEASURED.
 Ranges (1, latest rewrite point first — folding a later row re-reads less; condense folds the OLDEST eligible prefix):
   - seq 1..7 · 7msg ~7227t (exact 28,902ch) tool0%
-Best batch here: 1 row(s) in ONE call → ~7227t less on every later request; one fold pays the re-prefill once for the whole batch.
+Best batch here: 1 row(s) in ONE call → ~7227t less on every later request; one fold pays the re-prefill once for the whole batch. \`condense\` takes the OLDEST prefix instead: 1 row(s) → ~7227t — equal figures mean one call covers both routes; otherwise pick the room or the cheapest step.
 A fold re-prefills every token AFTER its rewrite point, once — priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed — carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor — a "below floor" row strands the working set. Folding late is worse: at the host's 0.8× line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.`
   )
 })

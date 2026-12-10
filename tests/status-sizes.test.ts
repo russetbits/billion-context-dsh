@@ -18,6 +18,7 @@ import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { lastRequestInput } from '../src/usage.ts'
 import { longText, testCore } from './helpers.ts'
+import { handleStatus } from '../src/status.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
   return {
@@ -104,4 +105,30 @@ test('the row degrades quietly when the session has no billed request yet', asyn
   const definition = makeTools(makeEnv()).find((candidate) => candidate.name === 'acp_status')
   const result = await definition.execute({}, execStub(session))
   assert.doesNotMatch((result as { text: string }).text, /Request input sizes/, 'no invented numbers')
+})
+
+test('CL-ST: acp_status names the spans below the per-range floor and points at condense', async () => {
+  // 2026-12-10: the operator's requirement is that NO span may be invisible. The nudge
+  // table can only offer rows that clear the note-carrying minimum, and this command used
+  // to say nothing about what was left over — so a fragmented surface read as "nothing to
+  // do" while `condense` could still fold the oldest prefix and absorb the small spans into
+  // it. The leftover is now counted and the working move is named.
+  const session = Session.create('status-below-floor')
+  session.append('turn/start', { turn: 1 })
+  const tiny = 'tiny ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(2)
+  for (let i = 0; i < 30; i++) {
+    if (i % 2 === 0) {
+      session.append('user/message', createUserMessage({ content: [{ type: 'text', text: tiny }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    } else {
+      session.append('assistant/message', {
+        turn: 1,
+        step: i,
+        stream: [],
+        message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], source: { provider: 'p', model: 'm' } }),
+      }, { surfaceOp: 'append' })
+    }
+  }
+  const out = await handleStatus(makeEnv(), {}, execStub(session))
+  assert.match(out.text, /Below the per-range floor: \d+ span\(s\)/, 'the leftover spans are counted')
+  assert.match(out.text, /`condense` folds the oldest prefix/, 'and the only working move is named')
 })

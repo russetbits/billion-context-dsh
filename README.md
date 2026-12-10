@@ -201,6 +201,7 @@ DSH 的每个模型请求都派生自其 append-only 会话日志（*surface*）
 |---|---|
 | `compress` 工具遮蔽一段范围 | 持久化 `surfaceOp: { op: 'replace' }`——模型书写的摘要成为 checkpoint 节点；原文保留在日志中 |
 | refs（`m00001` 标签） | surface seq，由 nudge 的可压缩范围表携带 |
+| 范围表的三种诚实 | 表只能列「单独折得起」的行（一行低于 `MIN_CONDENSE_SPAN_TOKENS` 单独提交必被拒，列出来是死行），但**沉默不等于没有**。2026-12-10 起三处补齐：①一步最划算（`Best batch here`，按回本排名）与 `condense` 实际走的最老前缀（`maxRows` / `maxReclaim`）**同时印出**——只印一个数字时，表里躺着 76K 的行却只报 6.6K，模型会以为最优解是那 6.6K；②行与行存在**包含关系**（内核在用户回合与保护行处切段，同一段工作会同时以宽行和窄行出现），窄行标注 `⊂ inside seq A..B (folding that row already takes this one)`，否则两行都折会为同一份内容付两次重读；③低于门槛的段以 `below-floor: N span(s), ~Xt` 计数并点名 `condense`——它选举最老前缀时会把这些小段连着吸收进同一批，所以没有一段是够不着的。`acp_status` 同样输出第 ③ 行（engine 侧统计，内核只看得见自己的推荐） |
 | nudge（"效率提示——尽早压缩保持精简"） | 由内核的压力决策在 `agent/pre-step` 注入——效率通知 + 上下文分解 + 压缩规则，语气对齐 kernel/pi；绝非命令 |
 | `recall` | 两种互斥形态：`query` 从日志重建块摘要 + 被遮蔽原文 + 仍可见表面的统一文档集（按日志快照缓存：新事件落盘前重复搜索直接复用，issue #133），交内核 `searchBlocks`（hybrid：词干化 + CJK bigram + 字符 n-gram 模糊）打分，命中回链所属块；`blockId`/`seq` 从日志只读恢复被遮蔽的原文 |
 | `acp_status` | CONTEXT BREAKDOWN（tool/text/summaries 占可见总量）+ 压缩块账本（按块的 `topic` 列出；compress 调用没给 topic 时，引擎用该次 summary 的第一句有实义的话给它命名，免得长会话的列表变成一片 `(no topic)`）+ nudge 决策行 + `Checkpoint seqs` 行（active 块的 `bN → seq` 映射——压缩某个 checkpoint seq 即蒸馏该块，issue #60）；不含上下文窗口；支持 `detail` 钻取（compressed / visible / messages，无参数 = overview）+ `tool`/`sort`/`limit` |

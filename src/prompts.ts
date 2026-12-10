@@ -144,7 +144,7 @@ const RANGE_TABLE_ALLOWED: { [K in keyof RangeTablePrompts]: ReadonlySet<string>
   header: new Set(['surface']),
   title: new Set(['count']),
   line: new Set(['start', 'end', 'count', 'tokens', 'chars', 'toolPct', 'textPct', 'media', 'foldCost', 'payback', 'tools']),
-  plan: new Set(['rows', 'reclaim', 'fold', 'payback']),
+  plan: new Set(['rows', 'reclaim', 'fold', 'payback', 'maxReclaim', 'maxRows']),
   footer: new Set(),
 }
 const TOOLS_ALLOWED: { [K in keyof ToolPrompts]: ReadonlySet<string> } = {
@@ -358,7 +358,7 @@ export const DEFAULT_PROMPTS: ResolvedPrompts = {
     header: 'Surface: {surface}',
     title: 'Ranges ({count}, latest rewrite point first — folding a later row re-reads less; condense folds the OLDEST eligible prefix):',
     line: '  - seq {start}..{end} \u00b7 {count}msg ~{tokens}t (exact {chars}ch) tool{toolPct}%{media}{tools}',
-    plan: 'Best batch here: {rows} row(s) in ONE call → ~{reclaim}t less on every later request; one fold pays the re-prefill once for the whole batch.',
+    plan: 'Best batch here: {rows} row(s) in ONE call → ~{reclaim}t less on every later request; one fold pays the re-prefill once for the whole batch. `condense` takes the OLDEST prefix instead: {maxRows} row(s) → ~{maxReclaim}t — equal figures mean one call covers both routes; otherwise pick the room or the cheapest step.',
     footer: 'A fold re-prefills every token AFTER its rewrite point, once — priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed — carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor — a "below floor" row strands the working set. Folding late is worse: at the host\'s 0.8× line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.',
   },
   tools: {
