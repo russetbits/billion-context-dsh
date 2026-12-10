@@ -132,3 +132,32 @@ test('CL-ST: acp_status names the spans below the per-range floor and points at 
   assert.match(out.text, /Below the per-range floor: \d+ span\(s\)/, 'the leftover spans are counted')
   assert.match(out.text, /`condense` folds the oldest prefix/, 'and the only working move is named')
 })
+
+test('CL-ST2: the nudge verdict is MUTED when the actionable volume is under the floor', async () => {
+  // 2026-12-10: the status line printed the kernel's verdict, which decides with
+  // `maxPending` (a cross-barrier pending sum), while the injection is gated in
+  // `buildNudge` on `actionableFoldVolume`. A live session read
+  // `Nudge: ACTIVE — CHANGE: 117926t` against a 30,370t actionable volume and a 49,152t
+  // floor: the model was told a nudge was coming and none ever arrived. The line must
+  // speak the same quantity the gate does.
+  const session = Session.create('status-nudge-muted')
+  session.append('turn/start', { turn: 1 })
+  const body = 'body ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(40)
+  for (let i = 0; i < 24; i++) {
+    if (i % 2 === 0) {
+      session.append('user/message', createUserMessage({ content: [{ type: 'text', text: body }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    } else {
+      session.append('assistant/message', {
+        turn: 1,
+        step: i,
+        stream: [],
+        message: createAssistantMessage({ content: [{ type: 'text', text: body }], source: { provider: 'p', model: 'm' } }),
+      }, { surfaceOp: 'append' })
+    }
+  }
+  const env: ToolEnvironment = { ...makeEnv(10_000), nudgeMinFoldableTokens: 3000 }
+  const out = await handleStatus(env, {}, execStub(session))
+  const nudgeLine = out.text.match(/Nudge:[^\n]*/)?.[0] ?? 'NO NUDGE LINE'
+  assert.match(out.text, /Nudge: muted —/, nudgeLine)
+  assert.match(out.text, /under the 3000t floor/, 'and the reason names the floor it could not repay')
+})

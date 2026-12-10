@@ -1579,3 +1579,28 @@ test('CL-N: a row nested inside another is marked, so it is not folded twice', (
   assert.equal(nestedContainerOf([wide, inner, disjoint], wide), undefined, 'the wide row is nobody\'s child')
   assert.equal(nestedContainerOf([wide, inner, disjoint], disjoint), undefined, 'a disjoint row is untouched')
 })
+
+test('CL-BF2: the floor reads the ACTIONABLE fold volume, not the kernel cross-barrier sum', () => {
+  // 2026-12-10 correction of 8d9353d. `maxPending` adds every recommended range in the
+  // log — overlapping and barrier-split ones included: a live session reported 235,452t
+  // pending against 152,032t of genuinely foldable work and 33,351t printed in six rows,
+  // so a 48K floor compared against 235K could never bite. `buildNudge` now re-checks the
+  // floor against `actionableFoldVolume`, which walks the same guards the tool walks.
+  //
+  // This pins the ENGINE-side gate on its own: the kernel floor here is 0 (makeEnv), so
+  // the only thing that can silence this nudge is the actionable check.
+  const session = buildTextSession(12)
+  // 15000 keeps this OFF the emergency band (12 messages ≈ 83% — over-limit, not emergency),
+  // because emergency deliberately ignores the floor.
+  const base = makeEnv(15000)
+  const env: ToolEnvironment = { ...base, nudgeMinFoldableTokens: 10_000_000 }
+  const blocked = buildNudge(fakeAgent(session), env, new Map(), new Map())
+  assert.equal(blocked, null, 'a floor no fold can reach silences the nudge at the engine layer')
+
+  // Same fixture, same record: only the floor differs. A null here would mean the floor
+  // was never the gate.
+  const other = buildTextSession(12)
+  const openEnv = makeEnv(15000)
+  const open = buildNudge(fakeAgent(other), openEnv, new Map(), new Map())
+  assert.notEqual(open, null, 'the same session nudges with the floor off — the gate is the only difference')
+})
