@@ -23,17 +23,18 @@ import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
 import { readCompactionSummary, blockRegistry } from '../src/region.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 const NOTE = '## Task\nFold the consumed prefix and keep the ledger honest.\n'
   + '## Now\nRe-measure the election; done when every gate is named in the result.\n'
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

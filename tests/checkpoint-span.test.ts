@@ -37,15 +37,7 @@ import { kernelConfigFor } from '../src/config.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { blockRegistry, blockRefForSummarySeq, rebuildBlockLedger, resolveSurfaceRange, shadowedSeqsOf } from '../src/region.ts'
 import { edgeRefForSeq, makeTools, type ToolEnvironment } from '../src/tools.ts'
-import {
-  appendAssistant,
-  appendEmptyToolResult,
-  appendMultiToolCall,
-  appendToolResult,
-  appendTurn,
-  appendUser,
-  longText,
-} from './helpers.ts'
+import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 /** Two stacked longText copies — one message alone clears the kernel's 5000-char floor. */
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(`${label}b`, seed + 100)
@@ -66,12 +58,13 @@ const SUMMARY = 'Auth: JWT access tokens 15 min expiry, refresh tokens in Redis 
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     // This file tests the checkpoint-carrier guard; the working-set floor would
     // refuse its small fixtures for an unrelated reason (floor = window × 0.15).
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

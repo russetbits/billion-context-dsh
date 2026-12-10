@@ -46,7 +46,7 @@ import { createCore, createInitialState, defaultCountTokens } from '../src/kerne
 import { Session } from '@deepseek-ai/dsh-session'
 import { allLogMessages } from '../src/messages.ts'
 import { kernelConfigFor } from '../src/config.ts'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, testCore } from './helpers.ts'
 
 // A realistic CJK work paragraph (the project's own subject matter); repeated
 // to size each message. Deliberately dense in \u4e00-\u9fff characters so the
@@ -104,6 +104,8 @@ function probeWith(ports: Record<string, unknown>, label: string): NudgeProbe {
     modelContextLimit: 128000,
     nudgeMaxContextLimitPct: 0.7,
     nudgeEmergencyThresholdPct: 0.85,
+    // 本探针测的是每 range 的计数口径，不是 benefit floor。
+    nudgeMinFoldableTokens: 0,
   })
   const turn = kernel.processTurn({
     messages: allLogMessages(buildCjkSession()),
@@ -126,7 +128,7 @@ function probeWith(ports: Record<string, unknown>, label: string): NudgeProbe {
 }
 
 test('an unconfigured engine core prices CJK content with the CJK-aware counter, not flat chars/4', () => {
-  // `createCore({})` is exactly what src/index.ts builds when `config.countTokens`
+  // `testCore()` is exactly what src/index.ts builds when `config.countTokens`
   // is unset. Its range pricing must be byte-for-byte the CJK-aware counter's,
   // and clearly apart from flat chars/4 — both the counter identity and the
   // fixture's discriminating power pinned at once.

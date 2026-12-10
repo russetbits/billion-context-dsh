@@ -269,6 +269,17 @@ export interface AcpConfig {
   /** Nudge window lower bound (usage fraction; validation only — the growth-driven trigger has no percentage floor). Kernel default 0.45 — same as billion-context-pi. */
   readonly nudgeChangeFloorPct?: number
   /**
+   * Silence a nudge whose largest pending tier cannot reclaim this many tokens.
+   * Kernel default 49,152; `0` disables the floor.
+   *
+   * This exists because a nudge's value is the amount it can actually free, not
+   * the percentage of the window that is full: on a 1M window a 50%-of-window
+   * silence line abandons two thirds of the usable session, while on a 128K one
+   * the same line is about right. An amount of reclaimable context reads the
+   * same at every window size.
+   */
+  readonly nudgeMinFoldableTokens?: number
+  /**
    * Nudge window upper bound — over-limit guarantee line: above this the
    * kernel injects a nudge regardless of growth or cadence. Engine default
    * 0.70 (deliberately BELOW the kernel/billion-context-pi default 0.75 and
@@ -550,6 +561,7 @@ function resolvePresetThresholds(base: AcpConfig, config: Partial<AcpConfig>): A
   return {
     ...base,
     nudgeChangeFloorPct: config.nudgeChangeFloorPct ?? preset.nudgeChangeFloorPct,
+    nudgeMinFoldableTokens: config.nudgeMinFoldableTokens,
     nudgeMaxContextLimitPct: config.nudgeMaxContextLimitPct ?? preset.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: config.nudgeEmergencyThresholdPct ?? preset.nudgeEmergencyThresholdPct,
   }

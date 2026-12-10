@@ -36,7 +36,7 @@ import { buildCompressibleSeqRanges, newestSkillCatalogSeqOf } from '../src/regi
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { appendTurn, appendUser, appendAssistant, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 /** The durable text the harness stamps into the catalog row. */
 const CATALOG_TEXT = '<system-reminder>The available skills are listed below.\n<available_skills>\n- pdf-to-md: convert PDF files to markdown\n- ework-translate: translate between Chinese and English\n</available_skills>\n</system-reminder>'
@@ -64,7 +64,7 @@ function appendCatalogRow(session: Session, source?: Record<string, unknown>, te
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),

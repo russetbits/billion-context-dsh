@@ -25,7 +25,7 @@ import { allLogMessages } from '../src/messages.ts'
 import { surfaceSuffixTokens } from '../src/region.ts'
 import { recordRequestPair } from '../src/usage.ts'
 import { MAX_NOTE_WEIGHT_RATIO, MIN_CONDENSE_SPAN_TOKENS, makeTools, missingCondenseHeadings, pickCondenseSpan, type ToolEnvironment } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 /** Two stacked longText copies — one message alone clears the kernel 5000-char floor. */
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(label + 'b', seed + 100)
@@ -36,13 +36,14 @@ const NOTE = '## Task\nBuild the token rotation in src/auth/login.ts and get the
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     // This file tests span election, not the working-set guard; the fixtures are
     // small on purpose, so the 15% floor would refuse every fold (see
     // tests/fold-floor.test.ts for the guard itself).
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

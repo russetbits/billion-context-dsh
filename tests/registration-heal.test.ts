@@ -18,6 +18,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { testCore } from './helpers.ts'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -34,7 +35,7 @@ import {
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),

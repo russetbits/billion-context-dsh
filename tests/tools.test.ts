@@ -11,22 +11,23 @@ import { edgeRefForSeq, makeTools, mnRefIndex, type ToolEnvironment } from '../s
 import { blockRegistry, rebuildBlockLedger, sliceDecompressPage, DEFAULT_DECOMPRESS_PAGE, DEFAULT_DECOMPRESS_PAGE_CHARS } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
 import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
-import { appendTurn, appendToolResult, appendEmptyToolResult, appendToolCall, appendMultiToolCall, appendUser, appendAssistant, buildTextSession, buildShortTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolCall, appendToolResult, appendTurn, appendUser, buildShortTextSession, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: limit,
     // Tool-wiring tests build tiny fixtures; the working-set floor is tested in
     // fold-floor.test.ts with a surface sized to clear it.
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }
 
 function recordingCore(modelContextLimits: number[]): CompressionCore {
-  const core = createCore({})
+  const core = testCore()
   return {
     ...core,
     processTurn(input) {

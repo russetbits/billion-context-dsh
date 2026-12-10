@@ -9,7 +9,7 @@ import { defaultCountTokens } from '../src/kernel/index.ts'
 import { buildNudge } from '../src/nudge.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { resolveAcpConfig } from '../src/index.ts'
-import { buildTextSession, appendTurn, appendUser } from './helpers.ts'
+import { appendTurn, appendUser, buildTextSession, testCore } from './helpers.ts'
 
 test('config: defaults equal the kernel defaults', () => {
   const config = kernelConfigFor({ modelContextLimit: 128000 } as KernelConfigInput)
@@ -57,7 +57,7 @@ function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
 
 function envOf(extra: Partial<KernelConfigInput>) {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     ...extra,

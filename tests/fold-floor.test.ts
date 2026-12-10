@@ -24,13 +24,13 @@ import {
 } from '../src/config.ts'
 import { buildCompressibleSeqRanges, DEFAULT_FOLD_FLOOR_PCT } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const NOTE = ['## Task', 'Guard the fold floor against a stranded working set.', '## Goal', 'Finish the fold-floor guard.', '## Next', 'Run the suite; 0 fail is the completion condition.'].join('\n')
 
 function envWith(limit: number, foldFloorPct?: number): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: limit,
     ...(foldFloorPct === undefined ? {} : { foldFloorPct }),

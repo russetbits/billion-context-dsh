@@ -31,7 +31,7 @@ import {
   textOverrideWarningLines,
 } from '../src/prompts.ts'
 import { AcpStateStore } from '../src/state.ts'
-import { buildTextSession } from './helpers.ts'
+import { buildTextSession, testCore } from './helpers.ts'
 
 function fakeExec(session: Session): ToolRunContext {
   const agent = {
@@ -140,7 +140,7 @@ test('textOverrides 6: an override over 1.5x the default warns but still applies
 
 test('textOverrides 7: engine wiring — tool descriptions and acp_status self-check', () => {
   const env: ToolEnvironment = {
-    kernel: createCore({}),
+    kernel: testCore(),
     store: new AcpStateStore(),
     modelContextLimit: 200000,
     prompts: applyTextOverrides(DEFAULT_RESOLVED, {
@@ -177,7 +177,7 @@ test('textOverrides 8: structured config.prompts still wins less than textOverri
 
 test('textOverrides 9: acp_status prints the self-check line, and nothing when clean', async () => {
   const base: ToolEnvironment = {
-    kernel: createCore({}),
+    kernel: testCore(),
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),
@@ -223,7 +223,7 @@ const PARAM_PATH: Readonly<Record<string, readonly (string | number)[]>> = {
 
 function envFor(prompts: ToolEnvironment['prompts']): ToolEnvironment {
   return {
-    kernel: createCore({}),
+    kernel: testCore(),
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),

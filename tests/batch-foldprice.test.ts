@@ -46,7 +46,7 @@ import {
 import { condenseNoteBudget } from '../src/condense-elect.ts'
 import { foldPlanOf } from '../src/nudge.ts'
 import { billedRatioOf } from '../src/usage.ts'
-import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const NOTE = '## Task\nPin the batch merge re-prefill pricing contract.\n'
   + '## Now\nAssert the multi-span batch is priced at the earliest rewrite point; done when BP-1..BP-4 match.\n'
@@ -54,10 +54,11 @@ const NOTE = '## Task\nPin the batch merge re-prefill pricing contract.\n'
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

@@ -42,7 +42,7 @@ import { buildCompressibleSeqRanges, guardedSurfaceSeqsOf, newestInstructionSeqs
 import { guardedRowsInSpan, makeTools, protectedRowRejectionNote, type ToolEnvironment } from '../src/tools.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { appendTurn, appendUser, appendAssistant, appendToolCall, appendToolResult, buildTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 /** The exact source shape the host stamps on injected AGENTS.md rows. */
 function instructionSource(scope: string, version: string): Record<string, unknown> {
@@ -84,7 +84,7 @@ function appendPluginRow(session: Session, source: Record<string, unknown>): num
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),

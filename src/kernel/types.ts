@@ -154,6 +154,20 @@ export interface NudgeConfig {
      *  `compress.minCompressRange`, so a window too small to carry a legal fold
      *  cannot turn every step into a nudge. */
     changeFloorPct: number;
+    /** A nudge must have something worth folding. Silent while the largest
+     *  pending tier stays under this many tokens: the interruption costs the
+     *  model a decision plus ~1.5K of injected text, and a fold that reclaims
+     *  less than this leaves the session no better off than not asking.
+     *
+     *  Why TOKENS and not a window percentage (the earlier proposal, rejected):
+     *  a fixed fraction means wildly different things across windows — 50% is a
+     *  reasonable silence line on a 128K window and abandons two thirds of a 1M
+     *  one. A reclaimable-amount threshold is the thing the decision is actually
+     *  about, so it reads the same at every window size.
+     *
+     *  The EMERGENCY band ignores this floor: near the ceiling, silence is the
+     *  failure, not the economy. Default 24576 (24K). */
+    minFoldableTokens: number;
     /** Emergency override: always nudge when usage ≥ this fraction. Default 0.95
      *  (the DSH engine ships 0.85 on top of it — `DEFAULT_CONFIG` in `src/index.ts` —
      *  so the forced nudge lands before the host's 0.80 line instead of after it). */

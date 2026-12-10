@@ -28,7 +28,7 @@ import { withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from '../src/messages.ts
 import { readCompactionSummary, blockRegistry } from '../src/region.ts'
 import { truncateNoteToCeiling } from '../src/condense-note.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 const NOTE = '## Task\nFold the consumed prefix and keep the ledger honest â€” the consumed tool rows, the decisions taken and the state left behind.\n'
   + '## Now\nRe-measure the election against the shorter surface; done when every gate is named in the compress result and the remaining candidates are re-priced.\n'
@@ -41,10 +41,11 @@ const NOTE_BIG = '## Task\nFold the consumed prefix and keep the ledger honest â
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

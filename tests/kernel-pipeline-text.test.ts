@@ -25,14 +25,7 @@ import { Session } from '@deepseek-ai/dsh-session'
 import { eventsToCoreMessages, surfaceEventsOf } from '../src/messages.ts'
 import { createCore, defaultConfig, defaultCountTokens } from '../src/kernel/index.ts'
 import { createInitialState } from '../src/kernel/state.ts'
-import {
-  appendAssistant,
-  appendMultiToolCall,
-  appendToolResult,
-  appendTurn,
-  appendUser,
-  longText,
-} from './helpers.ts'
+import { appendAssistant, appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 /** The pipeline as it stands after an earlier pass, in order. A node added or removed here
  *  must be an intentional edit — a new text-rewriting node would otherwise slip in under
@@ -51,7 +44,7 @@ function projectedFixture(): Session {
 }
 
 function runPipelineRespectingGates(messages: ReturnType<typeof eventsToCoreMessages>) {
-  const kernel = createCore({})
+  const kernel = testCore()
   const ctx = {
     config: defaultConfig(128000),
     tokenCount: 1200, // far below config.truncate.threshold — the truncation node stays gated off
@@ -66,7 +59,7 @@ function runPipelineRespectingGates(messages: ReturnType<typeof eventsToCoreMess
 }
 
 test('K-FILT-1: the pipeline is exactly the seven surviving nodes, in order', () => {
-  const names = createCore({}).defaultNodes().map((node) => node.name)
+  const names = testCore().defaultNodes().map((node) => node.name)
   assert.deepEqual(names, PIPELINE)
 })
 

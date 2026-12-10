@@ -38,6 +38,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
+import { testCore } from './helpers.ts'
 import { createCore, defaultCountTokens, type CompressionCore } from '../src/kernel/index.ts'
 import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, createAssistantMessage } from '@deepseek-ai/dsh-llm'
@@ -91,7 +92,7 @@ async function makeHosted(): Promise<{ ctx: Context; meter: TokenMeter; env: Too
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(TokenMeter)
   const env: ToolEnvironment = {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),

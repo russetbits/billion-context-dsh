@@ -40,7 +40,7 @@ import {
   surfaceSuffixTokens,
 } from '../src/region.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const prose = (label: string, chars: number): string => {
   const unit = 'alpha beta gamma delta epsilon zeta eta theta '
@@ -49,10 +49,11 @@ const prose = (label: string, chars: number): string => {
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

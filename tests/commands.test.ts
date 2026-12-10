@@ -16,15 +16,16 @@ import { AcpStateStore } from '../src/state.ts'
 import { acpCommand } from '../src/commands.ts'
 import type { ToolEnvironment } from '../src/tools.ts'
 import { DEFAULT_CONTEXT_WINDOW, type AcpWindow } from '../src/window.ts'
-import { appendTurn, appendUser, appendAssistant, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 function makeEnv(limit = 128000, windowFor?: (agent: Agent) => Promise<AcpWindow>): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: limit,
     // Human-command tests exercise ledger and paging, not the floor guard.
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     // Engine-level defaults (src/index.ts DEFAULT_CONFIG): the nudge line the
     // human panel reports must match what the engine actually ships.
     nudgeMaxContextLimitPct: 0.7,

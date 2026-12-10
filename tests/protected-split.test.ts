@@ -21,17 +21,18 @@ import { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, splitAroundProtected, type ToolEnvironment } from '../src/tools.ts'
 import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 const SUMMARY = '## Task\nRotate the auth token store and prove the split keeps the live turn on the surface.\n'
   + '## Now\nAsserting the cut-around semantics; done when every protected row is still visible.\n'
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

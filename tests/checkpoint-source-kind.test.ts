@@ -62,7 +62,7 @@ import { blockRefForSummarySeq, checkpointSourceFor, expandShadowedSeqs, rebuild
 import { encodeAcpBlockLedger } from '../src/block-ledger.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { eventAtOf } from '../src/session-events.ts'
-import { appendAssistant, appendTurn, appendUser, buildTextSession, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, buildTextSession, longText, testCore } from './helpers.ts'
 import { randomUUID } from 'node:crypto'
 
 const NEW_SHAPE_ID = 'id-new-shape-0001'
@@ -220,7 +220,7 @@ test('#168: ledger finds the checkpoint seq of BOTH shapes (summarySeqIndex)', (
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),

@@ -31,17 +31,18 @@ import { allLogMessages } from '../src/messages.ts'
 import { blockRegistry } from '../src/region.ts'
 import { makeTools, pickCondenseSpan, type CondensePick, type ToolEnvironment } from '../src/tools.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(label + 'b', seed + 100)
 const NOTE = '## Task\nFold the consumed stretch.\n## Now\nNext step is to verify the table alignment.\n'
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

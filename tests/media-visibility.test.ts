@@ -49,15 +49,7 @@ import { buildCompressibleSeqRanges } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
 import { hostMediaStructuralPrice, mediaPriceViaMeter } from '../src/host-tokens.ts'
 import { DEFAULT_RESOLVED } from '../src/prompts.ts'
-import {
-  appendAssistant,
-  appendToolCall,
-  appendTurn,
-  appendUser,
-  buildTextSession,
-  longText,
-  wholeSurfaceRangeView,
-} from './helpers.ts'
+import { appendAssistant, appendToolCall, appendTurn, appendUser, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const IMAGE_BLOCK = {
   type: 'image',
@@ -142,7 +134,7 @@ function appendMixedToolResult(session: Session, callId: string): void {
 
 function makeEnv(limit = 128000): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: limit,
     compressCallIdsToHide: new Set(),

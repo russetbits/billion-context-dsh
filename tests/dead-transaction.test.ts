@@ -9,11 +9,11 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { hideSurfaceSeqs, rebuildBlockLedger, runCompactionTransaction, shadowedSeqsOf } from '../src/region.ts'
-import { appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: limit,
     compressCallIdsToHide: new Set(),

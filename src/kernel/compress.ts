@@ -1621,8 +1621,22 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // comparison starves them) or when the operator raised the count trigger. No
   // benefit floor on top: a barrier-rich surface offers many small gaps, and
   // gating on the largest single gap silenced exactly those sessions.
+  // The benefit floor (an operator request, 2026-12-10): a nudge must have
+  // something worth folding. A fold that reclaims less than `minFoldableTokens`
+  // cannot repay the interruption — one model decision plus ~1.5K of injected
+  // text — so the check is silent instead of asking for a fold nobody needs.
+  //
+  // The unit is deliberately TOKENS, not a window percentage. A fixed fraction
+  // (the earlier "go quiet under 50% of the window" idea) means different things
+  // on different windows: reasonable on 128K, and an abandonment of two thirds of
+  // a 1M window. What the decision is really about is how much there is to take.
+  //
+  // EMERGENCY ignores this floor: near the ceiling, silence IS the failure.
+  const foldableFloor = emergency ? 0 : config.nudge.minFoldableTokens;
+  const worthAsking = maxPending >= foldableFloor;
+
   let injectedTier: CompressionTier | null = null;
-  if (ready) {
+  if (ready && worthAsking) {
     const t3Ready =
       config.tiers.enabled &&
       (t3Count >= config.tiers.tier3Trigger ||
@@ -1648,6 +1662,11 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       record > 0 && emergency
         ? `${label}: usage ${pct}%${distill}`
         : `${label}: ${changeSince}t since the last nudge (floor ${floor})${record > 0 ? "" : ", no nudge shown yet"}, usage ${pct}%${distill}`;
+  } else if (ready && !worthAsking) {
+    // The gate DID want to speak — the surface moved enough — but there is
+    // nothing worth taking. Say which, so a stuck session is diagnosable from
+    // acp_status instead of looking like a pacing bug.
+    reason = `idle: foldable ${maxPending}t < minFoldableTokens ${foldableFloor}, usage ${pct}%`;
   } else {
     reason = `idle: ${changeSince}t since the last nudge < floor ${floor}, usage ${pct}%, max pending ${maxPending}`;
   }

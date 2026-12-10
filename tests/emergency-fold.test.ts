@@ -22,7 +22,7 @@ import { rebuildBlockLedger } from '../src/region.ts'
 import { eventsToCoreMessages, surfaceEventsOf, SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
 import { AcpStateStore } from '../src/state.ts'
-import { appendTurn, buildTextSession } from './helpers.ts'
+import { appendTurn, buildTextSession, testCore } from './helpers.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { NudgeGate } from '../src/nudge.ts'
 
@@ -71,12 +71,13 @@ function compactionSummaryCount(session: Session): number {
 // Δ=0 and stay silent).
 function nudgeBase() {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     // Tests here exercise rider copy and thresholds, not fold pricing: an 8K
     // window would clamp the working-set floor to its minimum and starve the
     // range table the emergency example needs.
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
   }
 }
 

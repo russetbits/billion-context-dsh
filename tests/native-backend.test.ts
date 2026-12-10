@@ -50,13 +50,13 @@ import { coveredMessageIds } from '../src/kernel/state.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
-import { buildTextSession } from './helpers.ts'
+import { buildTextSession, testCore } from './helpers.ts'
 
 type SummaryData = ReturnType<typeof readCompactionSummary>
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),

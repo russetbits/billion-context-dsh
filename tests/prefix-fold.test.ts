@@ -26,6 +26,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { testCore } from './helpers.ts'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
@@ -40,13 +41,14 @@ const NOTE = '## Task\nFold the whole consumed prefix of this session into one b
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     // The election SHAPE is what this file pins; the working-set floor is the only
     // numeric gate left on the condense path, and it has its own file. Turning it on
     // here would refuse fixture geometries for reasons this file does not test.
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

@@ -14,7 +14,7 @@ import { createCore, defaultCountTokens, type CompressionCore } from '../src/ker
 import { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { condenseNoteGaps, makeTools, MAX_NOTE_WEIGHT_RATIO, noteWeightRatio, type ToolEnvironment, MAX_HANDOFF_NOTE_TOKENS } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 const MINIMAL = ['## Task', 'Add a note-shape advisory to the condense path.', '## Goal', 'Ship the note-shape advisory.', '## Next', 'Run the suite; 0 fail is the completion condition.'].join('\n')
 
@@ -29,10 +29,11 @@ const FULL = [
 
 function env(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

@@ -16,7 +16,7 @@ import { allLogMessages, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import { Session } from '@deepseek-ai/dsh-session'
-import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 import { billPredatesLatestRewrite, calibrateRequestPair, foldAwaitingBill, lastRequestBreakdown, lastRequestUsage, recordFoldOutcome, recordPendingFoldQuote, setCalibrationAnchor } from '../src/usage.ts'
 
 function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
@@ -41,13 +41,14 @@ function fakeExec(session: import('@deepseek-ai/dsh-session').Session): ToolRunC
 
 function makeEnv(limit: number): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: limit,
     // This file tests nudge copy and tiers, not fold pricing: an 8K window would
     // otherwise clamp the working-set floor to its 8K minimum and refuse the
     // tier-1 compressions this fixture needs to exist.
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
   }
 }
 
@@ -447,7 +448,7 @@ test('M4: nudge contextBreakdown reflects the SURFACE, not the compressed-away h
   // pairs — the compressed one included). computeSurfaceBreakdown must report
   // only the LIVE surface tool messages (the surviving pair B), matching what
   // acp_status shows.
-  const env: ToolEnvironment = { kernel: createCore({}) as CompressionCore, store: new AcpStateStore(), modelContextLimit: 128000 }
+  const env: ToolEnvironment = { kernel: testCore() as CompressionCore, store: new AcpStateStore(), modelContextLimit: 128000 }
   const session = Session.create('breakdown')
   appendTurn(session, 1)
   appendToolCall(session, 'plan a', 'c1')          // seq 2
@@ -508,7 +509,7 @@ test('M4: summaries counts the carriers ON THE SURFACE, not state.blocks (218K v
   appendToolCall(session, 'task two', 'c2')
   appendToolResult(session, longText('r2', 1), 'c2')
   appendUser(session, longText('ask', 2))
-  const env: ToolEnvironment = { kernel: createCore({}) as CompressionCore, store: new AcpStateStore(), modelContextLimit: 128000 }
+  const env: ToolEnvironment = { kernel: testCore() as CompressionCore, store: new AcpStateStore(), modelContextLimit: 128000 }
   for (const [start, end, blockId] of [[2, 3, 'b1'], [4, 5, 'b2']] as const) {
     runCompactionTransaction(session, {
       start,
@@ -813,6 +814,57 @@ test('M4: a range table whose every row is below MIN_CONDENSE_SPAN_TOKENS is emp
     else session.append('assistant/message', { turn: 1, step: i, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], source: { provider: 'test-provider', model: 'test-model' } }) }, { surfaceOp: 'append' })
   }
   assert.equal(rangeTable(session, wholeSurfaceRangeView(session)), '', 'every row below the floor → no table at all')
+})
+
+test('CL-BF: a nudge whose pending tier cannot repay the interruption stays silent', () => {
+  // The operator-requested benefit floor (2026-12-10). A fold that reclaims less than
+  // `nudge.minFoldableTokens` cannot repay one model decision plus ~1.5K of injected
+  // text, so the engine asks for nothing instead of asking for something small.
+  //
+  // The unit is TOKENS on purpose: a window percentage was the alternative and it
+  // reads very differently across windows (50% of a 1M window abandons two thirds of
+  // the session).
+  const env = makeEnv(400000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const state = env.store.stateFor(session)
+  // Δ is large (a whole session appeared), so the CHANGE gate wants to speak.
+  state.nudge.lastNudgeShownTokens = 0
+  const tokenCount = 135_000
+
+  const quiet = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config: { ...base, nudge: { ...base.nudge, changeFloorPct: 0.0125, minFoldableTokens: 1_000_000 } },
+    tokenCount,
+  })
+  assert.equal(quiet.nudge?.shouldInject, false, 'a 1M floor silences a 135K session')
+  assert.match(quiet.nudge?.reason ?? '', /minFoldableTokens/, 'the reason names the floor, so a stuck session is diagnosable')
+
+  const loud = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config: { ...base, nudge: { ...base.nudge, changeFloorPct: 0.0125, minFoldableTokens: 0 } },
+    tokenCount,
+  })
+  assert.equal(loud.nudge?.shouldInject, true, 'the same session nudges once the floor is gone')
+})
+
+test('CL-BF: the EMERGENCY band ignores the benefit floor — silence near the ceiling is the failure', () => {
+  const env = makeEnv(200_000)
+  const session = buildTextSession(10)
+  const base = kernelConfigFor(env)
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 0
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    // 96% of a 200K window: the emergency line, with a floor no fold could ever meet.
+    config: { ...base, nudge: { ...base.nudge, minFoldableTokens: 10_000_000 } },
+    tokenCount: 192_000,
+  })
+  assert.equal(turn.nudge?.shouldInject, true, 'emergency must never be silenced by an economic floor')
+  assert.match(turn.nudge?.reason ?? '', /EMERGENCY/, 'and it still says why')
 })
 
 test('F1: a SHRINK is a CHANGE the gate fires on — a negative Δ is not silence', () => {

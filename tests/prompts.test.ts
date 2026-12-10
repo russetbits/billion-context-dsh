@@ -27,7 +27,7 @@ import {
   TIER2_DISTILL_RULES,
   TIER3_CONDENSE_RULES,
 } from '../src/kernel/index.ts'
-import { buildTextSession, wholeSurfaceRangeView } from './helpers.ts'
+import { buildTextSession, testCore, wholeSurfaceRangeView } from './helpers.ts'
 import AcpCompactionEngine, { AcpCompactionEngine as Named } from '../src/index.ts'
 
 function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
@@ -41,7 +41,7 @@ function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
 
 function makeEnv(limit: number): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: limit,
   }
@@ -521,7 +521,9 @@ test('M4/prompts 11: tier line renders (0 tokens) when pending is missing (B2 fa
 
 test('M4/prompts 12: buildNudge forwards env.prompts into the injected message (B1)', () => {
   const env: NudgeEnvironment = {
-    kernel: createCore({}) as CompressionCore,
+    // 本文件测 frames/copy 的转发，不测 benefit floor：fixture 的可折量远低于生产门禁。
+    nudgeMinFoldableTokens: 0,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     // ~77.5% usage for 12 messages: over-limit (>= 0.70) but below emergency
     // (0.85) → the NORMAL frame renders.
@@ -576,6 +578,10 @@ test('M4/prompts 14: engine-level — config.prompts reaches system prompt secti
   ctx.provide('tools' as never, { register: (tool: never) => tools.push(tool as never) } as never)
   ctx.plugin(AcpCompactionEngine as never, {
     modelContextLimit: 16000,
+    // 门禁不是本测试的对象：fixture 的可折量远低于生产阈值。
+    // 走 coreOverrides 而不是新键：它是 kernelConfigFor 里最后合并的通道，
+    // 能确保真正落到 kernel。
+    coreOverrides: { nudge: { minFoldableTokens: 0 } },
     prompts: {
       nudge: { normal: '引擎级自定义 {pct}' },
       systemPrompt: '引擎级系统提示\n{philosophy}',

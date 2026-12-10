@@ -44,7 +44,7 @@ import {
   type ToolEnvironment,
 } from '../src/tools.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { wholeSurfaceRangeView } from './helpers.ts'
+import { testCore, wholeSurfaceRangeView } from './helpers.ts'
 import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
 
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(label + 'b', seed + 100)
@@ -54,10 +54,11 @@ const NOTE = '## Task\nFold the consumed prefix and keep the ledger honest.\n'
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

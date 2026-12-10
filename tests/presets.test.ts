@@ -10,7 +10,7 @@ import { AcpStateStore } from '../src/state.ts'
 import { AcpCompactionEngine, resolveAcpConfig } from '../src/index.ts'
 import { acpCommand } from '../src/commands.ts'
 import { PRESETS, PRESET_NAMES, isPresetName, resolvePreset, type PresetName } from '../src/presets.ts'
-import { appendTurn, appendUser } from './helpers.ts'
+import { appendTurn, appendUser, testCore } from './helpers.ts'
 
 // --- Table integrity -------------------------------------------------------
 
@@ -284,7 +284,7 @@ function midSession(): Session {
 function nudgeEnvFor(preset?: PresetName) {
   const resolved = resolveAcpConfig({ ...(preset !== undefined ? { preset } : {}), modelContextLimit: 300000 })
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 300000,
     nudgeChangeFloorPct: resolved.nudgeChangeFloorPct,

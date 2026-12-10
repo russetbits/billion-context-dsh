@@ -25,15 +25,7 @@ import { eventsToCoreMessages, surfaceEventsOf } from '../src/messages.ts'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { createInitialState } from '../src/kernel/state.ts'
 import { defaultConfig, defaultCountTokens } from '../src/kernel/index.ts'
-import {
-  appendAssistant,
-  appendEmptyToolResult,
-  appendMultiToolCall,
-  appendToolResult,
-  appendTurn,
-  appendUser,
-  longText,
-} from './helpers.ts'
+import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 /** The seq dialect the engine's projection is allowed to produce. */
 const SEQ_ID = /^\d+(#.*)?$/
@@ -68,7 +60,7 @@ test('K-IDS-1: every projected DSH id is seq-derived — no content-hash id exis
 })
 
 test('K-IDS-2: no pipeline node renames a projected id', () => {
-  const kernel = createCore({}) as CompressionCore
+  const kernel = testCore() as CompressionCore
   const projected = eventsToCoreMessages(surfaceEventsOf(idDialectFixture()))
   const inboundIds = new Set(projected.map((message) => message.id))
   const ctx = {

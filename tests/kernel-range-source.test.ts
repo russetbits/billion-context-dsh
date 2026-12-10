@@ -27,7 +27,7 @@ import { allLogMessages, isRealUserTurn } from '../src/messages.ts'
 import { eventAtOf } from '../src/session-events.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { AcpStateStore } from '../src/state.ts'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 interface KernelProbe {
   readonly view: KernelRangeView
@@ -37,7 +37,7 @@ interface KernelProbe {
 
 /** Run the real kernel the way the engine does: full log, live state. */
 function kernelProbe(session: Session): KernelProbe {
-  const kernel = createCore({}) as CompressionCore
+  const kernel = testCore() as CompressionCore
   const store = new AcpStateStore()
   const state = store.stateFor(session)
   const turn = kernel.processTurn({

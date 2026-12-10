@@ -38,7 +38,7 @@ import { sessionEventsOf } from '../src/session-events.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { buildNudge } from '../src/nudge.ts'
 import { PRUNE_NOTE, stripOrphanedSurfaceToolMessages } from '../src/region.ts'
-import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText } from './helpers.ts'
+import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, testCore } from './helpers.ts'
 
 /** Append a user/message row with an arbitrary source payload; return its event. */
 function appendWithSource(session: Session, source: Record<string, unknown>): number {
@@ -146,7 +146,7 @@ function fakeAgent(session: Session): Agent {
 
 test('buildNudge writes the V4 producer kind on its durable nudge row', () => {
   // Small window + long history → the kernel recommends compression.
-  const env = { kernel: createCore({}) as CompressionCore, store: new AcpStateStore(), modelContextLimit: 4000 }
+  const env = { kernel: testCore() as CompressionCore, store: new AcpStateStore(), modelContextLimit: 4000 }
   const session = buildTextSession(12)
   const outcome = buildNudge(fakeAgent(session), env, new Map(), new Map())
   assert.ok(outcome !== null, 'a nudge is produced under pressure')

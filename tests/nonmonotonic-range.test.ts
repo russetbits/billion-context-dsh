@@ -30,17 +30,18 @@ import {
   shadowedSeqsOf,
 } from '../src/region.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 const SUMMARY = '## Task\nPinned regression: a value-inverted positional span must not read as a reversed call.\n'
   + '## Now\nAsserting positional-order semantics; done when the span resolves and lands.\n'
 
 function makeEnv(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

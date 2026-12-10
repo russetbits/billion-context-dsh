@@ -5,6 +5,24 @@
 
 import { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createCore, type CompressionCore } from '../src/kernel/index.ts'
+
+/**
+ * A kernel for tests that are NOT about the benefit floor.
+ *
+ * `nudge.minFoldableTokens` (default 24,576) silences a nudge whose largest
+ * pending tier cannot repay the interruption. That is the right default for a
+ * real session and the wrong default for a fixture built from a dozen short
+ * messages: the gate would swallow the very injection a pacing / tier /
+ * territory test is trying to observe, and the test would fail for a reason it
+ * does not claim to cover.
+ *
+ * The floor itself is covered explicitly by the CL-BF tests in
+ * `tests/nudge.test.ts`, which set the value they mean to exercise.
+ */
+export function testCore(overrides: Parameters<typeof createCore>[0] = {}): CompressionCore {
+  return createCore({ ...overrides, nudge: { minFoldableTokens: 0, ...overrides.nudge } } as never)
+}
 
 /** One message template: long enough to clear the kernel's min-compress gate
  *  (`compress.minCompressRange`, 1250 TOKENS since v0.3.0 — it used to be 5000 chars). */

@@ -12,6 +12,7 @@ export function defaultConfig(
       iterationThreshold: 15,
       force: "soft",
       changeFloorPct: 0.1,
+      minFoldableTokens: 24_576,
       emergencyThresholdPct: 0.95,
     },
     promotionThreshold: 5,
@@ -59,6 +60,8 @@ export function validateConfig(config: Config): string[] {
     );
   }
   if (
+    !Number.isFinite(config.nudge.minFoldableTokens) ||
+    config.nudge.minFoldableTokens < 0 ||
     !Number.isFinite(config.nudge.changeFloorPct) ||
     config.nudge.changeFloorPct <= 0 ||
     config.nudge.changeFloorPct > 1

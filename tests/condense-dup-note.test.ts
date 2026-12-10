@@ -14,7 +14,7 @@ import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { duplicateCondenseNoteVerdict } from '../src/condense-apply.ts'
 import { rebuildBlockLedger, shadowedSeqsOf, runCompactionTransaction } from '../src/region.ts'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
 
 const NOTE = [
   '## Task', 'Fix the duplicate-note defect on the condense path.',
@@ -27,10 +27,11 @@ const NOTE = [
 
 function env(): ToolEnvironment {
   return {
-    kernel: createCore({}) as CompressionCore,
+    kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
+    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }
