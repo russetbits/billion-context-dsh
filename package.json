@@ -1,6 +1,6 @@
 {
 	"name": "billion-context-dsh",
-	"version": "0.3.3",
+	"version": "0.3.4",
 	"description": "Active Context Pruning (ACP) for the DeepSeek Harness — model-driven context management as a CompactionEngine backend.",
 	"keywords": [
 		"deepseek",
@@ -124,10 +124,10 @@
 	},
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/matrikslee/billion-context-dsh.git"
+		"url": "git+https://github.com/russetbits/billion-context-dsh.git"
 	},
-	"homepage": "https://github.com/matrikslee/billion-context-dsh#readme",
+	"homepage": "https://github.com/russetbits/billion-context-dsh#readme",
 	"bugs": {
-		"url": "https://github.com/matrikslee/billion-context-dsh/issues"
+		"url": "https://github.com/russetbits/billion-context-dsh/issues"
 	}
 }

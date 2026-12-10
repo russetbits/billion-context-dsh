@@ -97,12 +97,33 @@ export interface FoldPlan {
     /** `foldCostTokens / reclaimTokens` — a REQUEST count, reported for display
      *  (M-3: payback is no longer a gate; the capacity gate is the only one). */
     readonly paybackRequests: number;
+    /** The same election ranked by RECLAIM instead of payback — the figure the
+     *  `condense` route actually lands, because condense takes the OLDEST prefix
+     *  rather than the cheapest single row. Reported alongside the payback pick so
+     *  the two directions cannot read as one recommendation (the table order is
+     *  latest-first, the condense pick is oldest-first, and a lone "best batch"
+     *  number made the tool look like it wanted the 3K row while 38K sat in the
+     *  same table — live session 2026-12-10). */
+    readonly maxReclaimTokens: number;
+    /** Rows in the max-reclaim election. */
+    readonly maxReclaimRows: number;
 }
 /** 手写摘要的常驻成本。2026-11-27 随信息优先口径放宽为 900（恢复对折叠收益的
  *  保守估计——note 是折掉的量里「省不回来」的部分，预算给大只会让 fold-plan
  *  更保守，不会压制 note 本身），与 src/condense-note.ts 的
  *  TYPICAL_HANDOFF_NOTE_TOKENS 保持同一依据。 */
 export declare const TYPICAL_NOTE_TOKENS = 900;
+/**
+ * The row that CONTAINS `range`, if any. Kernel ranges are cut at user turns and at
+ * protected rows, so one stretch of work can appear as both a wide span and a narrower
+ * span inside it (live 2026-12-10: `82msg 38253t` contained `40msg 16708t`). Folding the
+ * narrow row after the wide one pays a second fold for work already removed, so the table
+ * marks it. A pure function so the test pins the same judgement the renderer makes.
+ */
+export declare function nestedContainerOf<T extends {
+    readonly start: number;
+    readonly end: number;
+}>(ranges: readonly T[], range: T): T | undefined;
 /**
  * A-9 / M-1（2026-11-23~24）：批量折叠计划。
  *

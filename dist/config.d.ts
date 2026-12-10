@@ -36,6 +36,9 @@ export interface KernelConfigInput {
     readonly hostCompactionCeilingTokens?: number;
     /** Nudge window lower bound (usage fraction; validation only — the growth-driven trigger has no percentage floor). Kernel default: 0.45. */
     readonly nudgeChangeFloorPct?: number;
+    /** Silence a nudge whose largest pending tier cannot reclaim this many tokens.
+     *  Default 49,152 (kernel `nudge.minFoldableTokens`); 0 disables the floor. */
+    readonly nudgeMinFoldableTokens?: number;
     /** Nudge window upper bound — over-limit guarantee line. Kernel default: 0.75. */
     readonly nudgeMaxContextLimitPct?: number;
     /** Emergency nudge threshold (bypasses per-turn dedup; capped at 3 injections per user turn — issue #108). Kernel default: 0.95. */

@@ -223,6 +223,14 @@ export interface SeqCompressibleRange {
     readonly end: number;
     readonly count: number;
     readonly tokens: number;
+    /**
+     * The span's TEXT length in characters — exact, not an estimate. Every token
+     * figure here comes from `defaultCountTokens`, whose CJK bias is large enough
+     * (measured 2026-12-10: provider billed 0.69× our count on a Chinese session)
+     * that the model needs one number it can trust. Priced only for text: media
+     * blocks carry structural prices, not characters.
+     */
+    readonly chars: number;
     /** Share of messages that are tool messages (tool-call or tool-result), 0-100 — kernel `toolPct` parity. */
     readonly toolPct: number;
     /**

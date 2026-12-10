@@ -403,6 +403,7 @@ function defaultConfig(modelContextLimit, overrides = {}) {
       iterationThreshold: 15,
       force: "soft",
       changeFloorPct: 0.1,
+      minFoldableTokens: 49152,
       emergencyThresholdPct: 0.95
     },
     promotionThreshold: 5,
@@ -445,7 +446,7 @@ function validateConfig(config) {
       "nudge.maxContextLimitPct must not exceed nudge.emergencyThresholdPct"
     );
   }
-  if (!Number.isFinite(config.nudge.changeFloorPct) || config.nudge.changeFloorPct <= 0 || config.nudge.changeFloorPct > 1) {
+  if (!Number.isFinite(config.nudge.minFoldableTokens) || config.nudge.minFoldableTokens < 0 || !Number.isFinite(config.nudge.changeFloorPct) || config.nudge.changeFloorPct <= 0 || config.nudge.changeFloorPct > 1) {
     errors.push("nudge.changeFloorPct must be a fraction in (0, 1]");
   }
   if (config.promotionThreshold < 1) {
@@ -2593,8 +2594,10 @@ function decideNudge(input) {
   const maxPending = Math.max(0, t1Eff, t2Pen, t3Pen);
   const t2Count = tiers[2].targetBlocks.length;
   const t3Count = tiers[3].targetBlocks.length;
+  const foldableFloor = emergency ? 0 : config.nudge.minFoldableTokens;
+  const worthAsking = maxPending >= foldableFloor;
   let injectedTier = null;
-  if (ready) {
+  if (ready && worthAsking) {
     const t3Ready = config.tiers.enabled && (t3Count >= config.tiers.tier3Trigger || t3Pen > 0 && t3Pen >= t2Pen && t3Pen > t1Eff);
     const t2Ready = config.tiers.enabled && (t2Count >= config.tiers.tier2Trigger || t2Pen > 0 && t2Pen > t1Eff);
     injectedTier = t3Ready && t3Pen >= t2Pen ? 3 : t2Ready ? 2 : 1;
@@ -2606,6 +2609,8 @@ function decideNudge(input) {
     const label = emergency ? "EMERGENCY" : overLimit ? "OVER-LIMIT" : "CHANGE";
     const distill = injectedTier === 2 ? ` (T2: ${t2Count} tier-1 blocks)` : injectedTier === 3 ? ` (T3: ${t3Count} tier-2 blocks)` : "";
     reason = record > 0 && emergency ? `${label}: usage ${pct2}%${distill}` : `${label}: ${changeSince}t since the last nudge (floor ${floor})${record > 0 ? "" : ", no nudge shown yet"}, usage ${pct2}%${distill}`;
+  } else if (ready && !worthAsking) {
+    reason = `idle: foldable ${maxPending}t < minFoldableTokens ${foldableFloor}, usage ${pct2}%`;
   } else {
     reason = `idle: ${changeSince}t since the last nudge < floor ${floor}, usage ${pct2}%, max pending ${maxPending}`;
   }
@@ -4979,6 +4984,11 @@ function nodePriceOf(event, seq, mediaPriceOf) {
   const mediaPrice = attachments.images + attachments.files > 0 ? (mediaPriceOf?.(seq) ?? 0) + hostMediaStructuralPrice(mediaBlocksOfEvent(event)) : 0;
   return defaultCountTokens(extractEventText(event)) + mediaPrice;
 }
+function projectedCharsOf(event) {
+  let total = 0;
+  for (const message of projectEvent(event)) total += message.text?.length ?? 0;
+  return total;
+}
 var suffixCache = /* @__PURE__ */ new WeakMap();
 function cachedSuffixWalk(cache2, nodes, lastSeq, generation, mediaPriceOf, priceAt) {
   const cached = cache2.get(nodes);
@@ -5448,6 +5458,7 @@ function compressibleSegmentsOf(session, fromIndex, toIndex, protectedSeqs, medi
     const attachments = attachmentsOfEvent(event);
     const spills = spillPathsOfEvent(event).length;
     const tokens = nodePriceOf(event, seq, mediaPriceOf);
+    const chars = projectedCharsOf(event);
     const isTool = isToolEvent(event);
     if (current === null) {
       current = {
@@ -5455,6 +5466,7 @@ function compressibleSegmentsOf(session, fromIndex, toIndex, protectedSeqs, medi
         end: seq,
         count: 1,
         tokens,
+        chars,
         toolCount: isTool ? 1 : 0,
         images: attachments.images,
         files: attachments.files,
@@ -5466,6 +5478,7 @@ function compressibleSegmentsOf(session, fromIndex, toIndex, protectedSeqs, medi
       current.end = Math.max(current.end, seq);
       current.count += 1;
       current.tokens += tokens;
+      current.chars += chars;
       current.toolCount += isTool ? 1 : 0;
       current.spills += spills;
       current.images += attachments.images;
@@ -5523,6 +5536,7 @@ function buildCompressibleSeqRanges(session, kernelView, opts = {}) {
           end,
           count: segment.count,
           tokens: segment.tokens,
+          chars: segment.chars,
           toolPct: segment.count > 0 ? Math.round(segment.toolCount / segment.count * 100) : 0,
           tools: [...segment.toolNames.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)).slice(0, TOOL_NAME_LIMIT),
           images: segment.images,
@@ -5846,8 +5860,8 @@ var NUDGE_ALLOWED = {
 var RANGE_TABLE_ALLOWED = {
   header: /* @__PURE__ */ new Set(["surface"]),
   title: /* @__PURE__ */ new Set(["count"]),
-  line: /* @__PURE__ */ new Set(["start", "end", "count", "tokens", "toolPct", "textPct", "media", "foldCost", "payback", "tools"]),
-  plan: /* @__PURE__ */ new Set(["rows", "reclaim", "fold", "payback"]),
+  line: /* @__PURE__ */ new Set(["start", "end", "count", "tokens", "chars", "toolPct", "textPct", "media", "foldCost", "payback", "tools"]),
+  plan: /* @__PURE__ */ new Set(["rows", "reclaim", "fold", "payback", "maxReclaim", "maxRows"]),
   footer: /* @__PURE__ */ new Set()
 };
 var TOOLS_ALLOWED = {
@@ -6009,8 +6023,8 @@ var DEFAULT_PROMPTS = {
   rangeTable: {
     header: "Surface: {surface}",
     title: "Ranges ({count}, latest rewrite point first \u2014 folding a later row re-reads less; condense folds the OLDEST eligible prefix):",
-    line: "  - seq {start}..{end} \xB7 {count}msg ~{tokens}t tool{toolPct}%{media}{tools}",
-    plan: "Best batch here: {rows} row(s) in ONE call \u2192 ~{reclaim}t less on every later request; one fold pays the re-prefill once for the whole batch.",
+    line: "  - seq {start}..{end} \xB7 {count}msg ~{tokens}t (exact {chars}ch) tool{toolPct}%{media}{tools}",
+    plan: "Best batch here: {rows} row(s) in ONE call \u2192 ~{reclaim}t less on every later request; one fold pays the re-prefill once for the whole batch. `condense` takes the OLDEST prefix instead: {maxRows} row(s) \u2192 ~{maxReclaim}t \u2014 equal figures mean one call covers both routes; otherwise pick the room or the cheapest step.",
     footer: `A fold re-prefills every token AFTER its rewrite point, once \u2014 priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed \u2014 carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor \u2014 a "below floor" row strands the working set. Folding late is worse: at the host's 0.8\xD7 line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.`
   },
   tools: {
@@ -6215,6 +6229,7 @@ function foldPricingFor(input) {
 function kernelConfigFor(input) {
   const nudgePatch = {};
   if (input.nudgeChangeFloorPct !== void 0) nudgePatch.changeFloorPct = input.nudgeChangeFloorPct;
+  if (input.nudgeMinFoldableTokens !== void 0) nudgePatch.minFoldableTokens = input.nudgeMinFoldableTokens;
   if (input.nudgeMaxContextLimitPct !== void 0) nudgePatch.maxContextLimitPct = input.nudgeMaxContextLimitPct;
   if (input.nudgeEmergencyThresholdPct !== void 0) nudgePatch.emergencyThresholdPct = input.nudgeEmergencyThresholdPct;
   const overrides = {};
@@ -6391,11 +6406,12 @@ function foldBillPhrase(session) {
 function lastFoldBillOf(session) {
   return lastFoldBill.get(session);
 }
-function billedRatioOf(session) {
-  return pairedInflation(session) ?? 1;
+function displayInflation(session) {
+  const pair = requestPairs.get(session);
+  if (pair === void 0) return void 0;
+  return Math.min(MAX_TOKENIZER_INFLATION, pair.billed / pair.surface);
 }
-function caliberLabelOf(session) {
-  const ratio2 = pairedInflation(session);
+function caliberNameOf(ratio2) {
   return ratio2 === void 0 ? "local-est" : `provider-est (x${ratio2.toFixed(2)})`;
 }
 function billedTokens(tokens, ratio2) {
@@ -6566,12 +6582,16 @@ function mediaSuffixOf(range) {
   return ` [${parts.join(" | ")}]`;
 }
 var TYPICAL_NOTE_TOKENS = 900;
+function nestedContainerOf(ranges, range) {
+  return ranges.find((other) => other !== range && other.start <= range.start && other.end >= range.end && (other.start < range.start || other.end > range.end));
+}
 function foldPlanOf(ranges, notesTokens = TYPICAL_NOTE_TOKENS, pricing) {
   const usable = ranges.filter((range) => !range.belowFloor);
   if (usable.length === 0) return null;
   const ordered = [...usable].sort((a, b) => a.start - b.start);
   const floor = pricing?.floorTokens;
   let best = null;
+  let biggest = null;
   for (let index = 0; index < ordered.length; index += 1) {
     const set = [];
     let lastEnd = Number.NEGATIVE_INFINITY;
@@ -6594,6 +6614,9 @@ function foldPlanOf(ranges, notesTokens = TYPICAL_NOTE_TOKENS, pricing) {
     const kept = Math.max(0, surfaceTotal - reclaim - notesTokens);
     if (reclaim < MIN_CONDENSE_SPAN_TOKENS) continue;
     if (belowSurfaceFloor(surfaceTotal, kept, floor)) continue;
+    if (biggest === null || reclaim > biggest.reclaim + 1e-9 || Math.abs(reclaim - biggest.reclaim) < 1e-9 && cost < biggest.cost) {
+      biggest = { reclaim, cost, set };
+    }
     const payback = cost / reclaim;
     if (best === null || payback < best.payback - 1e-9 || Math.abs(payback - best.payback) < 1e-9 && reclaim > best.reclaim) {
       best = { payback, reclaim, cost, set };
@@ -6604,7 +6627,9 @@ function foldPlanOf(ranges, notesTokens = TYPICAL_NOTE_TOKENS, pricing) {
     rows: best.set.length,
     reclaimTokens: best.reclaim,
     foldCostTokens: Math.round(best.cost),
-    paybackRequests: best.payback
+    paybackRequests: best.payback,
+    maxReclaimTokens: Math.round(biggest?.reclaim ?? best.reclaim),
+    maxReclaimRows: biggest?.set.length ?? best.set.length
   };
 }
 function meterMediaPriceResolver(agent, session) {
@@ -6621,7 +6646,8 @@ function paybackTextOf(foldCostTokens, tokens) {
   return (Math.round(value * 10) / 10).toFixed(1);
 }
 function rangeTable(session, kernelView, prompts = DEFAULT_RESOLVED, mediaPriceOf, foldPricing) {
-  const ratio2 = billedRatioOf(session);
+  const paired = displayInflation(session);
+  const ratio2 = paired ?? 1;
   const billed = (tokens) => Math.round(tokens * ratio2);
   const netOf = (range) => range.netSavingTokens ?? Math.max(0, range.tokens - (range.reinjectTokens ?? 0));
   const carriersOnSurface = surfaceCarrierEntries(session);
@@ -6664,18 +6690,25 @@ function rangeTable(session, kernelView, prompts = DEFAULT_RESOLVED, mediaPriceO
     distillLine,
     prompts.rangeTable.footer
   ].join("\n");
-  if (allRanges.length === 0) return distillOnlyTable();
+  const strandedRanges = allRanges.filter((range) => range.tokens < MIN_CONDENSE_SPAN_TOKENS);
+  const strandedTokens = strandedRanges.reduce((sum, range) => sum + range.tokens, 0);
+  const strandedLine = strandedRanges.length === 0 ? [] : ["below-floor: " + strandedRanges.length + " span(s), ~" + billed(strandedTokens) + "t in total \u2014 each too small for a row of its own (a note-carrying fold needs " + billed(MIN_CONDENSE_SPAN_TOKENS) + "t), but `condense` folds the oldest prefix and absorbs these spans into that batch, so none of them is unreachable."];
+  const withStranded = (table) => strandedLine.length === 0 ? table : [table, ...strandedLine].filter((line) => line !== "").join("\n");
+  if (allRanges.length === 0) return withStranded(distillOnlyTable());
   const candidates = allRanges.filter((range) => range.tokens >= MIN_CONDENSE_SPAN_TOKENS);
-  if (candidates.length === 0) return distillOnlyTable();
+  if (candidates.length === 0) return withStranded(distillOnlyTable());
   const ranges = [...candidates].sort((a, b) => a.foldCostTokens - b.foldCostTokens || a.start - b.start).slice(0, 6);
   const plan = foldPlanOf(ranges, TYPICAL_NOTE_TOKENS, foldPricing);
   const obstacleLine = liveCarriers >= 2 && plan === null ? [`obstacle: barriers ${liveCarriers}, no plain fold clears the working-set gate (each foldable stretch is under the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t a note-carrying fold needs) \u2014 distill explicitly instead: ` + (distillLine === null ? `name single carriers instead: compress({ content: [{ startSeq: 'bN', summary }] }) over the checkpoint seqs acp_status lists (block-id boundaries are the tier-2 distill path \u2014 condense itself refuses to fold across them).` : "copy the endpoints from the distill line below (block-id boundaries are the tier-2 distill path \u2014 condense itself refuses to fold across them).")] : [];
-  const lines = ranges.map(
+  const lineTexts = ranges.map(
     (range) => renderTemplate(prompts.rangeTable.line, {
       start: range.start,
       end: range.end,
       count: range.count,
       tokens: billed(range.tokens),
+      // EXACT: characters are counted, never estimated. Tokens above are our
+      // CJK-biased estimate converted by the measured ratio — close, not certain.
+      chars: range.chars.toLocaleString("en-US"),
       toolPct: range.toolPct,
       textPct: 100 - range.toolPct,
       media: mediaSuffixOf(range),
@@ -6689,6 +6722,10 @@ function rangeTable(session, kernelView, prompts = DEFAULT_RESOLVED, mediaPriceO
       tools: toolsSuffixOf(range)
     })
   );
+  const lines = lineTexts.map((text, index) => {
+    const container = nestedContainerOf(ranges, ranges[index]);
+    return container === void 0 ? text : text + " \u2282 inside seq " + container.start + ".." + container.end + " (folding that row already takes this one)";
+  });
   const printedQuotes = prompts.rangeTable.line.includes("{foldCost}") ? ranges.map((range) => ({ start: range.start, end: range.end, foldCostTokens: billed(range.foldCostTokens) })) : [];
   const tableNodes = session.surface.nodes;
   rememberRangeQuotes(
@@ -6700,13 +6737,20 @@ function rangeTable(session, kernelView, prompts = DEFAULT_RESOLVED, mediaPriceO
     // 前导空串元素产生 nudge 中范围表前的唯一空行(§4:parts 层不再加分隔)。
     "",
     renderTemplate(prompts.rangeTable.header, { surface: surfaceSummary(session) }),
+    // What each number IS, said once and plainly. The token figure is our own
+    // counter converted by the measured ratio (an estimate, CJK-biased); the
+    // character count is measured, not guessed. The model does arithmetic on
+    // these, so it must know which one it can trust.
+    paired === void 0 ? 'Row size: the token figure is a RAW LOCAL ESTIMATE (no provider bill paired yet, so the rows can add up to MORE than the billed Context above); the "exact Nch" character count is MEASURED.' : 'Row size: the token figure is an ESTIMATE (our counter, calibrated by the last provider bill); the "exact Nch" character count is MEASURED.',
     renderTemplate(prompts.rangeTable.title, { count: ranges.length }),
     ...lines,
     ...plan === null ? [] : [renderTemplate(prompts.rangeTable.plan, {
       rows: plan.rows,
       reclaim: billed(plan.reclaimTokens),
       fold: billed(plan.foldCostTokens),
-      payback: plan.paybackRequests.toFixed(1)
+      payback: plan.paybackRequests.toFixed(1),
+      maxReclaim: billed(plan.maxReclaimTokens),
+      maxRows: plan.maxReclaimRows
     })],
     // The explicit DISTILL candidate (table-election alignment, 2026-11-27): a
     // dedicated line advertising the oldest..newest carrier pair so the model
@@ -6718,6 +6762,7 @@ function rangeTable(session, kernelView, prompts = DEFAULT_RESOLVED, mediaPriceO
     // distils them (tier 2 — the originals behind them are gone). Advertised separately
     // from the rows because it is NOT a row and must not be compared with one.
     ...obstacleLine,
+    ...strandedLine,
     prompts.rangeTable.footer
   ].join("\n");
 }
@@ -6817,6 +6862,16 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
   if (foldAwaitingBill(session) || billPredatesLatestRewrite(session)) {
     unwindRecord();
     return null;
+  }
+  if (nudge.breakdown?.emergencyOverride !== 1) {
+    const floorTokens = config.nudge.minFoldableTokens;
+    if (floorTokens > 0) {
+      const actionable = actionableFoldVolume(session, config.preserveRecentMessages, foldPricingFor(env));
+      if (actionable.tokens < floorTokens) {
+        unwindRecord();
+        return null;
+      }
+    }
   }
   const mediaPriceOf = meterMediaPriceResolver(agent, session);
   const checkpointNodes = surfaceEvents.filter(isCheckpointNode);
@@ -8111,7 +8166,10 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
         guardedRowCount: guarded.size,
         // an earlier pass G9: the refusal prints the SAME caliber the rows next to it
         // print, so a floor and a run size are comparable in one sentence.
-        caliber: { ratio: billedRatioOf(session), label: caliberLabelOf(session) }
+        // DISPLAY ratio (a review pass F1): the refusal is read beside the range
+        // table, so it must speak the caliber the table printed. The capacity
+        // GATE keeps `billedRatioOf` — a fit check must stay conservative.
+        caliber: { ratio: displayInflation(session) ?? 1, label: caliberNameOf(displayInflation(session)) }
       }),
       candidates: ranges.slice(0, 6),
       ...nearest === void 0 || payback === null ? {} : {
@@ -8236,9 +8294,10 @@ function duplicateCondenseNoteVerdict(session, items) {
 async function handleCompress(env, args, exec) {
   const agent = requireAgent(exec);
   const session = agent.session;
-  const billedRatio = billedRatioOf(session);
+  const displayRatio = displayInflation(session);
+  const billedRatio = displayRatio ?? 1;
   const billed = (tokens) => Math.round(tokens * billedRatio);
-  const caliber = caliberLabelOf(session);
+  const caliber = caliberNameOf(displayRatio);
   stripOrphanedSurfaceToolMessages(session, openToolCallIds(session));
   const state = env.store.stateFor(session);
   const coreMessages = allLogMessages(session);
@@ -8303,7 +8362,7 @@ async function handleCompress(env, args, exec) {
     const gateFailed = !pick.gates.capacity;
     if (gateFailed && !forced) {
       const requestLive = lastRequestInput(session);
-      return { text: condenseFloorRefusal(pick, floor, requestLive > 0 ? requestLive : void 0, { ratio: billedRatio, label: caliberLabelOf(session) }) };
+      return { text: condenseFloorRefusal(pick, floor, requestLive > 0 ? requestLive : void 0, { ratio: billedRatio, label: caliber }) };
     }
     const noteTokens = defaultCountTokens(withSummaryFramePrefix(note));
     const weightBase = pick.kind === "distill" ? Math.max(pick.tokens, MIN_CONDENSE_SPAN_TOKENS) : pick.tokens;
@@ -9154,10 +9213,37 @@ async function handleStatus(env, rawArgs, exec) {
     visibleSummaryIds
   });
   const lines = [report];
+  {
+    const refs = turn.state.messageRefs;
+    const byRaw = refs.byRaw;
+    let first;
+    let last;
+    for (const seq of session.surface.nodes) {
+      if (byRaw[String(seq)] === void 0) continue;
+      first ??= seq;
+      last = seq;
+    }
+    if (first !== void 0 && last !== void 0) {
+      const all = buildCompressibleSeqRanges(
+        session,
+        { ranges: [{ startRef: byRaw[String(first)], endRef: byRaw[String(last)] }], refs: { byRef: refs.byRef } },
+        { foldStaleInstructionRows: true }
+      );
+      const stranded = all.filter((range) => range.tokens < MIN_CONDENSE_SPAN_TOKENS);
+      if (stranded.length > 0) {
+        const total = stranded.reduce((sum, range) => sum + range.tokens, 0);
+        lines.push("", "Below the per-range floor: " + stranded.length + " span(s), ~" + Math.round(total) + "t in total \u2014 no span is large enough to be a row of its own, but `condense` folds the oldest prefix and absorbs them into that batch, so they are reachable.");
+      }
+    }
+  }
   if (args.scope === void 0) {
     const nudge = turn.nudge;
     if (nudge !== void 0) {
-      lines.push("", `Nudge: ${nudge.shouldInject ? "ACTIVE" : "idle"} \u2014 ${nudge.reason}`);
+      const nudgeFloor = kernelConfigFor(env).nudge.minFoldableTokens;
+      const muted = nudge.shouldInject && nudge.breakdown?.emergencyOverride !== 1 && nudgeFloor > 0 && actionableFoldVolume(session, kernelConfigFor(env).preserveRecentMessages, foldPricingFor(env)).tokens < nudgeFloor;
+      const verdict = muted ? "muted" : nudge.shouldInject ? "ACTIVE" : "idle";
+      const note = muted ? `the change gate would fire, but the actionable fold volume is under the ${nudgeFloor}t floor every fold must repay \u2014 no nudge is injected, and the emergency band would bypass this floor` : nudge.reason;
+      lines.push("", `Nudge: ${verdict} \u2014 ${note}`);
     }
     const carriersOnSurface = surfaceCarrierEntries(session);
     const checkpointRows = carriersOnSurface.filter((carrier) => carrier.entry.kernelBlockId !== null).map((carrier) => `${carrier.entry.kernelBlockId} \u2192 seq ${carrier.entry.summarySeq}`);
@@ -9188,7 +9274,9 @@ async function handleStatus(env, rawArgs, exec) {
     lines.push("", `Total request input: ${totalRequestInput(usage)}`);
   }
   const live = lastRequestInput(session);
-  const billedRatio = billedRatioOf(session);
+  const displayRatio = displayInflation(session);
+  const billedRatio = displayRatio ?? 1;
+  const caliber = caliberNameOf(displayRatio);
   const billed = (tokens) => Math.round(tokens * billedRatio);
   const peak = peakRequestInput(session);
   const statusWindow = env.windowFor !== void 0 ? await env.windowFor(agent) : void 0;
@@ -9216,7 +9304,7 @@ async function handleStatus(env, rawArgs, exec) {
       sizeParts.push(`window ${contextLimit} (${pct2(live, contextLimit)} used)`, `room ${Math.max(0, contextLimit - live)}`);
     }
   }
-  if (sizeParts.length > 0) lines.push("", `Request input sizes: ${sizeParts.join(" | ")} (live/peak are the billed request header; the fold figures below are this engine's estimate, ${caliberLabelOf(session)})`);
+  if (sizeParts.length > 0) lines.push("", `Request input sizes: ${sizeParts.join(" | ")} (live/peak are the billed request header; the fold figures below are this engine's estimate, ${caliber})`);
   const statusPricing = foldPricingFor({ ...env, modelContextLimit: contextLimit });
   const floorTokens = statusPricing.floorTokens;
   const foldBill = lastFoldBillOf(session);
@@ -9224,10 +9312,10 @@ async function handleStatus(env, rawArgs, exec) {
   if (floorTokens !== void 0 && floorTokens > 0) {
     const floorShown = billed(floorTokens);
     const close = live > 0 && live < floorShown * 2;
-    lines.push("", `Fold floor (${caliberLabelOf(session)}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? " \u2014 close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing" : ""})` : ""}`);
+    lines.push("", `Fold floor (${caliber}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? " \u2014 close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing" : ""})` : ""}`);
   }
   const actionable = actionableFoldVolume(session, 5, statusPricing);
-  lines.push("", actionable.tokens > 0 ? `Actionable fold volume (${caliberLabelOf(session)}): ${billed(actionable.tokens)}t \u2014 the largest single fold the current guards and the working-set floor allow (${actionable.runs} of ${actionable.candidates} unguarded run(s) clear the gates). The kernel ready figure above is a cross-barrier pending sum, not a foldable amount.` : `Actionable fold volume (${caliberLabelOf(session)}): 0t \u2014 no unguarded run clears both the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t election minimum and the working-set floor, so a fold would be refused; the kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`);
+  lines.push("", actionable.tokens > 0 ? `Actionable fold volume (${caliber}): ${billed(actionable.tokens)}t \u2014 the largest single fold the current guards and the working-set floor allow (${actionable.runs} of ${actionable.candidates} unguarded run(s) clear the gates). The kernel ready figure above is a cross-barrier pending sum, not a foldable amount.` : `Actionable fold volume (${caliber}): 0t \u2014 no unguarded run clears both the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t election minimum and the working-set floor, so a fold would be refused; the kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`);
   if (statusWindow?.hostPressureDiag !== void 0) {
     lines.push("", statusWindow.hostHeadroom === void 0 || statusWindow.hostThresholdRatio === void 0 ? `Host pressure: no ceiling (${statusWindow.hostPressureDiag}) \u2014 the denominator is the ${statusWindow.source} window${statusWindow.outputReserved !== void 0 ? ` minus ${statusWindow.outputReserved} output reservation` : ""}, which is NOT necessarily where the host auto-compacts.` : `Host pressure: ceiling = min(raw ${statusWindow.rawLimit ?? contextLimit}\xD7${statusWindow.hostThresholdRatio}, raw \u2212 ${statusWindow.outputReserved ?? 0} output \u2212 ${statusWindow.hostHeadroom} host headroom) = ${contextLimit}, source ${statusWindow.hostPressureSource} (${statusWindow.hostCeilingByRatio ? "thresholdRatio is the binding side" : "headroom is the binding side"}; ${statusWindow.hostPressureDiag}).`);
   }
@@ -10140,6 +10228,7 @@ function resolvePresetThresholds(base, config) {
   return {
     ...base,
     nudgeChangeFloorPct: config.nudgeChangeFloorPct ?? preset.nudgeChangeFloorPct,
+    nudgeMinFoldableTokens: config.nudgeMinFoldableTokens,
     nudgeMaxContextLimitPct: config.nudgeMaxContextLimitPct ?? preset.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: config.nudgeEmergencyThresholdPct ?? preset.nudgeEmergencyThresholdPct
   };

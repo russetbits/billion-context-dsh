@@ -1,8 +1,8 @@
 # billion-context-dsh
 
-> **🔧 Maintained fork** — this is the DSH-specific adapter line, maintained under [matrikslee/billion-context-dsh](https://github.com/matrikslee/billion-context-dsh) and tracking the DSH host release line. The unified upstream [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context) covers pi / OpenCode / Claude Code and other hosts; the compression core lives in this repo as `src/kernel/`, so a kernel defect is an ordinary change here — there is no kernel upstream to file against.
+> **🔧 Maintained fork** — this is the DSH-specific adapter line, maintained under [russetbits/billion-context-dsh](https://github.com/russetbits/billion-context-dsh) and tracking the DSH host release line. The unified upstream [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context) covers pi / OpenCode / Claude Code and other hosts; the compression core lives in this repo as `src/kernel/`, so a kernel defect is an ordinary change here — there is no kernel upstream to file against.
 
-> **⚠️ Beta notice** — this project (latest released tag: v0.3.3) and the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) are both in **public beta**: do not use in engineering / production environments.
+> **⚠️ Beta notice** — this project (latest released tag: v0.3.4) and the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) are both in **public beta**: do not use in engineering / production environments.
 
 **Model-driven context management (Active Context Pruning / ACP) for the DeepSeek Harness.** The model decides *when* and *what* to compress — not a hard limit. Ported from [billion-context-pi](https://github.com/ranxianglei/billion-context-pi) (by [ranxianglei](https://github.com/ranxianglei), MIT); the compression core started as [acp-kernel](https://github.com/ranxianglei/acp-kernel) and is now this repo's own source (`src/kernel/`, no dependency, no pin).
 
@@ -20,7 +20,7 @@
 
 ## 🔗 Quick links
 
-- **Repository**: [github.com/matrikslee/billion-context-dsh](https://github.com/matrikslee/billion-context-dsh)
+- **Repository**: [github.com/russetbits/billion-context-dsh](https://github.com/russetbits/billion-context-dsh)
 - **npm**: [billion-context-dsh](https://www.npmjs.com/package/billion-context-dsh)（版本以仓库 tag 为准，不在此钉死）
-- **Releases**: [matrikslee/billion-context-dsh/releases](https://github.com/matrikslee/billion-context-dsh/releases) — 本 fork 自己的发布；转手前的历史（含上游 issue/PR 编号）在 [Tyan66666/billion-context-dsh](https://github.com/Tyan66666/billion-context-dsh)
+- **Releases**: [russetbits/billion-context-dsh/releases](https://github.com/russetbits/billion-context-dsh/releases) — 本 fork 自己的发布；转手前的历史（含上游 issue/PR 编号）在 [Tyan66666/billion-context-dsh](https://github.com/Tyan66666/billion-context-dsh)
 - **Upstream**: [billion-context-pi](https://github.com/ranxianglei/billion-context-pi) · [acp-kernel](https://github.com/ranxianglei/acp-kernel) · [opencode-acp](https://github.com/ranxianglei/opencode-acp) · [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
