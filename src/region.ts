@@ -37,6 +37,7 @@ import {
   isSkillCatalogRow,
   isAcpNudgeRow,
   toolCallIdOfResultEvent,
+  projectEvent,
   toolCallsOf,
   withSummaryFramePrefix,
 } from './messages.ts'
@@ -801,6 +802,14 @@ export interface SeqCompressibleRange {
   readonly end: number
   readonly count: number
   readonly tokens: number
+  /**
+   * The span's TEXT length in characters — exact, not an estimate. Every token
+   * figure here comes from `defaultCountTokens`, whose CJK bias is large enough
+   * (measured 2026-12-10: provider billed 0.69× our count on a Chinese session)
+   * that the model needs one number it can trust. Priced only for text: media
+   * blocks carry structural prices, not characters.
+   */
+  readonly chars: number
   /** Share of messages that are tool messages (tool-call or tool-result), 0-100 — kernel `toolPct` parity. */
   readonly toolPct: number
   /**
@@ -1357,6 +1366,18 @@ function nodePriceOf(
     ? (mediaPriceOf?.(seq) ?? 0) + hostMediaStructuralPrice(mediaBlocksOfEvent(event))
     : 0
   return defaultCountTokens(extractEventText(event)) + mediaPrice
+}
+
+/**
+ * Characters the PROVIDER sees for one surface event — the projection's own text,
+ * so a `tool-call` row's serialized `arguments` are included (they are resent on
+ * every request). Media blocks contribute their deterministic placeholder only;
+ * their visual cost is a token-side surcharge and is never characters.
+ */
+function projectedCharsOf(event: NonNullable<ReturnType<typeof eventAtOf>>): number {
+  let total = 0
+  for (const message of projectEvent(event)) total += message.text?.length ?? 0
+  return total
 }
 
 // Suffix prices of the current surface in surface order: suffix[i] is the price
@@ -2290,6 +2311,7 @@ interface CompressibleSegment {
   end: number
   count: number
   tokens: number
+  chars: number
   toolCount: number
   images: number
   files: number
@@ -2365,6 +2387,16 @@ function compressibleSegmentsOf(
     const attachments = attachmentsOfEvent(event)
     const spills = spillPathsOfEvent(event).length
     const tokens = nodePriceOf(event, seq, mediaPriceOf)
+    // The PROJECTED text — what the provider is actually asked to read — not the
+    // priced text. `extractEventText` deliberately skips a `tool-call` block's
+    // `arguments` (they are pricing-irrelevant: the kernel prices the call row from
+    // its text), but they ARE sent on every request (`stringifyArgs` in
+    // `projectEvent`). Measured on four real sessions (2026-12-10): tool-call
+    // arguments are 20%-48% of a tool-heavy span's projected characters, and tool
+    // spans are the ones the model most wants to fold. A char count that omits
+    // them understates exactly the rows it should be trusted on — and the
+    // range-table note calls this column MEASURED.
+    const chars = projectedCharsOf(event)
     const isTool = isToolEvent(event)
     if (current === null) {
       current = {
@@ -2372,6 +2404,7 @@ function compressibleSegmentsOf(
         end: seq,
         count: 1,
         tokens,
+        chars,
         toolCount: isTool ? 1 : 0,
         images: attachments.images,
         files: attachments.files,
@@ -2383,6 +2416,7 @@ function compressibleSegmentsOf(
       current.end = Math.max(current.end, seq)
       current.count += 1
       current.tokens += tokens
+      current.chars += chars
       current.toolCount += isTool ? 1 : 0
       current.spills += spills
       current.images += attachments.images
@@ -2492,6 +2526,7 @@ export function buildCompressibleSeqRanges(
           end,
           count: segment.count,
           tokens: segment.tokens,
+          chars: segment.chars,
           toolPct: segment.count > 0 ? Math.round((segment.toolCount / segment.count) * 100) : 0,
           tools: [...segment.toolNames.entries()]
             .map(([name, count]) => ({ name, count }))

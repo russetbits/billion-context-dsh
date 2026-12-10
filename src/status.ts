@@ -26,7 +26,7 @@ import { resolveTokenCount } from './nudge.ts'
 
 import { attachmentsOfEvent } from './messages.ts'
 import { allLogMessages, buildToolCallIndex, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from './messages.ts'
-import { billedRatioOf, caliberLabelOf, lastFoldBillOf, lastRequestInput, peakRequestInput, providerUsage, totalRequestInput } from './usage.ts'
+import { caliberNameOf, displayInflation, lastFoldBillOf, lastRequestInput, peakRequestInput, providerUsage, totalRequestInput } from './usage.ts'
 import { rebuildBlockLedger, MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, surfaceCarrierEntries, surfaceSummary } from './region.ts'
 import { sessionEventsOf } from './session-events.ts'
 import { DEFAULT_TOOL_PARAM_TEXTS } from './prompts.ts'
@@ -219,7 +219,15 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     // converted to the provider-billed count, so a floor, a row size, and a live figure
     // can be compared without silently mixing two token vocabularies (an earlier pass P3). The
     // gate itself still runs on the local count — only the printed number converts.
-    const billedRatio = billedRatioOf(session)
+    // DISPLAY ratio (a review pass F2): this panel is read next to the nudge's range table,
+    // which prices rows with `displayInflation` — the measured ratio without the safety
+    // floor. Using the floor here printed `provider-est (x1.05)` beside rows priced at
+    // x0.69 in the SAME turn: a 1.52x gap between two numbers the model is meant to
+    // compare. The gate (`condense-elect`) keeps `billedRatioOf` — it must stay
+    // conservative; only the printed conversion follows the measurement.
+    const displayRatio = displayInflation(session)
+    const billedRatio = displayRatio ?? 1
+    const caliber = caliberNameOf(displayRatio)
     const billed = (tokens: number): number => Math.round(tokens * billedRatio)
     const peak = peakRequestInput(session)
     const statusWindow = env.windowFor !== undefined ? await env.windowFor(agent) : undefined
@@ -281,7 +289,7 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     }
     // G1 口径标注（M-3）：上面的 live/peak/window 都是计费与路由的真值；下面两行（折叠
     // 下限与可折量）是本引擎的 tokenCount 估算，换算系数单独标注，两者不可直接相加。
-    if (sizeParts.length > 0) lines.push('', `Request input sizes: ${sizeParts.join(' | ')} (live/peak are the billed request header; the fold figures below are this engine's estimate, ${caliberLabelOf(session)})`)
+    if (sizeParts.length > 0) lines.push('', `Request input sizes: ${sizeParts.join(' | ')} (live/peak are the billed request header; the fold figures below are this engine's estimate, ${caliber})`)
     // The working-set floor is what makes a fold REFUSE, but it was only visible inside a nudge —
     // and a nudge only fires above the pressure threshold, so on a mid-pressure session the model
     // sees neither the range table nor the floor and calls `condense` blind (a review pass).
@@ -307,7 +315,7 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
       // in THIS diff already say "the WHOLE visible figure" — two model-visible lines
       // contradicting each other is the exact trap M2/BUG-2 remove. Now states the capacity
       // caliber; floorShown was always the gate's own number (foldPricingFor().floorTokens) and stays.
-      lines.push('', `Fold floor (${caliberLabelOf(session)}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
+      lines.push('', `Fold floor (${caliber}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
     }
     // an earlier pass G8: the kernel `ready` figure printed above sums pending tokens across
     // EVERY compressible fragment, so a barrier-rich surface can read
@@ -319,8 +327,8 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     // never touches `buildCompressibleSeqRanges`, whose orphan strip APPENDS prune events.
     const actionable = actionableFoldVolume(session, 5, statusPricing)
     lines.push('', actionable.tokens > 0
-      ? `Actionable fold volume (${caliberLabelOf(session)}): ${billed(actionable.tokens)}t — the largest single fold the current guards and the working-set floor allow (${actionable.runs} of ${actionable.candidates} unguarded run(s) clear the gates). The kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`
-      : `Actionable fold volume (${caliberLabelOf(session)}): 0t — no unguarded run clears both the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t election minimum and the working-set floor, so a fold would be refused; the kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`)
+      ? `Actionable fold volume (${caliber}): ${billed(actionable.tokens)}t — the largest single fold the current guards and the working-set floor allow (${actionable.runs} of ${actionable.candidates} unguarded run(s) clear the gates). The kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`
+      : `Actionable fold volume (${caliber}): 0t — no unguarded run clears both the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t election minimum and the working-set floor, so a fold would be refused; the kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`)
   // The denominator's provenance, shown whenever a host-pressure lookup ran at
   // all: the ceiling can be the HOST's trigger line, and when it is NOT the
   // model is being nudged against a budget wider than the one that will actually

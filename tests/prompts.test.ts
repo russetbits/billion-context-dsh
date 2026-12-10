@@ -254,8 +254,9 @@ test('M4/prompts 4: range table snapshot (with ranges) and zero-range early retu
     rangeTable(paged, wholeSurfaceRangeView(paged)),
     `
 Surface: 12 nodes, seqs 1..12
+Row size: the token figure is a RAW LOCAL ESTIMATE (no provider bill paired yet, so the rows can add up to MORE than the billed Context above); the "exact Nch" character count is MEASURED.
 Ranges (1, latest rewrite point first — folding a later row re-reads less; condense folds the OLDEST eligible prefix):
-  - seq 1..7 · 7msg ~7227t tool0%
+  - seq 1..7 · 7msg ~7227t (exact 28,902ch) tool0%
 Best batch here: 1 row(s) in ONE call → ~7227t less on every later request; one fold pays the re-prefill once for the whole batch.
 A fold re-prefills every token AFTER its rewrite point, once — priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed — carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor — a "below floor" row strands the working set. Folding late is worse: at the host's 0.8× line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.`
   )
@@ -623,6 +624,24 @@ test('M4/prompts 15: engine construction fails fast on a template typo', () => {
  * slot while the default template renders `{foldCost}` — a user copying the default string into
  * a custom `prompts.rangeTable.line` (or writing `{foldCost}` themselves) threw at startup.
  */
+/**
+ * 通用守护（a review pass.7）。上面那条只钉住 {foldCost} 一个槽 —— 而同一个 bug
+ * 又复发了一次：默认 line 模板改用 `{chars}` 后，`RANGE_TABLE_ALLOWED.line` 忘了
+ * 加，于是**照默认模板改一个字**的用户会在 resolvePrompts 里被拒、index.ts 构造期
+ * 抛错、整个引擎加载失败（catch 不到）。
+ *
+ * 正确的守护不是逐个槽点名，而是断言「默认值本身永远合法」：默认模板必然入库、
+ * 必然被大量用户复制，它一旦不被自己的白名单接受，就是必现的启动崩溃。
+ */
+test('M4/prompts: every DEFAULT range-table template is accepted verbatim (copying a default can never brick startup)', () => {
+  for (const key of ['header', 'title', 'line', 'plan', 'footer'] as const) {
+    assert.doesNotThrow(
+      () => resolvePrompts({ rangeTable: { [key]: DEFAULT_PROMPTS.rangeTable[key] } }),
+      `the default rangeTable.${key} must pass its own whitelist — a user copying it verbatim cannot be rejected`,
+    )
+  }
+})
+
 test('M4/prompts: a custom rangeTable.line may use the {foldCost} slot the default renders', () => {
   const resolved = resolvePrompts({
     rangeTable: { line: '  - seq {start}..{end} \u00b7 {count}msg ~{tokens}t tool{toolPct}%{media} \u00b7 fold ~{foldCost}' },

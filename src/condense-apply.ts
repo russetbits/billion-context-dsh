@@ -20,7 +20,7 @@ import { hostCeilingOf, routeFor } from './window.ts'
 import { AlreadyCompressedRangeError, blockRefForSummarySeq, belowSurfaceFloor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, compactionIdsOfKernelBlocks, guardedSurfaceSeqsOf, isExactSurfaceSpan, rebuildBlockLedger, resolveSurfaceRange, runCompactionTransaction, liveCheckpointCarriersInSpan, shadowedSeqsOf, stripOrphanedSurfaceToolMessages, openToolCallIds, workingSetTokensInSpan, foldSpanPricing, foldBatchSnapshot, foldBatchCost, reinjectAllowanceOf, reinjectAllowanceOfHost, surfaceTokens, type ResolvedSurfaceRange } from './region.ts'
 import { allLogMessages, eventsToCoreMessages, surfaceEventsOf, withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from './messages.ts'
 import { shadowedTokensViaMeter } from './host-tokens.ts'
-import { billedRatioOf, caliberLabelOf, foldBillPhrase, lastRequestInput, providerUsage, recordCompressCost, recordPendingFoldQuote, setCalibrationAnchor } from './usage.ts'
+import { caliberNameOf, displayInflation, foldBillPhrase, lastRequestInput, providerUsage, recordCompressCost, recordPendingFoldQuote, setCalibrationAnchor } from './usage.ts'
 import { eventAtOf, sessionEventsOf } from './session-events.ts'
 
 import { callHint } from './ptc.ts'
@@ -145,11 +145,17 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   // model actually pays arrives in. Internally everything stays local; only the printed
   // figure converts (an earlier pass P3/P6 — one fold used to show two different "saved"
   // numbers, a local table figure and a host-flat-4 result figure).
-  const billedRatio = billedRatioOf(session)
+  // DISPLAY ratio (a review pass F1): this result line is read next to the nudge's
+  // range table, which prices rows with `displayInflation` — the measured ratio
+  // without the safety floor. Using the floor here printed a result in a caliber the
+  // model had never been shown (x1.05 against rows priced at x0.69). Gates keep
+  // `billedRatioOf`; only the printed conversion follows the measurement.
+  const displayRatio = displayInflation(session)
+  const billedRatio = displayRatio ?? 1
   const billed = (tokens: number): number => Math.round(tokens * billedRatio)
   // an earlier pass G9: the label says which caliber every figure on this line is in — an
   // uncalibrated `local-est` number must not be read as what the provider billed.
-  const caliber = caliberLabelOf(session)
+  const caliber = caliberNameOf(displayRatio)
   // Clean orphan tool messages before any range solve: a single orphan result
   // corrupts the pairing balance cache and rejects every large range (issue
   // #18). Every call still in flight — the compress call itself AND any
@@ -306,7 +312,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
       // P-a (live session 011470e0): the request-input live disambiguates the two
       // "live" figures — 0 (no billed row yet) falls back to the fixed-head note.
       const requestLive = lastRequestInput(session)
-      return { text: condenseFloorRefusal(pick, floor, requestLive > 0 ? requestLive : undefined, { ratio: billedRatio, label: caliberLabelOf(session) }) }
+      return { text: condenseFloorRefusal(pick, floor, requestLive > 0 ? requestLive : undefined, { ratio: billedRatio, label: caliber }) }
     }
 
     // Priced as the note is STORED: the summary frame prefix the checkpoint node carries

@@ -20,7 +20,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Session } from '@deepseek-ai/dsh-session'
-import { billedRatioOf, billedTokens, caliberLabelOf, recordRequestPair } from '../src/usage.ts'
+import { MAX_TOKENIZER_INFLATION, MIN_TOKENIZER_INFLATION, billedRatioOf, billedTokens, caliberLabelOf, displayInflation, recordRequestPair } from '../src/usage.ts'
 import { condenseFloorRefusal, condenseNoCandidateReason } from '../src/condense-note.ts'
 import { MIN_CONDENSE_SPAN_TOKENS } from '../src/region.ts'
 
@@ -54,6 +54,25 @@ test('CL-2: a paired sample labels the printed caliber with its factor', () => {
   recordRequestPair(session, 20000, 10000)
   assert.equal(billedRatioOf(session), 2)
   assert.equal(caliberLabelOf(session), 'provider-est (x2.00)')
+})
+
+test('CL-2b: DISPLAY keeps a cheaper-than-estimated provider, the safety gate does not', () => {
+  // Measured on a Chinese session (2026-12-10): the provider billed 0.69x what our
+  // counter estimated. The safety floor (MIN_TOKENIZER_INFLATION) lifts that to 1.05
+  // for fit checks — correct there, catastrophic here: the range table multiplied a
+  // 107.8K local estimate by 1.05 and advertised 110.0K of compressible context
+  // inside a 76.0K prompt. Display must never print a part larger than its whole.
+  const session = Session.create('cl2b')
+  recordRequestPair(session, 6900, 10000)
+  assert.equal(billedRatioOf(session), MIN_TOKENIZER_INFLATION, 'the safety gate still refuses to believe the provider is cheaper')
+  assert.equal(displayInflation(session), 0.69, 'display reports the measured ratio verbatim')
+  assert.equal(displayInflation(Session.create('cl2b-empty')), undefined, 'no pair → no ratio to report')
+})
+
+test('CL-2c: the display ratio is still capped so a degenerate pair cannot inflate rows unbounded', () => {
+  const session = Session.create('cl2c')
+  recordRequestPair(session, 90000, 1000)
+  assert.equal(displayInflation(session), MAX_TOKENIZER_INFLATION)
 })
 
 test('CL-3: the refusal converts floor, live and shortfall by the SAME ratio', () => {

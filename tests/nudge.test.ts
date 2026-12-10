@@ -4,6 +4,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createCore, defaultCountTokens, type CompressionCore, type NudgeDecision } from '../src/kernel/index.ts'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { MIN_CONDENSE_SPAN_TOKENS, surfaceTokens } from '../src/region.ts'
+import { recordRequestPair } from '../src/usage.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { AcpStateStore } from '../src/state.ts'
@@ -713,6 +714,68 @@ test('M4/P0-2: range table rows are ordered by rewrite-point cost ascending (= l
   }
 })
 
+test('CL-2e: the "exact Nch" column counts the tool-call ARGUMENTS the provider actually reads', () => {
+  // `extractEventText` skips a tool-call's `arguments` on purpose (the kernel prices
+  // the call row from its text), but `projectEvent` serializes them into the request
+  // text on EVERY turn. Measured on four real sessions (2026-12-10): arguments were
+  // 20%-48% of a tool-heavy span's projected characters — and tool spans are the
+  // rows a model most wants to fold. Counting text only understated exactly the
+  // numbers this column calls MEASURED.
+  const session = Session.create('chars-tool-args')
+  session.append('turn/start', { turn: 1 })
+  for (let i = 0; i < 12; i++) appendUser(session, longText('padding' + i, 1))
+  const bigArgs = 'y'.repeat(20000)
+  session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    stream: [],
+    message: createAssistantMessage({
+      content: [{ type: 'tool-call', id: 'call-big', name: 'bash', arguments: JSON.stringify({ command: bigArgs }) }],
+      source: { provider: 'test-provider', model: 'test-model' },
+    }),
+  }, { surfaceOp: 'append' })
+
+  const text = rangeTable(session, wholeSurfaceRangeView(session))
+  const match = /exact ([\d,]+)ch/.exec(text)
+  assert.ok(match !== null, 'a priced row must exist')
+  const chars = Number(match[1].replace(/,/g, ''))
+  assert.ok(
+    chars >= 20000,
+    'the 20,000-char argument payload must be counted — a text-only count would come out far below it (got ' + chars + ')',
+  )
+})
+
+test('CL-2d: the range table prices rows by the MEASURED ratio, not the safety floor', () => {
+  // The whole point of this change, pinned at the call site. A mutation that puts
+  // `pairedInflation` back inside `rangeTable()` must turn THIS red — it did not
+  // (993 pass / 0 fail) before this test existed, so the benefit path was
+  // unguarded even though `displayInflation` itself was tested.
+  //
+  // Fixture: the provider billed 0.69x our counter — a Chinese-session ratio. The
+  // safety floor lifts it to 1.05; display must print 0.69.
+  const session = Session.create('range-table-display-ratio')
+  session.append('turn/start', { turn: 1 })
+  for (let i = 0; i < 12; i++) appendUser(session, longText('big' + i, 1))
+  appendToolCall(session, longText('call', 2), 'call-big', 1)
+  appendToolResult(session, longText('res', 3), 'call-big', 1)
+
+  const localRow = (): number => {
+    const text = rangeTable(session, wholeSurfaceRangeView(session))
+    const match = /~(\d+)t \(exact [\d,]+ch\)/.exec(text)
+    assert.ok(match !== null, 'a priced row must exist: ' + text)
+    return Number(match[1])
+  }
+
+  const unpaired = localRow()
+  assert.equal(unpaired, Math.round(localRow() * 1), 'no pair yet → the local estimate prints as-is')
+
+  recordRequestPair(session, 6900, 10000) // 0.69 — cheaper than we estimate
+  const shown = localRow()
+  assert.equal(shown, Math.round(unpaired * 0.69), 'the row must be DEFLATED by the measured ratio')
+  assert.notEqual(shown, Math.round(unpaired * 1.05), 'and must NOT be lifted by MIN_TOKENIZER_INFLATION')
+  assert.ok(shown < unpaired, 'a cheaper provider means a smaller printed figure, not a larger one')
+})
+
 test('M4: range table drops rows below MIN_CONDENSE_SPAN_TOKENS (never electable dead rows)', () => {
   // Live observation (a live session): a row `seq 8937..8937 · 25t · payback 488.5`
   // listed a span the condense election can NEVER pick — the capacity gate's first
@@ -730,7 +793,7 @@ test('M4: range table drops rows below MIN_CONDENSE_SPAN_TOKENS (never electable
     else session.append('assistant/message', { turn: 1, step: i, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: tiny }], source: { provider: 'test-provider', model: 'test-model' } }) }, { surfaceOp: 'append' })
   }
   const text = rangeTable(session, wholeSurfaceRangeView(session))
-  const tokens = [...text.matchAll(/~(\d+)t tool/g)].map((match) => Number(match[1]))
+  const tokens = [...text.matchAll(/~(\d+)t \(exact [\d,]+ch\) tool/g)].map((match) => Number(match[1]))
   assert.ok(tokens.length >= 1, 'the large span survives the filter')
   for (const value of tokens) {
     assert.ok(value >= MIN_CONDENSE_SPAN_TOKENS, 'no row below the election floor remains: ' + tokens.join(', '))

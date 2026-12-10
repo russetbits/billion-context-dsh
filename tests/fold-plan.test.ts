@@ -19,6 +19,10 @@ const OPEN = { maxFoldCostTokens: null } as const
 function range(partial: Partial<SeqCompressibleRange> & Pick<SeqCompressibleRange, 'start' | 'end' | 'tokens' | 'foldCostTokens'>): SeqCompressibleRange {
   return {
     count: 1,
+    // 必须是真实数字：`chars` 会经 `toLocaleString('en-US')` 渲染，缺这个字段时
+    // 一条只读该 fixture 的用例会抛 `undefined.toLocaleString is not a function`
+    // —— 测试不参与 typecheck，编译器不会替我们挡（a review pass F4）。
+    chars: 0,
     toolPct: 0,
     images: 0,
     files: 0,

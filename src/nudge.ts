@@ -40,7 +40,7 @@ import {
 } from './region.ts'
 import { mediaPriceViaMeter } from './host-tokens.ts'
 import type { HostPressureFacts } from './host-pressure.ts'
-import { billedRatioOf, costSinceLastCompress, lastRequestUsage, providerUsage, type ProviderUsage } from './usage.ts'
+import { displayInflation, costSinceLastCompress, lastRequestUsage, providerUsage, type ProviderUsage } from './usage.ts'
 import { rememberRangeQuotes } from './range-quote.ts'
 import { billPredatesLatestRewrite, foldAwaitingBill } from './usage.ts'
 import { sessionEventsOf } from './session-events.ts'
@@ -416,7 +416,8 @@ export function rangeTable(
   // `defaultCountTokens` and a live figure billed by the provider are two different
   // units in one sentence, and the model cannot put them in the same payback arithmetic
   // (an earlier pass P3). Gates stay on the local count — they are internal thresholds.
-  const ratio = billedRatioOf(session)
+  const paired = displayInflation(session)
+  const ratio = paired ?? 1
   const billed = (tokens: number): number => Math.round(tokens * ratio)
   // `netSavingTokens` is absent on a hand-built range (test fixture, partial
   // projection): read it as folded-minus-no-allowance, never NaN.
@@ -544,6 +545,9 @@ export function rangeTable(
       end: range.end,
       count: range.count,
       tokens: billed(range.tokens),
+      // EXACT: characters are counted, never estimated. Tokens above are our
+      // CJK-biased estimate converted by the measured ratio — close, not certain.
+      chars: range.chars.toLocaleString('en-US'),
       toolPct: range.toolPct,
       textPct: 100 - range.toolPct,
       media: mediaSuffixOf(range),
@@ -568,6 +572,13 @@ export function rangeTable(
     // Store what the row PRINTED (the billed conversion), not the local figure — the
     // fold result compares the cost actually paid against the quote the model read, and
     // with a paired ratio != 1 those two differ by exactly the caliber the ruling bans.
+    //
+    // The conversion here is the DISPLAY ratio on purpose (a review pass asked for the
+    // safety ratio's upper-bound semantics instead). "Quote" means the number the model
+    // was shown; substituting a more conservative number would make the fold result
+    // report a quote nobody ever read. When the real bill exceeds that quote, the
+    // result line SHOULD say so — that gap is the honest version of the caliber split,
+    // and this stamp only exists for custom templates that still render {foldCost}.
     ? ranges.map((range) => ({ start: range.start, end: range.end, foldCostTokens: billed(range.foldCostTokens) }))
     : []
   const tableNodes = session.surface.nodes
@@ -580,6 +591,17 @@ export function rangeTable(
     // 前导空串元素产生 nudge 中范围表前的唯一空行(§4:parts 层不再加分隔)。
     '',
     renderTemplate(prompts.rangeTable.header, { surface: surfaceSummary(session) }),
+    // What each number IS, said once and plainly. The token figure is our own
+    // counter converted by the measured ratio (an estimate, CJK-biased); the
+    // character count is measured, not guessed. The model does arithmetic on
+    // these, so it must know which one it can trust.
+    paired === undefined
+      // No bill has been paired yet, so NO provider number has touched these
+      // figures — saying "calibrated by the last provider bill" here would be a
+      // plain lie, and the model would treat a part-larger-than-whole number as
+      // comparable (a review pass F6).
+      ? 'Row size: the token figure is a RAW LOCAL ESTIMATE (no provider bill paired yet, so the rows can add up to MORE than the billed Context above); the "exact Nch" character count is MEASURED.'
+      : 'Row size: the token figure is an ESTIMATE (our counter, calibrated by the last provider bill); the "exact Nch" character count is MEASURED.',
     renderTemplate(prompts.rangeTable.title, { count: ranges.length }),
     ...lines,
     ...(plan === null

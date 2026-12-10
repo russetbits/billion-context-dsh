@@ -13,7 +13,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 
 import { buildCompressibleSeqRanges, belowSurfaceFloor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, guardedSurfaceSeqsOf, reinjectForSpans, reinjectWithin, type KernelRangeView, type SeqCompressibleRange, resolveSurfaceRange, protectedSurfaceSeqs, surfaceSuffixTokens, workingSetSuffixTokens, workingSetTokensInSpan, type FoldPricing } from './region.ts'
 
-import { billedRatioOf, caliberLabelOf } from './usage.ts'
+import { caliberNameOf, displayInflation } from './usage.ts'
 
 import { condenseNoCandidateReason, MAX_NOTE_WEIGHT_RATIO, TYPICAL_HANDOFF_NOTE_TOKENS, FORCED_BATCH_MIN_ADVANTAGE, CONDENSE_BATCH_SPLIT_TOKENS } from './condense-note.ts'
 
@@ -1029,7 +1029,10 @@ export function pickCondenseSpan(
             guardedRowCount: guarded.size,
             // an earlier pass G9: the refusal prints the SAME caliber the rows next to it
             // print, so a floor and a run size are comparable in one sentence.
-            caliber: { ratio: billedRatioOf(session), label: caliberLabelOf(session) },
+            // DISPLAY ratio (a review pass F1): the refusal is read beside the range
+            // table, so it must speak the caliber the table printed. The capacity
+            // GATE keeps `billedRatioOf` — a fit check must stay conservative.
+            caliber: { ratio: displayInflation(session) ?? 1, label: caliberNameOf(displayInflation(session)) },
           }),
       candidates: ranges.slice(0, 6),
       ...(nearest === undefined || payback === null

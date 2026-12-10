@@ -461,6 +461,38 @@ export function billedRatioOf(session: Session): number {
 }
 
 /**
+ * The same measured ratio, WITHOUT the `MIN_TOKENIZER_INFLATION` floor — for
+ * DISPLAY only.
+ *
+ * The floor exists because a safety check must never assume the engine bills
+ * less than we estimate. Display has the opposite duty: it must not turn a
+ * cheaper-than-estimated provider into a more expensive one. Live Chinese
+ * session (2026-12-10): the range table advertised 110.0K of compressible
+ * context inside a 76.0K prompt, which is arithmetically impossible unless a
+ * ratio BELOW the floor was lifted to it — i.e. the provider really billed less
+ * per message than our counter estimated, and the floor turned that discount
+ * into a surcharge. A quantity larger than the whole it belongs to is not a
+ * rounding error; it is the floor laundering an estimate into a false fact.
+ * `tests/caliber.test.ts` CL-2b pins the behaviour with a round 6900/10000 =
+ * 0.69 sample, so the claim is reproducible without trusting this comment's
+ * session numbers.
+ * The upper clamp stays: it stops a degenerate pairing from inflating rows
+ * without bound.
+ */
+export function displayInflation(session: Session): number | undefined {
+  const pair = requestPairs.get(session)
+  if (pair === undefined) return undefined
+  return Math.min(MAX_TOKENIZER_INFLATION, pair.billed / pair.surface)
+}
+
+/** The printed caliber name for ONE ratio. Exported so a DISPLAY caller can label the
+ *  ratio it actually used instead of re-deriving a different one (a review pass F2:
+ *  `acp_status` printed x1.05 beside a range table priced at x0.69 in the same turn). */
+export function caliberNameOf(ratio: number | undefined): string {
+  return ratio === undefined ? 'local-est' : `provider-est (x${ratio.toFixed(2)})`
+}
+
+/**
  * The CALIBER label every printed token figure must carry (an earlier pass G9).
  *
  * A `local-est` figure is our own `defaultCountTokens` count with no paired
@@ -470,8 +502,7 @@ export function billedRatioOf(session: Session): number {
  * haircut: an uncalibrated label says "estimate", it does not silently inflate.
  */
 export function caliberLabelOf(session: Session): string {
-  const ratio = pairedInflation(session)
-  return ratio === undefined ? 'local-est' : `provider-est (x${ratio.toFixed(2)})`
+  return caliberNameOf(pairedInflation(session))
 }
 
 /** Convert ONE local estimate into the printed billed count (an earlier pass P3). */
