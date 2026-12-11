@@ -323,3 +323,35 @@ test('NB-9: the opaque block never enters the tier recommendation (native polari
     .map((block) => block.summary)
   assert.ok(!engineSummaries.includes(foreignSummary), 'the foreign summary is not mixed into the engine blocks')
 })
+
+// ---------------------------------------------------------------- NB-10
+test('NB-10: recall accepts the `native-<id>` spelling acp_status prints', async () => {
+  // `acp_status` hands the model `native-<compactionId>` (the FOREIGN COMPACTIONS row and
+  // the COMPRESSED BLOCKS ledger both print that spelling), while the durable `blockId` is
+  // the BARE compaction id and `resolveBlockId`'s prefix scan compares against that. Live
+  // (2026-12-10, after a host `/compact`), the one id the report printed resolved to
+  // "not found" — the originals behind a host fold read as LOST even though every message
+  // was still in the log. Reading a foreign block and refusing it as a distill boundary are
+  // two different questions: `parseBoundary` must keep refusing `native-…`.
+  const { session, foreignSeq } = mixedBackendFixture('nb10-native-ref', true)
+  assert.ok(foreignSeq !== null)
+  const foreign = rebuildBlockLedger(sessionEventsOf(session)).find((entry) => entry.native === true)
+  assert.ok(foreign, 'the foreign block rebuilds from the log')
+  const recall = makeTools(makeEnv()).find((candidate) => candidate.name === 'recall')
+  assert.ok(recall, 'recall tool registered')
+  const read = async (blockId: string): Promise<string> => {
+    const result = await recall.execute({ blockId } as never, fakeExec(session, 'recall'))
+    return typeof result === 'string' ? result : (result as { text: string }).text
+  }
+  for (const id of [`native-${foreign.blockId}`, foreign.blockId]) {
+    const body = await read(id)
+    assert.ok(!/not found/i.test(body), `"${id}" resolves instead of reporting the block lost: ` + body.slice(0, 200))
+  }
+  // The namespace prefix alone is not an id.
+  const emptyNamespace = await read('native-')
+  assert.match(emptyNamespace, /not found/, 'a bare `native-` prefix names no block')
+  // And the distill boundary stays refused — reading and folding are different questions.
+  assert.throws(() => parseBoundary(`native-${foreign.blockId}`, {}, session),
+    /written by another backend, not an ACP block/,
+    'the same spelling is still refused as a compress boundary')
+})

@@ -77,8 +77,20 @@ function resolveBlockId(session: Session, arg: string): string | null {
   // resolved a malformed ref to a real block with probability 1/16^len (a review pass: the
   // one-off `M3` flake, unreproducible by construction).
   if (/^b\d+$/.test(arg)) return null
+  // `acp_status`'s COMPRESSED BLOCKS ledger prints a block written by another backend as
+  // `native-<compactionId>` (src/kernel/report.ts prints `blockId`, and a native entry's
+  // `kernelBlockId` is built as `native-${blockId}` in src/state.ts), while the durable
+  // `blockId` is the bare compaction id. The FOREIGN COMPACTIONS row is a DIFFERENT
+  // spelling — it prints `seq <summarySeq>`, never a `native-` id, and that seq is read
+  // back through `recall({ seq })` (corrected by a review pass, 2026-12-11). Without this strip the
+  // one id the report hands the model resolves to "not found" — the originals behind a host
+  // `/compact` read as LOST even though every message is still in the log. `parseBoundary`
+  // refuses a `native-…` boundary on purpose (it is not ours to distill); reading it back is
+  // a different question and must succeed.
+  const bare = arg.replace(/^native-/i, '')
+  if (bare === '') return null
   const ledger = rebuildBlockLedger(sessionEventsOf(session))
-  const byPrefix = ledger.find((entry) => entry.blockId.startsWith(arg))
+  const byPrefix = ledger.find((entry) => entry.blockId.startsWith(bare))
   return byPrefix?.blockId ?? null
 }
 
