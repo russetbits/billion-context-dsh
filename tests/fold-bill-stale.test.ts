@@ -72,3 +72,27 @@ test('STALE-5: a route change clears the stale flag with the sample', () => {
   setCalibrationRoute(session, 'route-b')
   assert.equal(foldBillPhrase(session), '')
 })
+
+/**
+ * The two numbers in this sentence live in TWO calibers, and only one converts.
+ *
+ * `quote` is recorded from a LOCAL estimate (`recordPendingFoldQuote`), so a caller
+ * printing in provider-est must convert it. `billed` arrives as `uncached` — the
+ * provider's own charge — and converting it again double-scales the only number in
+ * the sentence that was measured. Live evidence: acp_status read
+ * `quoted ~2414t, actually billed ~223994t` on a 111,997-token prompt because the
+ * handler multiplied a real bill by the ×2.00 display ratio.
+ */
+test('STALE-6: only the local quote converts; the provider bill prints as charged', () => {
+  const session = sessionOf()
+  recordPendingFoldQuote(session, 1_207)
+  recordFoldOutcome(session, 99, { uncached: 111_997, cached: 0, prompt: 111_997 })
+  const plain = foldBillPhrase(session)
+  assert.match(plain, /quoted ~1,207t/)
+  assert.match(plain, /billed ~111,997t/)
+  // A provider-est caller scales the quote to 2,414 — and must leave the bill alone.
+  const converted = foldBillPhrase(session, (tokens) => Math.round(tokens * 2))
+  assert.match(converted, /quoted ~2,414t/)
+  assert.match(converted, /billed ~111,997t/)
+  assert.doesNotMatch(converted, /billed ~223,994t/)
+})

@@ -209,11 +209,13 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
       .filter((carrier) => carrier.entry.native)
       .map((carrier) => `seq ${carrier.entry.summarySeq} (${carrier.entry.shadowedTokenCount}t shadowed)`)
     if (nativeRows.length > 0) {
-      // The kernel report ABOVE numbers every summary message it sees, foreign
-      // ones included, so a native block can show up as `b12` there while our own
-      // registry issues no ref for it. The model must not read the two bN spaces as
-      // one: that kernel ref still reads the originals through `recall`, but as a
-      // compress boundary it is refused ("is not an active block"). The row names only
+      // The kernel report ABOVE numbers every summary message it sees, foreign ones
+      // included. Since `src/state.ts` builds a native entry's `kernelBlockId` as
+      // `native-${blockId}`, such a block now shows up as `native-…` there rather than
+      // as a colliding `bN`; the warning below is kept as a belt-and-braces statement
+      // for the space the model may still see. The model must not read two ref spaces as
+      // one: either ref reads the originals through `recall`, but as a compress boundary
+      // it is refused ("is not an active block"). The row names only
       // tools this host exposes: `decompress` and `search_context` were merged into
       // `recall`, and copy that names a retired tool sends the model on a call that
       // cannot happen — in PTC mode it fails silently (rule 21).
@@ -346,9 +348,14 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
     // M-3 (2026-11-25): payback is REPORTED, not gated — one definitional sentence,
     // no ceilings (they were removed from the election).
     const foldBill = lastFoldBillOf(session)
-    lines.push('', `Fold payback: a printed fold cost is an UPPER bound, not a prediction — a fold re-reads everything after the rewrite point only if the provider's cache gives nothing back, and measured folds bill anywhere from ~0 up to the whole post-fold prompt. payback = fold cost / net saving in REQUESTS (reported for each range row; the condense election is gated by the working-set floor alone).${foldBill === undefined ? '' : ` Last fold in this session: quoted ~${billed(foldBill.quote)}t, actually billed ~${billed(foldBill.billed)}t.`}`)
+    lines.push('', `Fold payback: a printed fold cost is an UPPER bound, not a prediction — a fold re-reads everything after the rewrite point only if the provider's cache gives nothing back, and measured folds bill anywhere from ~0 up to the whole post-fold prompt. payback = fold cost / net saving in REQUESTS (reported for each range row; the condense election is gated by the working-set floor alone).${foldBill === undefined ? '' : ` Last fold in this session: quoted ~${billed(foldBill.quote)}t, actually billed ~${foldBill.billed.toLocaleString('en-US')}t${foldBill.cached === 0 ? ' (that request reused NOTHING, so its bill is the WHOLE prompt — the worst case, not the fold price)' : ` (its request reused ~${foldBill.cached.toLocaleString('en-US')}t)`}.`}`)
     if (floorTokens !== undefined && floorTokens > 0) {
-      const floorShown = billed(floorTokens)
+      // `floorTokens` is a PROVIDER amount already (window × foldFloorPct), and `live`
+      // above is the billed figure — so the two are in one caliber and NEITHER side is
+      // converted here. `billed()` on the floor scaled the gate's own number a second
+      // time: at a ×2.00 tokenizer gap this line printed 32,768 for a 16,384 floor and
+      // put the "close to the floor" hint at 4× the real floor.
+      const floorShown = floorTokens
       const close = live > 0 && live < floorShown * 2
       // The direction matters: a fold leaves EXACTLY the room it does NOT remove, so near the
       // floor a WIDER span is the one that strands the working set — the same reasoning
@@ -359,7 +366,7 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
       // in THIS diff already say "the WHOLE visible figure" — two model-visible lines
       // contradicting each other is the exact trap M2/BUG-2 remove. Now states the capacity
       // caliber; floorShown was always the gate's own number (foldPricingFor().floorTokens) and stays.
-      lines.push('', `Fold floor (${caliber}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
+      lines.push('', `Fold floor (provider tokens — window × foldFloorPct, NOT a local estimate): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? ' — close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing' : ''})` : ''}`)
     }
     // an earlier pass G8: the kernel `ready` figure printed above sums pending tokens across
     // EVERY compressible fragment, so a barrier-rich surface can read

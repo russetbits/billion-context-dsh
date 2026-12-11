@@ -25,7 +25,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from './state.ts'
 import { allLogMessages, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from './messages.ts'
-import { MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, belowSurfaceFloor, buildCompressibleSeqRanges, findOpenTurn, summarySeqOfKernelBlock, surfaceCarrierEntries, surfaceSummary, type FoldPricing, type KernelRangeView, type MediaPriceOf, type SeqCompressibleRange } from './region.ts'
+import { MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, belowSurfaceFloor, belowSurfaceFloorFor, buildCompressibleSeqRanges, findOpenTurn, summarySeqOfKernelBlock, surfaceCarrierEntries, surfaceSummary, type FoldPricing, type KernelRangeView, type MediaPriceOf, type SeqCompressibleRange } from './region.ts'
 import { mediaPriceViaMeter } from './host-tokens.ts'
 import type { HostPressureFacts } from './host-pressure.ts'
 import { displayInflation, costSinceLastCompress, lastRequestUsage, providerUsage, type ProviderUsage } from './usage.ts'
@@ -285,6 +285,7 @@ export function foldPlanOf(
   ranges: readonly SeqCompressibleRange[],
   notesTokens: number = TYPICAL_NOTE_TOKENS,
   pricing?: FoldPricing,
+  session?: Session,
 ): FoldPlan | null {
   // 低于 floor 的段 compress/condense 都会拒（`belowWorkingSetFloor`），把它们算进
   // 批量计划只会给出一份必被驳回的方案 —— 交叉评审 2026-11-24 指出新算法「取满」
@@ -293,6 +294,15 @@ export function foldPlanOf(
   if (usable.length === 0) return null
   const ordered = [...usable].sort((a, b) => a.start - b.start)
   const floor = pricing?.floorTokens
+  // The batch floor gate below must judge in the SAME caliber the spans are priced in:
+  // `floor` is a provider amount, `surfaceTotal`/`kept` are local estimates. Without a
+  // session there is no paired billed/surface sample, and `billedRatioOf` would answer
+  // exactly 1 — so the raw predicate IS the ratio-1 case, not a degraded path.
+  const belowFloorOf = (total: number, keptLocal: number): boolean => (
+    session === undefined
+      ? belowSurfaceFloor(total, keptLocal, floor)
+      : belowSurfaceFloorFor(session, total, keptLocal, floor)
+  )
   let best: { payback: number; reclaim: number; cost: number; set: SeqCompressibleRange[] } | null = null
   // Same candidates, opposite objective. Payback answers "what is cheapest to do",
   // reclaim answers "what frees the most" — and `condense` is the second question.
@@ -356,7 +366,7 @@ export function foldPlanOf(
     const surfaceTotal = earliest.liveAfterFoldTokens + earliest.tokens - (earliest.reinjectTokens ?? 0)
     const kept = Math.max(0, surfaceTotal - reclaim - notesTokens)
     if (reclaim < MIN_CONDENSE_SPAN_TOKENS) continue
-    if (belowSurfaceFloor(surfaceTotal, kept, floor)) continue
+    if (belowFloorOf(surfaceTotal, kept)) continue
     if (biggest === null || reclaim > biggest.reclaim + 1e-9
       || (Math.abs(reclaim - biggest.reclaim) < 1e-9 && cost < biggest.cost)) {
       biggest = { reclaim, cost, set }
@@ -561,7 +571,7 @@ export function rangeTable(
   // prefix fold 落地后 condense 折的是**最老的前缀**：它跨几段由 guard 与 floor
   // 决定，与表里这 6 行不是同一个集合，所以 plan 仍然只按可见行计价——这行教的是
   // content 路径的批量承诺，不是 condense 的跨度。
-  const plan = foldPlanOf(ranges, TYPICAL_NOTE_TOKENS, foldPricing)
+  const plan = foldPlanOf(ranges, TYPICAL_NOTE_TOKENS, foldPricing, session)
   // Barriers that a fragment surface strands. `surfaceCarrierEntries` rebuilds the ledger from
   // the log and never writes the surface, so this stays a read-only computation.
   // The condition is "a plain batch cannot pass the gates", not "every row is tiny":

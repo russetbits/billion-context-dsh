@@ -6,6 +6,7 @@
  */
 
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
+import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { guardedRowsInSpan, liveCarrierRejectionNote, protectedRowRejectionNote, resolveEffectiveWindow, type ToolEnvironment } from './shared.ts'
 import { resolveTokenCount } from './nudge.ts'
@@ -125,7 +126,7 @@ async function statusText(env: ToolEnvironment, agent: Agent): Promise<string> {
   return lines.join('\n')
 }
 
-function compressText(_env: ToolEnvironment, agent: Agent, args: string[]): string {
+function compressText(_env: ToolEnvironment, agent: Agent, args: string[], sourceCommandId?: CommandId): string {
   if (args.length < 3) {
     return '/acp-prune compress <startSeq> <endSeq> <summary...>'
   }
@@ -197,6 +198,10 @@ function compressText(_env: ToolEnvironment, agent: Agent, args: string[]): stri
     shadowedTokenCount: shadowedTokens,
     provider,
     model,
+    // A slash command IS a human command: without this the checkpoint node could not
+    // be correlated with the `/acp-prune compress` that asked for it, while the
+    // `/compact` path (compactNow) already carries the id.
+    ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
   })
   // Same anchor discipline as the compress tool (handleCompress) and the two automatic
   // folds: this transaction replaced the surface, so the newest billed row — which this
@@ -272,7 +277,7 @@ export function acpCommand(env: ToolEnvironment): CommandDefinition {
         return { kind: 'success', text: await configText(env, raw.slice('config'.length).trim()) }
       }
       if (raw.startsWith('compress')) {
-        return { kind: 'success', text: compressText(env, invocation.agent, raw.slice('compress'.length).trim().split(/\s+/) ) }
+        return { kind: 'success', text: compressText(env, invocation.agent, raw.slice('compress'.length).trim().split(/\s+/), invocation.commandId) }
       }
       if (raw.startsWith('decompress')) {
         return { kind: 'success', text: decompressText(env, invocation.agent, raw.slice('decompress'.length).trim().split(/\s+/)) }

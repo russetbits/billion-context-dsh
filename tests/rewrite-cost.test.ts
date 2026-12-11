@@ -12,9 +12,11 @@
  * The honest price is therefore: everything AFTER the END edge and nothing before it —
  * the fixed request head (system prompt, tool registry) sits BEFORE every rewrite point,
  * so it is outside this price, while an injected row that landed AFTER the rewrite point
- * IS part of this price. Do NOT explain that boundary by cache reuse: a 2026-11-24 session
- * on another provider reported 88,775,441 uncached input tokens against 0 cache read and
- * 0 cache write, so how much the host reuses is not something this file knows.
+ * IS part of this price. The boundary follows from prefix matching itself — a cache
+ * reuses the longest UNCHANGED prefix, so the head before the rewrite point is valid
+ * by construction and everything from that point onward is not — never from a
+ * provider's reported counters, which describe the gateway's reporting rather than
+ * whether reuse happened.
  */
 
 import { test } from 'node:test'

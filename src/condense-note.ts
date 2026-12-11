@@ -73,7 +73,11 @@ export function condenseNoCandidateReason(input: {
     if (nearest.tokens < MIN_CONDENSE_SPAN_TOKENS) {
       lines.push(`  · capacity gate: ~${show(nearest.tokens)} tokens is under the ~${show(MIN_CONDENSE_SPAN_TOKENS)}-token minimum a condense must reach to carry a handoff note at all`)
     } else {
-      lines.push(`  · capacity gate: folding it leaves ~${show(nearest.keptTokens)} tokens visible on the surface (the WHOLE visible figure — injected rows and the note included, per the 2026-11-29 ruling), under the fold floor ~${show(input.floorTokens)} (short by ~${show(Math.max(0, input.floorTokens - nearest.keptTokens))}). The floor is not bypassable by waiting — only \`force:true\` crosses it`)
+      // The floor is ALREADY a provider-caliber amount (it is `window × foldFloorPct`,
+      // and the window is the provider's). Converting it through `show` scaled it a
+      // SECOND time, which is what made a 16,384 floor print as 32,768 beside a
+      // correctly-converted kept figure — two numbers that looked like one caliber.
+      lines.push(`  · capacity gate: folding it leaves ~${show(nearest.keptTokens)} tokens visible on the surface (the WHOLE visible figure — injected rows and the note included, per the 2026-11-29 ruling), under the fold floor ~${input.floorTokens} (short by ~${Math.max(0, input.floorTokens - show(nearest.keptTokens))}). The floor is not bypassable by waiting — only \`force:true\` crosses it`)
     }
   }
   lines.push(`${input.eligibleRangeCount} foldable run(s) remain; ${input.guardedRowCount} more row(s) are guard-protected (current instruction copies, the newest skill catalog, the active user turn) and cannot join any fold. This election has NO fallback: it folds a shape that passes the capacity gate, or it folds nothing.`)
@@ -128,7 +132,11 @@ export function condenseFloorRefusal(pick: CondensePick, floor: number, requestL
     const headNote = requestLiveTokens === undefined
       ? ' — the request-input live shown by acp_status additionally counts the fixed head (system prompt, tool registry, injected rows)'
       : ` (surface estimate; request input live is ~${requestLiveTokens} — the difference is the fixed head: system prompt, tool registry, injected rows)`
-    lines.push(`  · floor gate: ~${show(pick.keptTokens)} tokens stay visible on the surface after the fold (the WHOLE visible figure — injected rows and the note included, per the 2026-11-29 ruling)${headNote} — under the fold floor ~${show(floor)} (short by ~${show(Math.max(0, floor - pick.keptTokens))}), so folding it strands the working set. Fold a SMALLER span instead — a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`)
+    // `floor` is ALREADY a provider-caliber amount (window × foldFloorPct) — the same
+    // trap `condenseNoCandidateReason` documents above: converting it through `show`
+    // scaled it a second time and printed 16,384 as 32,768 beside a correctly
+    // converted kept figure.
+    lines.push(`  · floor gate: ~${show(pick.keptTokens)} tokens stay visible on the surface after the fold (the WHOLE visible figure — injected rows and the note included, per the 2026-11-29 ruling)${headNote} — under the fold floor ~${floor} (short by ~${Math.max(0, floor - show(pick.keptTokens))}), so folding it strands the working set. Fold a SMALLER span instead — a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`)
     // 2026-11-26 live sessions: the earlier copy mentioned force in passing and the
     // model never used it — the session stalled at high pressure. Make the bypass
     // the EXPLICIT recommendation, with the exact call shape ready to copy.

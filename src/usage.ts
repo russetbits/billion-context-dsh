@@ -420,10 +420,16 @@ export function recordFoldOutcome(session: Session, billedSeq: number, breakdown
  * and the number then belongs to the host rather than to the fold. The reader sees that
  * instead of being handed an excluded sample.
  */
-export function foldBillPhrase(session: Session): string {
+export function foldBillPhrase(session: Session, quoteBilled?: (tokens: number) => number): string {
   const bill = lastFoldBill.get(session)
   if (bill === undefined) return ''
   const shown = (n: number) => n.toLocaleString('en-US')
+  // TWO calibers in this sentence, and only the quote needs converting: `quote` is our
+  // LOCAL estimate (`recordPendingFoldQuote` receives a local figure), while `billed` is
+  // `breakdown.uncached` — the provider's own number, exactly as charged. A caller that
+  // already plots in provider-est passes its converter here; leaving it out keeps the
+  // old local wording for any caller with no ratio.
+  const quoteShown = quoteBilled === undefined ? bill.quote : quoteBilled(bill.quote)
   const superseded = supersededFoldBill.get(session) === true
   const head = superseded ? 'An earlier fold' : 'The previous fold'
   const tail = bill.cached === 0
@@ -431,7 +437,7 @@ export function foldBillPhrase(session: Session): string {
       ? ` with NOTHING reused — historical note only: that bill described the surface BEFORE the fold quoted below (it re-read its whole prompt, likely a changed request head), so it does not predict this fold's price.`
       : ` with NOTHING reused — that request re-read its whole prompt, so its bill is not the fold's.`)
     : ` (its request reused ~${shown(bill.cached)}t).`
-  return ` ${head} was quoted ~${shown(bill.quote)}t and its next request billed ~${shown(bill.billed)}t${tail}`
+  return ` ${head} was quoted ~${shown(quoteShown)}t and its next request billed ~${shown(bill.billed)}t${tail}`
 }
 
 /**

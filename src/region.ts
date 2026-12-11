@@ -19,6 +19,7 @@ import type { Session, SessionEvent, SessionEventMap } from '@deepseek-ai/dsh-se
 // session version. The issue #124 local-mirror workaround is gone (see
 // docs/dsh-porting-verification.md); tests/tool-pairing-host.test.ts guards it.
 import { CompactionId, compactCheckpointSource, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defaultCountTokens } from './kernel/index.ts'
 import {
@@ -44,6 +45,7 @@ import {
 import { COMPRESS_TOOL_NAME } from './shared.ts'
 import { hostMediaStructuralPrice, hostPriceEvent } from './host-tokens.ts'
 import { eventAtOf, sessionEventsOf } from './session-events.ts'
+import { billedRatioOf } from './usage.ts'
 import { decodeAcpBlockLedger, encodeAcpBlockLedger, type AcpBlockLedgerPayload } from './block-ledger.ts'
 
 /**
@@ -470,6 +472,13 @@ export interface CompactionTransactionInput {
   readonly effectiveMessageIds?: readonly string[]
   /** B3：压缩前已绿的验收读数（结构化，压缩后仍可读）。 */
   readonly verifiedReadings?: readonly string[]
+  /**
+   * The human command that asked for this fold (`/compact`). It rides the checkpoint
+   * node's source so a UI can correlate the fold with the command that initiated it —
+   * the same field `compaction-basic` sets. Absent on every path the model drives,
+   * which is most of them.
+   */
+  readonly sourceCommandId?: CommandId
 }
 
 type CompactionSummaryData = SessionEventMap['compaction/summary']
@@ -546,8 +555,9 @@ export function prefixSummaryBlocks(blocks: readonly ContentBlock[]): ContentBlo
 export function checkpointSourceFor(
   session: Pick<Session, 'header'>,
   compactionId: CompactionId,
+  sourceCommandId?: CommandId,
 ) {
-  const source = compactCheckpointSource(compactionId)
+  const source = compactCheckpointSource(compactionId, sourceCommandId)
   // Structural probe: never compare against `source.kind` directly (see above).
   const shape: { readonly kind?: string; readonly plugin?: string } = source
   if (shape.kind !== 'plugin' || shape.plugin !== 'compact') return source
@@ -558,11 +568,11 @@ export function checkpointSourceFor(
   // spread: the wrapper's own `plugin` member is exactly what a v4 writer
   // rejects, and rebuilding keeps `compactionId`/`sourceCommandId` typed by the
   // resolved copy rather than widened.
-  const { compactionId: id, sourceCommandId } = source
+  const { compactionId: id, sourceCommandId: commandId } = source
   return Object.freeze({
     kind: 'compact-checkpoint' as const,
     compactionId: id,
-    ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+    ...(commandId === undefined ? {} : { sourceCommandId: commandId }),
   })
 }
 
@@ -664,7 +674,7 @@ export function runCompactionTransaction(
       content: framedSummary,
       // Normalized for v4 writers when the resolved dsh-compaction copy still
       // emits the retired wrapper shape (issue #181); verbatim otherwise.
-      source: checkpointSourceFor(session, compactionId),
+      source: checkpointSourceFor(session, compactionId, input.sourceCommandId),
     })
     // The replace op MUST use the 0.1.5 field names: dsh-session's validator
     // accepts exactly { op, startSeq, endSeq } (exactly three keys) and rejects
@@ -958,6 +968,40 @@ export function belowSurfaceFloor(totalTokens: number, liveAfterTokens: number, 
 }
 
 /**
+ * The floor test in ONE caliber — the bug this closes (live, session fc05162d,
+ * 2026-12-11).
+ *
+ * `floorTokens` is a PROVIDER-caliber amount: it is derived from
+ * `modelContextLimit`, which is the provider's own window, times `foldFloorPct`.
+ * Every surface figure here (`surfaceSuffixTokens`, `liveAfterTokens`) is OUR
+ * local `defaultCountTokens` estimate. Comparing them directly means the guard
+ * silently scales with the tokenizer gap: on a Chinese session the provider
+ * billed ×2.00 what the estimator counted, so a 16,384 provider floor became a
+ * 32,768 provider demand — exactly twice the arithmetic the paper's 16K ceiling
+ * was chosen to mean — and a condense that would have left 29,502 provider
+ * tokens standing was refused for sitting under a floor it actually cleared.
+ * The refusal copy then printed the floor THROUGH the same ratio, so the two
+ * numbers looked like one caliber and the arithmetic read as correct.
+ *
+ * Convert the floor into the local caliber once, here, and keep every caller in
+ * the local unit it already prices in (`foldSpanPricing`'s contract: "internally
+ * everything stays local; only the printed figure converts"). `billedRatioOf`
+ * is the GATE ratio (floored at `MIN_TOKENIZER_INFLATION`), not the display one:
+ * a safety guard must never assume the provider bills less than we estimate.
+ */
+export function belowSurfaceFloorFor(
+  session: Session,
+  totalLocal: number,
+  liveAfterLocal: number,
+  floor?: number,
+): boolean {
+  if (floor === undefined || floor <= 0) return false
+  const ratio = billedRatioOf(session)
+  const floorLocal = ratio > 0 ? Math.round(floor / ratio) : floor
+  return belowSurfaceFloor(totalLocal, liveAfterLocal, floorLocal)
+}
+
+/**
  * Price an EXPLICIT span with the same implementation the range table uses
  * (`surfaceSuffixTokens` through the identical `nodePriceOf`), so the guard on a
  * model-named range cannot disagree with the `below floor` mark on an offered row
@@ -1045,7 +1089,7 @@ export function foldSpanPricing(
     // The floor is judged on the CAPACITY figure — the same quantity the range rows
     // and the fold plan are priced with. `workingSetTokens` stays on the record as a
     // diagnostic of how much of that is real conversation; it gates nothing.
-    belowFloor: belowSurfaceFloor(total, liveAfterTokens, floor),
+    belowFloor: belowSurfaceFloorFor(session, total, liveAfterTokens, floor),
     foldCostTokens,
     reinjectTokens,
     netSavingTokens,
@@ -2295,7 +2339,7 @@ export function actionableFoldVolume(
     const reinject = reinjectWithin(session, index, end)
     const net = spanTokens - reinject
     const kept = Math.max(0, (suffix[0] ?? 0) - spanTokens + reinject)
-    const below = belowSurfaceFloor(suffix[0] ?? 0, kept, pricing?.floorTokens)
+    const below = belowSurfaceFloorFor(session, suffix[0] ?? 0, kept, pricing?.floorTokens)
     if (spanTokens >= MIN_CONDENSE_SPAN_TOKENS && net > 0 && !below) {
       runs += 1
       if (net > best) best = net
@@ -2536,7 +2580,11 @@ export function buildCompressibleSeqRanges(
           files: segment.files,
           spills: segment.spills,
           liveAfterFoldTokens,
-          belowFloor: belowSurfaceFloor(
+          // Same one-caliber predicate every other gate uses: the floor is a PROVIDER
+          // amount, `suffix`/`liveAfterFoldTokens` are local estimates (see
+          // belowSurfaceFloorFor).
+          belowFloor: belowSurfaceFloorFor(
+            session,
             suffix[0] ?? 0,
             liveAfterFoldTokens,
             opts.foldPricing?.floorTokens,

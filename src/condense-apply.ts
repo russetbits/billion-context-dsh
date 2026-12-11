@@ -17,7 +17,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { foldPricingFor, kernelConfigFor } from './config.ts'
 import { resolveTokenCount } from './nudge.ts'
 import { hostCeilingOf, routeFor } from './window.ts'
-import { AlreadyCompressedRangeError, blockRefForSummarySeq, belowSurfaceFloor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, compactionIdsOfKernelBlocks, guardedSurfaceSeqsOf, isExactSurfaceSpan, rebuildBlockLedger, resolveSurfaceRange, runCompactionTransaction, liveCheckpointCarriersInSpan, shadowedSeqsOf, stripOrphanedSurfaceToolMessages, openToolCallIds, workingSetTokensInSpan, foldSpanPricing, foldBatchSnapshot, foldBatchCost, reinjectAllowanceOf, reinjectAllowanceOfHost, surfaceTokens, type ResolvedSurfaceRange } from './region.ts'
+import { AlreadyCompressedRangeError, blockRefForSummarySeq, belowSurfaceFloorFor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, compactionIdsOfKernelBlocks, guardedSurfaceSeqsOf, isExactSurfaceSpan, rebuildBlockLedger, resolveSurfaceRange, runCompactionTransaction, liveCheckpointCarriersInSpan, shadowedSeqsOf, stripOrphanedSurfaceToolMessages, openToolCallIds, workingSetTokensInSpan, foldSpanPricing, foldBatchSnapshot, foldBatchCost, reinjectAllowanceOf, reinjectAllowanceOfHost, surfaceTokens, type ResolvedSurfaceRange } from './region.ts'
 import { allLogMessages, eventsToCoreMessages, surfaceEventsOf, withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from './messages.ts'
 import { shadowedTokensViaMeter } from './host-tokens.ts'
 import { caliberNameOf, displayInflation, foldBillPhrase, lastRequestInput, providerUsage, recordCompressCost, recordPendingFoldQuote, setCalibrationAnchor } from './usage.ts'
@@ -453,7 +453,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
           keptTokens: submittedKept,
           workingSetTokens: submittedWorking,
           workingSetTotal: pick.workingSetTotal,
-          belowFloor: belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens),
+          belowFloor: belowSurfaceFloorFor(session, surfaceTotal, submittedKept, pick.floorTokens),
           carrierCount: spansToSubmit.reduce((total, span) => total + span.carriers.length, 0),
           kind: batch1Distills ? 'distill' : 'fold',
           distilledBlocks: batch1Distills
@@ -463,7 +463,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
           paybackRequests: payback,
           gates: {
             capacity: submittedTokens >= MIN_CONDENSE_SPAN_TOKENS
-              && !belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens),
+              && !belowSurfaceFloorFor(session, surfaceTotal, submittedKept, pick.floorTokens),
           },
         }
       }
@@ -744,7 +744,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
         // and strand it). (m1) "NARROW until clears" is unreachable when the surface sits
         // within ~MIN of the floor — no legal span small enough to fold can clear it — so
         // narrowing is stated as a DIRECTION with the dead-end named, not a guarantee.
-        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + billed(priced.liveAfterTokens) + ' tokens visible on the surface (kept rows and the host\'s re-injected copy), under the fold floor ~' + billed(foldPricingFor(env).floorTokens ?? 0) + ' — this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either — then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
+        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + billed(priced.liveAfterTokens) + ' tokens visible on the surface (kept rows and the host\'s re-injected copy), under the fold floor ~' + (foldPricingFor(env).floorTokens ?? 0) + ' — this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either — then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
       }
     }
     // An edge on an ACTIVE block's checkpoint summary node resolves to the
@@ -1404,10 +1404,12 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
   // unverified here). Position fact (2026-11-15): a rewrite re-prefills EVERYTHING
   // after the rewrite point and nothing before it, which is where the fixed request
   // head (system prompt, tool registry, injected rows) lives — so that head is
-  // outside this price. Do NOT justify the boundary with cache reuse: on another
-  // provider a live session reported 88,775,441 uncached input tokens against 0 cache
-  // read and 0 cache write (2026-11-24), so how much the host reuses is not something
-  // this plugin can claim. Adding the paired request overhead here double-counted
+  // outside this price. That boundary is a property of prefix matching — a cache
+  // reuses the LONGEST UNCHANGED PREFIX, so every byte before the rewrite point is
+  // still valid and everything from it onward is new — and it therefore holds
+  // regardless of what a provider reports (a gateway can reuse a prefix silently and
+  // report nothing). Do not restate it from cache counters.
+  // Adding the paired request overhead here double-counted
   // that head (a review pass B1); the overhead belongs only to the emergency
   // projection in src/index.ts.
   const condenseLine = condensePick === undefined || applied.result.blocksCreated === 0
@@ -1481,7 +1483,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
             const paybackCopy = foldCost === 0
               ? 'costs nothing to rewrite (nothing sits after the rewrite point)'
               : `pays back in ${formatPayback(foldCost, netSaving)} at that bound`
-            return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? ' in ' + condensePick.spans.length + ' ranges' : ''})${digest}, re-prefills ${foldPrice} once${reinjectCopy} — an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session)}${
+            return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? ' in ' + condensePick.spans.length + ' ranges' : ''})${digest}, re-prefills ${foldPrice} once${reinjectCopy} — an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session, billed)}${
               // Same correction as the plain path: the row the model read was priced at
               // turn start, the fold pays against the surface as it is now.
               quoteStalenessNote(quoteForFold(session, firstSpan.start, lastSpan.end), billed(foldCost), billed) ?? ''

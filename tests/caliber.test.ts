@@ -75,7 +75,7 @@ test('CL-2c: the display ratio is still capped so a degenerate pair cannot infla
   assert.equal(displayInflation(session), MAX_TOKENIZER_INFLATION)
 })
 
-test('CL-3: the refusal converts floor, live and shortfall by the SAME ratio', () => {
+test('CL-3: the refusal prints live, floor and shortfall in ONE caliber — and only the local side converts', () => {
   const local = condenseFloorRefusal(pick(9000, 7495, 16384, 9000), 16384)
   const billedCopy = condenseFloorRefusal(pick(9000, 7495, 16384, 9000), 16384, undefined, {
     ratio: 2,
@@ -84,8 +84,14 @@ test('CL-3: the refusal converts floor, live and shortfall by the SAME ratio', (
   assert.match(local, /totaling 9000t/)
   assert.match(billedCopy, /totaling 18000t/)
   assert.match(billedCopy, /leaves ~14990 live \(provider-est \(x2\.00\)\)/)
-  assert.match(billedCopy, /fold floor ~32768/)
-  assert.match(billedCopy, /short by ~17778/)
+  // The floor is a PROVIDER amount already (`window × foldFloorPct`); multiplying it by
+  // the same ratio printed 16,384 as 32,768 — two numbers that LOOKED like one caliber
+  // while the gate demanded twice the working set it was chosen to mean (2026-12-11,
+  // session fc05162d). This test used to pin that doubling.
+  assert.match(billedCopy, /fold floor ~16384/)
+  assert.ok(!/fold floor ~32768/.test(billedCopy), 'the floor must never be converted a second time')
+  // The shortfall is provider − provider: 16,384 floor against 14,990 billed live.
+  assert.match(billedCopy, /short by ~1394/)
   // The inequality must survive the conversion or the copy contradicts the gate.
   const printedLive = Number(billedCopy.match(/~(\d+) live/)?.[1] ?? 0)
   const printedFloor = Number(billedCopy.match(/fold floor ~(\d+)/)?.[1] ?? 0)
