@@ -9,6 +9,14 @@ import type {
   CoreMessage,
 } from "./types.ts";
 
+/**
+ * Character counts are printed in full with separators: they are MEASURED, and a
+ * reader cross-checking a token estimate needs the exact number, not a rounded-K.
+ */
+function formatChars(n: number): string {
+  return n.toLocaleString("en-US");
+}
+
 function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
   return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
@@ -79,6 +87,15 @@ function tierBreakdown(
 interface VisibleMessageInfo {
   ref: string;
   tokens: number;
+  /**
+   * Characters of the PROJECTED text - the bytes the model is actually sent.
+   *
+   * Measured, not estimated: `countTokens` is a guess about how the provider's
+   * tokenizer will cut those bytes, while this number is arithmetic on them. It
+   * is what lets a reader sanity-check a token figure (~ch/4 for latin, ~ch/1.6
+   * for CJK) instead of trusting it blind.
+   */
+  chars: number;
   tool: string;
   isTool: boolean;
   index: number;
@@ -130,6 +147,7 @@ function collectVisible(
     const ref = refForRaw(state.messageRefs, message.id);
     if (!ref) return;
     const tokens = countMessageTokens(message, countTokens);
+    const chars = (message.text ?? "").length;
     if (!coveredIds.has(message.id) && tokens > 0) {
       const isTool = isToolMessage(message);
       const tool = isTool
@@ -142,6 +160,7 @@ function collectVisible(
       visible.push({
         ref,
         tokens,
+        chars,
         tool,
         isTool,
         index,
@@ -366,6 +385,7 @@ function renderUncompressedRanges(
     startIndex: number;
     count: number;
     tokens: number;
+    chars: number;
     toolTokens: Map<string, number>;
   }
   const dominantTool = (toolTokens: Map<string, number>): string => {
@@ -388,6 +408,7 @@ function renderUncompressedRanges(
       startIndex: first.index,
       count: 1,
       tokens: first.tokens,
+      chars: first.chars,
       toolTokens: new Map<string, number>([[first.tool, first.tokens]]),
     };
     for (let i = 1; i < group.length; i++) {
@@ -395,6 +416,7 @@ function renderUncompressedRanges(
       r.endRef = m.ref;
       r.count += 1;
       r.tokens += m.tokens;
+      r.chars += m.chars;
       r.toolTokens.set(m.tool, (r.toolTokens.get(m.tool) ?? 0) + m.tokens);
     }
     merged.push(r);
@@ -405,11 +427,17 @@ function renderUncompressedRanges(
   if (sort !== "time")
     merged.sort((a, b) => b.tokens - a.tokens || a.startIndex - b.startIndex);
   lines.push(`Sorted by ${sort === "time" ? "time" : "size"}`);
+  // Which figure can be trusted, said once. The token count is the host's
+  // estimator (a guess about the provider's tokenizer); the character count is
+  // arithmetic on the bytes the model is sent. An unlabeled estimate printed next
+  // to a measured number invites reading both as equally solid.
+  lines.push("Row size: the token figure is an ESTIMATE from the host's counter; the Nch character count is MEASURED.");
   lines.push("");
   for (const r of merged.slice(0, limit)) {
     const range = r.count === 1 ? r.startRef : `${r.startRef}–${r.endRef}`;
+    const perMsg = r.count > 1 ? ` (${Math.round(r.tokens / r.count)}/msg)` : "";
     lines.push(
-      `  ${range}  (${r.count} msgs, ${formatTokens(r.tokens)}${r.count > 1 ? ` (${Math.round(r.tokens / r.count)}/msg)` : ""}) ${dominantTool(r.toolTokens)}`,
+      `  ${range}  (${r.count} msgs, ${formatTokens(r.tokens)}${perMsg}, ${formatChars(r.chars)}ch) ${dominantTool(r.toolTokens)}`,
     );
   }
   if (merged.length > limit) {
@@ -439,11 +467,20 @@ function renderMessageDrilldown(
   const header = toolFilter
     ? `UNCOMPRESSED — ${toolFilter}: ${formatTokens(totalTokens)} | ${filtered.length} msgs | ${pct(totalTokens, allTokens)}% of visible`
     : `UNCOMPRESSED — ${formatTokens(totalTokens)} | ${filtered.length} msgs`;
-  const lines = [header, `Sorted by ${sort}`, ""];
+  // Which figure can be trusted, said once: the token count is the host's
+  // estimator (a guess about the provider's tokenizer), the character count is
+  // arithmetic on the bytes the model is sent. An unlabeled estimate printed next
+  // to a measured number invites reading both as equally solid.
+  const lines = [
+    header,
+    `Sorted by ${sort}`,
+    "Row size: the token figure is an ESTIMATE from the host's counter; the Nch character count is MEASURED.",
+    "",
+  ];
   const shown = filtered.slice(0, limit);
   for (const message of shown) {
     lines.push(
-      `  ${message.ref} (${formatTokens(message.tokens)}) ${message.tool}`,
+      `  ${message.ref} (${formatTokens(message.tokens)}, ${formatChars(message.chars)}ch) ${message.tool}`,
     );
   }
   if (filtered.length > shown.length) {

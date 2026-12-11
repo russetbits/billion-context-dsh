@@ -659,6 +659,12 @@ test('M3: acp_status drilldown passes scope/view/tool/sort/limit to the kernel r
   assert.match(msgText, /Sorted by size/, 'kernel sort passthrough (default size)')
   assert.match(msgText, /m\d{5} \(/, 'per-message rows carry kernel refs (mN)')
   assert.match(msgText, /3 of 12 shown\./, 'limit truncation reported')
+  // A measured figure beside an estimated one needs BOTH the number and the
+  // warning: the token count comes from the host's counter (a guess about the
+  // provider's tokenizer), the character count is arithmetic on the bytes the model
+  // is sent. Printing only tokens left the reader no way to check the estimate.
+  assert.match(msgText, /Row size: the token figure is an ESTIMATE .* Nch character count is MEASURED\./, 'drilldown states which figure is measured')
+  assert.match(msgText, /m\d{5} \([\d.KM]+, [\d,]+ch\)/, 'per-message rows carry a measured character count next to the token estimate')
   assert.match(msgText, /Surface: 12 nodes, seqs 1\.\.12/, 'the surface seq anchor stays in drilldown mode')
   assert.ok(!/Nudge:/.test(msgText), 'drilldown mode omits the nudge decision line (upstream `if (args.scope) return base`)')
   assert.ok(!/Checkpoint seqs/.test(msgText), 'drilldown mode omits the overview-only checkpoint-seq row (issue #60 P2)')
