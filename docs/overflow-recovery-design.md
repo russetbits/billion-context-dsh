@@ -62,7 +62,7 @@ ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => { … 
 
 ## 4. 摘要是引擎写的，不是模型写的
 
-超窗恢复的 summary 用 `overflowMarkerSummary(hiddenCount)`（`src/messages.ts`）构造，文案以 `ENGINE_SUMMARY_LEAD = '[engine-written summary — context-overflow emergency compaction'` 开头，说明「多少个表面消息因为超窗被隐藏、原文在日志里、可用 recall 找回（`recall({ query })` 检索 / `recall({ blockId })`、`recall({ seq })` 读原文）、也可再用 compress 覆盖写正式摘要」。
+超窗恢复的 summary 用 `overflowMarkerSummary(hiddenCount)`（`src/messages.ts`）构造，文案以 `ENGINE_SUMMARY_LEAD = '[engine-written summary — procedural fold'` 开头、后接真实原因的标签（`(overflow …)` / `(degrade …)` / `(manual …)`）；写入时用旧的 `context-overflow emergency compaction` lead 的历史块仍由 `LEGACY_ENGINE_SUMMARY_LEAD` 识别，不会被当成模型写的 prose 重新加框，说明「多少个表面消息因为超窗被隐藏、原文在日志里、可用 recall 找回（`recall({ query })` 检索 / `recall({ blockId })`、`recall({ seq })` 读原文）、也可再用 compress 覆盖写正式摘要」。
 
 它**不加** `SUMMARY_FRAME_PREFIX`（`'[compress-folded summary — model or operator, not an auto/host fold, not user words; verify obligations; originals via recall.]'`）——那句话宣称的是「某个人为发起的 compress 折叠」这一来源，贴在引擎写的 marker 上就是造假。
 

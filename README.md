@@ -5,7 +5,7 @@
 > **本仓是自维护分支（fork）**
 > 上游 [Tyan66666/billion-context-dsh](https://github.com/Tyan66666/billion-context-dsh) 已于 2026-10 停止维护并指向官方统一版 [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context)。本分支继续维护 **DSH 专用适配层**，按 DSH 宿主版本更新 peer 范围与依赖；文中指向 `Tyan66666/…` 的 issue/PR 链接仍是上游仓库的历史记录（那些编号在本仓不存在）。
 > **⚠️ 测试版声明——请勿用于生产环境**
-> 本项目（已发布的最新 tag 是 **v0.3.4**，2026-12-10）仍处于开发中的测试版。[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 本身也处于**公开测试版**阶段。**请勿将两者用于工程化 / 生产环境**——预期会有破坏性变更与粗糙之处。
+> 本项目（已发布的最新 tag 是 **v0.3.4**）仍处于开发中的测试版。[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 本身也处于**公开测试版**阶段。**请勿将两者用于工程化 / 生产环境**——预期会有破坏性变更与粗糙之处。
 
 <p align="center">
 <strong>衷心感谢以下项目——请给它们一个 ⭐：</strong>
@@ -73,6 +73,8 @@ dsh plugin --profile web add billion-context-dsh
 补丁**不再禁用宿主的 `compaction-basic`**：宿主压缩是**默认兜底策略**，插件不删它。以前那行 `compaction-basic disabled: true` 删掉有两个理由——它读起来像"插件取代宿主压缩"，而这不是策略；而且决定归属的本来也不是这行：现代 DSH 的 web bundle 自带根平面禁用，根平面的归属也可以由插件在运行期让位（同名开关 `disableBasic`，**默认 `false`**，插件不注入改变宿主组合，最大化兼容性；开启时触达面**只限根平面的组合行**，`entry.id` 不含 `:`）。预设 realm 里的 basic 一律不碰——它是该 realm 内 `compaction` 服务的唯一提供者，动过就四个 preset 全报 "waiting for compaction" 并连 `/compact` 一起死。现代 web line 不需要它：`dsh-web-app` 自己已在根平面 disable basic 并把 basic 放进各 preset realm。只有在「宿主既没自带根平面 disable、也没有 preset realm」的组合上想让 ACP 接管根 `ctx.compaction`，才显式设 `disableBasic: true`（或在你的 patch 里禁用那一行）。
 
 装完**重启 `dsh`**（bundle 层在启动时组合），新开会话即可用——让模型调用 `acp_status` 或执行 `/acp-prune status` 自证。分工是这样分的：shipped 预设（standard / code / cordis）内部的 realm 级 `compaction-basic` 自动压缩兜底仍然保留（这些模式里"自动摘要"照旧，ACP 工具与 nudge 并存）；minimal 等不带 compaction realm 的预设直接使用本引擎。**ACP 是更早也更便宜的一条**：nudge 提醒 + 模型自己写摘要 = 零额外 LLM 调用，且阈值刻意压在宿主 `thresholdRatio 0.8` 线之前；**宿主是失效时的兜底**：ACP 在 `agent/request-error` 上回 `next()`（无可折区、预算用尽、或折完仍放不下窗口）时，waterfall 就落到 basic。
+
+两种压缩互不认账但有契约：宿主 `/compact` 折叠的内容（native 块）被插件识别为 opaque 块——数据零丢失（原文全在日志里，`recall` 照常读回，接受 `acp_status` 打出的 `native-<id>` 写法），nudge 静默一代，但宿主折叠会把插件未蒸馏的 checkpoint 节点一并吞掉（那些块退化为只读归档，不能再蒸馏）。反向同理：minimal 等预设里 `/compact` 由本引擎应答——引擎折掉一段最大合规范围（引擎写标记摘要、不调 LLM），无可折历史时才如实返回"无可压缩历史"。细节与实测见 [docs/host-compact-interop-design.md](docs/host-compact-interop-design.md)。
 
 > **与 DSH 版本的兼容性。** 包把七个运行期 seam 包（`dsh-compaction` /
 > `dsh-session` / `dsh-llm` / `dsh-tools` / `dsh-settings` / `dsh-token-meter` /
