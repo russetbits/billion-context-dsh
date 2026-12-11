@@ -205,7 +205,11 @@ const checksOverflow = (result) => {
   list.push(['scripted overflow reached the loop as a failed request', errorIdx >= 0, `errorIdx=${errorIdx}`])
   list.push(['loop retried and the retry request succeeded', errorIdx >= 0 && result.requests[errorIdx + 1]?.kind === 'text', `requests=${result.requests.length}`])
   list.push(['emergency compaction start/end paired', counts.starts >= 1 && counts.ends === counts.starts, `starts=${counts.starts} ends=${counts.ends}`])
-  list.push(['emergency summary is the overflow recovery marker', overflowMarkersOf(result.events).some((text) => text.includes('context-overflow emergency compaction')), ''])
+  // The marker lead was renamed to `procedural fold` when the three engine-written
+  // folds (overflow / degrade / manual) started sharing one body with a cause suffix;
+  // the OLD spelling must still be accepted for blocks written before that change.
+  const markerTexts = overflowMarkersOf(result.events)
+  list.push(['emergency summary is the overflow recovery marker', markerTexts.some((text) => text.includes('procedural fold (overflow)') || text.includes('context-overflow emergency compaction')), ''])
   list.push(['recovery block labeled context-overflow recovery', overflowTopicsOf(result.events).some((raw) => raw.includes('context-overflow recovery')), ''])
   list.push(['durable replace node landed', surfaceOpOf(result.events), ''])
   list.push(['conversation continued after recovery', continuationOf(result.events, lastEndSeq(result.events)), ''])

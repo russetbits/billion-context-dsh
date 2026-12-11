@@ -1,7 +1,7 @@
 {
   "name": "basic-compress",
   "persona": "You are a concise coding agent.",
-  "engine": { "modelContextLimit": 60000, "autoCommand": false },
+  "engine": { "modelContextLimit": 60000, "autoCommand": false, "coreOverrides": { "nudge": { "minFoldableTokens": 0 } } },
   "userTurns": [
   { "filler": { "topic": "pruning", "count": 300 } },
   { "filler": { "topic": "ledger", "count": 300 } },
