@@ -44,6 +44,7 @@ import {
   runCompactionTransaction,
 } from '../src/region.ts'
 import { parseBoundary } from '../src/compress-args.ts'
+import { resolveBlockId } from '../src/recall.ts'
 import { SUMMARY_FRAME_PREFIX, allLogMessages } from '../src/messages.ts'
 import { engineLogMessages } from '../src/nudge.ts'
 import { coveredMessageIds } from '../src/kernel/state.ts'
@@ -92,8 +93,7 @@ async function statusText(session: Session): Promise<string> {
  * embedded ledger payload, and the model's own prose as the summary (no engine
  * frame). Written through the real append path so the validator sees a real event.
  */
-function appendForeignCompaction(session: Session, start: number, end: number, turn: number): number {
-  const compactionId = randomUUID()
+function appendForeignCompaction(session: Session, start: number, end: number, turn: number, compactionId: string = randomUUID()): number {
   const summary: ContentBlock[] = [{
     type: 'text',
     text: 'This stretch covered repository exploration and file edits. Earlier findings are summarized here.',
@@ -354,4 +354,25 @@ test('NB-10: recall accepts the `native-<id>` spelling acp_status prints', async
   assert.throws(() => parseBoundary(`native-${foreign.blockId}`, {}, session),
     /written by another backend, not an ACP block/,
     'the same spelling is still refused as a compress boundary')
+})
+
+// `resolveBlockId` used to answer with whichever ledger entry happened to come
+// FIRST among the ids that start with the query. `native-<id>` made that reachable
+// with a hand-copied short string: `native-ec30a1b2` resolved to a DIFFERENT block
+// whose id merely began with those characters. Exactness must win, exactly as the
+// anchored `bN` branch already guarantees.
+test('NB-11: an exact compaction id wins over a longer id that starts with it', () => {
+  const session = buildTextSession(24, 'nb11-exact-id')
+  // Insertion order is the trap: the LONGER id lands FIRST, so a plain
+  // `startsWith` scan answers with the wrong block.
+  const longId = 'ec30a1b2-1111-4111-8111-111111111111'
+  const shortId = 'ec30a1b2'
+  appendForeignCompaction(session, 6, 8, 1, longId)
+  appendForeignCompaction(session, 10, 12, 2, shortId)
+  const ledger = rebuildBlockLedger(sessionEventsOf(session))
+  assert.ok(ledger.some((entry) => entry.blockId === longId), 'the long block exists')
+  assert.ok(ledger.some((entry) => entry.blockId === shortId), 'the short block exists')
+  assert.equal(resolveBlockId(session, shortId), shortId, 'the exact id wins, not the first prefix match')
+  assert.equal(resolveBlockId(session, `native-${shortId}`), shortId, 'and it wins through the native- spelling too')
+  assert.equal(resolveBlockId(session, longId), longId, 'the full id still resolves to itself')
 })

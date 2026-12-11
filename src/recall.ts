@@ -68,7 +68,7 @@ function handleSeqRead(session: Session, rawSeq: number, rawChars: number | unde
  *  `recall` and /acp-prune have always used. The `bN` branch is exact
  *  (`/^b\d+$/` with `$`), so a UUID that happens to start with `b1` cannot be
  *  shadowed — full UUIDs and 8-char prefixes never match the anchored regex. */
-function resolveBlockId(session: Session, arg: string): string | null {
+export function resolveBlockId(session: Session, arg: string): string | null {
   const byKernelRef = blockIdOfKernelRef(session, arg)
   if (byKernelRef !== null) return byKernelRef
   // A canonical `bN` form is NEVER read as a compaction-id prefix. `blockIdOfKernelRef` already
@@ -90,6 +90,12 @@ function resolveBlockId(session: Session, arg: string): string | null {
   const bare = arg.replace(/^native-/i, '')
   if (bare === '') return null
   const ledger = rebuildBlockLedger(sessionEventsOf(session))
+  // EXACT first: `bN` is anchored for this reason, and the same hazard applies here —
+  // a prefix scan answers with whichever entry happens to sit first in the ledger, so
+  // `abc` could resolve to a block whose id merely STARTS with it. Only a partial id
+  // falls through to the scan.
+  const exact = ledger.find((entry) => entry.blockId === bare)
+  if (exact !== undefined) return exact.blockId
   const byPrefix = ledger.find((entry) => entry.blockId.startsWith(bare))
   return byPrefix?.blockId ?? null
 }
