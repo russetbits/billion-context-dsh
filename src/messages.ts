@@ -280,15 +280,29 @@ export function withSummaryFramePrefix(text: string): string {
 }
 
 /**
- * The lead-in of a summary the ENGINE writes itself — today only the
- * context-overflow emergency marker (src/index.ts `compactForOverflow`).
- * Recognition is by content, not by caller: the writer and both framing sites
- * share this ONE literal.
+ * The lead-in of a summary the ENGINE writes itself. Recognition is by content,
+ * not by caller: the writer and both framing sites share these literals.
+ *
+ * The lead names the MECHANISM (a procedural fold the engine performed), never the
+ * reason — the reason is per-call and lives in the sentence after it. The original
+ * lead said "context-overflow emergency compaction" for every caller, so a summary
+ * written by a user's own `/compact` told the model, on every later request, that the
+ * provider had rejected the request for exceeding the window (a review pass,
+ * 2026-12-11). A model-visible node that states a false cause keeps costing accuracy
+ * for the rest of the session.
  */
-export const ENGINE_SUMMARY_LEAD = '[engine-written summary — context-overflow emergency compaction'
+export const ENGINE_SUMMARY_LEAD = '[engine-written summary — procedural fold'
+
+/**
+ * The pre-2026-12-11 lead. Sessions folded before the rename still carry it, and
+ * `isEngineWrittenSummary` must keep recognizing them: the projection net and the
+ * ledger both key on recognition, so a missed legacy lead would re-frame an
+ * engine-written note as model prose.
+ */
+export const LEGACY_ENGINE_SUMMARY_LEAD = '[engine-written summary — context-overflow emergency compaction'
 
 export function isEngineWrittenSummary(text: string): boolean {
-  return text.startsWith(ENGINE_SUMMARY_LEAD)
+  return text.startsWith(ENGINE_SUMMARY_LEAD) || text.startsWith(LEGACY_ENGINE_SUMMARY_LEAD)
 }
 
 /**
@@ -328,35 +342,52 @@ export function retireToolNamesInEngineText(text: string): string {
 }
 
 /**
- * The block summary the automatic overflow recovery writes. It is the engine's
- * own note — not model-written text, not user words — saying which range was
- * hidden to get the request under the window and where the originals still
- * live (the append-only log: recall rebuilds from it).
+ * WHY the engine folded without a model-written note. Every one of these produces the
+ * same minimal marker (no LLM call was made), and only the cause sentence differs —
+ * saying "the provider rejected the request" after a user's own `/compact` is a false
+ * statement the model then reasons from on every later request.
+ */
+export type EngineFoldReason = 'overflow' | 'degrade' | 'manual'
+
+const FOLD_CAUSE: Record<EngineFoldReason, string> = {
+  overflow: 'the provider rejected the request as exceeding the context window',
+  degrade: 'the session kept growing past repeated reminders and nothing was folded, so the engine degraded the largest eligible span on its own',
+  manual: 'the user ran /compact, and this engine folds the largest eligible span itself instead of asking the model to write a summary',
+}
+
+/**
+ * The block summary every procedural fold writes. It is the engine's own note — not
+ * model-written text, not user words — saying which range was hidden and where the
+ * originals still live (the append-only log: recall rebuilds from it).
  *
- * Emergency marker summary. `provenance` is appended when present: a below-floor
- * desperation fold MUST be distinguishable from a legitimate one when someone (or
- * a later heuristic) reads this block — otherwise every floor statistic computed
- * from durable folds is reading a lie (cross-review item 1).
+ * `provenance` is appended when present: a below-floor desperation fold MUST be
+ * distinguishable from a legitimate one when someone (or a later heuristic) reads this
+ * block — otherwise every floor statistic computed from durable folds is reading a lie
+ * (cross-review item 1).
  *
- * The marker is ALSO the resumed model's only description of what just happened:
- * this fold happens OUTSIDE any model turn (the provider already rejected the
- * request), so the next turn sees a block it did not create and the compression
- * call is not in its history. The note therefore states the action, the covered
- * seq range (`startSeq`/`endSeq`), and the FIRST thing to do next — recall the
- * user's standing instructions and the task state before continuing (measured
- * 2026-11-25: a basic-engine marker was misread as the assistant's own reply,
- * and a model-written note lost user-supplied credentials; both are the same
- * failure — the note did not say what happened and what to read back first).
+ * The marker is ALSO the resumed model's only description of what just happened: the
+ * fold happens OUTSIDE a model turn (on overflow the provider already rejected the
+ * request; on `/compact` the user asked and no model turn exists either), so the next
+ * turn sees a block it did not create and the compression call is not in its history.
+ * The note therefore states the action, the covered seq range (`startSeq`/`endSeq`),
+ * and the FIRST thing to do next — recall the user's standing instructions and the
+ * task state before continuing (measured 2026-11-25: a basic-engine marker was
+ * misread as the assistant's own reply, and a model-written note lost user-supplied
+ * credentials; both are the same failure — the note did not say what happened and
+ * what to read back first).
  */
 export function overflowMarkerSummary(
   hiddenCount: number,
   provenance?: string,
   range?: { readonly startSeq: number; readonly endSeq: number },
+  reason: EngineFoldReason = 'overflow',
 ): string {
   const rangeLine = range === undefined
     ? ''
     : ` Covered range: surface seqs ${range.startSeq}..${range.endSeq}. FIRST, before continuing any task: recall({ seq }) that range's user instructions and current task state — standing directives and user-supplied values (ids, paths, credentials) live there and are NOT in this note.`
-  return `${ENGINE_SUMMARY_LEAD}: ${hiddenCount} surface message(s) hidden because the provider rejected the request as exceeding the context window. This is an EMERGENCY fold written by the engine, not by the model — the note is minimal and replaces the originals' detail.${rangeLine} The originals are intact in the session log — use recall({ query }) to find them or recall({ blockId }) / recall({ seq }) to read them (see acp_status), or re-run the compress tool over this range to write a proper summary.${provenance === undefined ? '' : ' EMERGENCY PROVENANCE: ' + provenance}]`
+  const article = reason === 'overflow' ? 'an EMERGENCY fold' : 'a procedural fold'
+  const provenanceTag = reason === 'overflow' ? 'EMERGENCY PROVENANCE' : 'FOLD PROVENANCE'
+  return `${ENGINE_SUMMARY_LEAD} (${reason}): ${hiddenCount} surface message(s) hidden because ${FOLD_CAUSE[reason]}. This is ${article} written by the engine, not by the model — the note is minimal and replaces the originals' detail.${rangeLine} The originals are intact in the session log — use recall({ query }) to find them or recall({ blockId }) / recall({ seq }) to read them (see acp_status), or re-run the compress tool over this range to write a proper summary.${provenance === undefined ? '' : ' ' + provenanceTag + ': ' + provenance}]`
 }
 
 /**

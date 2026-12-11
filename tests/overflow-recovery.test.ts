@@ -85,7 +85,7 @@ test('M5: context overflow emergency-compacts the largest eligible block and ret
   assert.equal(ledger.length, 1, 'one ledger block')
   const block = ledger[0]!
   assert.equal(block.topic, 'context-overflow recovery', 'the block is labeled as an overflow recovery')
-  assert.match(block.summary, /context-overflow emergency compaction/, 'the marker summary names its origin')
+  assert.match(block.summary, /procedural fold \(overflow\)/, 'the marker summary names its origin')
   assert.ok(!block.summary.includes(SUMMARY_FRAME_PREFIX), 'engine-written marker is NOT stamped as a model-written summary')
   assert.ok(block.shadowedSeqs.length > 0, 'the block shadowed a non-empty range')
   // The marker is the resumed model's ONLY description of a fold it did not make:
@@ -100,7 +100,7 @@ test('M5: context overflow emergency-compacts the largest eligible block and ret
   // the decompress header (durable text) would differ from the live context.
   const projected = eventsToCoreMessages(surfaceEventsOf(session))
   assert.ok(
-    projected.some((message) => /context-overflow emergency compaction/.test(message.text)),
+    projected.some((message) => /procedural fold \(overflow\)/.test(message.text)),
     'the marker is visible on the surface',
   )
   assert.ok(

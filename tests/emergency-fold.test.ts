@@ -143,7 +143,7 @@ test('D: after K emergency nudges without a compress, the engine folds once (led
     assert.equal(ledger.length, 1, 'the fold wrote one ledger row ($dshAcpBlockLedger)')
     const block = ledger[0]!
     assert.equal(block.topic, 'no-action emergency degrade', 'the block names the degrade topic')
-    assert.match(block.summary, /EMERGENCY PROVENANCE: no-action degrade/, 'the marker is EMERGENCY-stamped')
+    assert.match(block.summary, /FOLD PROVENANCE: no-action degrade/, 'the marker is EMERGENCY-stamped')
     assert.match(block.summary, /reminded 3 turn/, 'the marker names the reminder count')
     assert.ok(!block.summary.includes(SUMMARY_FRAME_PREFIX), 'engine marker is not mislabeled as model-written')
     assert.ok(block.shadowedSeqs.length > 0, 'the block shadowed a non-empty range')

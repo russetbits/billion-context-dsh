@@ -29,6 +29,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
   CompactionEngine,
+  CompactionId,
   ManualCompactionError,
   type CompactionAgentContext,
   type CompactionResult,
@@ -37,7 +38,8 @@ import {
 } from '@deepseek-ai/dsh-compaction'
 import { createCore, setDocCacheCap, type CompressionCore } from './kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { Session } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
+import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import { applyNativeCompactionLanguage, NATIVE_COMPACTION_INSTRUCTION_ZH } from './native-compact.ts'
 import { DEFAULT_SESSION_CACHE_LIMIT, LruMap } from './lru.ts'
@@ -64,7 +66,7 @@ import {
   findOpenTurn,
   type KernelRangeView,
 } from './region.ts'
-import { allLogMessages, eventsToCoreMessages, extractEventText, overflowMarkerSummary, surfaceEventsOf, toolCallIdOfResultEvent } from './messages.ts'
+import { allLogMessages, eventsToCoreMessages, extractEventText, overflowMarkerSummary, surfaceEventsOf, toolCallIdOfResultEvent, type EngineFoldReason } from './messages.ts'
 import { DEFAULT_TRUNCATE_CHARS, truncateToolResults } from './tool-result-truncate.ts'
 import {
   detectPtcMode,
@@ -371,7 +373,7 @@ export interface AcpConfig {
    * span itself in `agent/pre-step`. The counter increments once per
    * emergency nudge that actually reached the model and resets on a successful
    * compress. The degrade fires AT MOST ONCE per session (a loop guard), is
-   * stamped with EMERGENCY PROVENANCE like the overflow path, and never
+   * stamped with a FOLD PROVENANCE tag carrying its own cause, like the overflow path, and never
    * touches the overflow retry budget. Default 3; `0` disables the degrade
    * (the hard nudge copy remains). Mirrors what the host's compaction-basic
    * used to buy for free at its 80% line: a no-thought pressure reset.
@@ -477,7 +479,7 @@ const DEFAULT_CONFIG: AcpConfig = {
   nudgeEmergencyThresholdPct: 0.85,
   // No-action degrade fold: after 3 consecutive emergency-nudged turns without
   // a successful compress the engine folds the largest eligible span itself
-  // (once per session, EMERGENCY PROVENANCE stamped, no overflow retry spent).
+  // (once per session, FOLD PROVENANCE stamped with the degrade cause, no overflow retry spent).
   emergencyFoldAfterTurns: 3,
   // Tool-result middle truncation: the host's own default budget (one source —
   // `DEFAULT_TRUNCATE_CHARS`), so a truncated result is byte-identical to what
@@ -630,6 +632,12 @@ interface OverflowRecoveryResult {
   readonly end: number
   readonly shadowedSeqs: readonly number[]
   readonly shadowedTokenCount: number
+  /** The durable transaction's events: start / summary / checkpoint-node / end, in order. */
+  readonly transactionSeqs?: readonly number[]
+  /** The durable compaction id of the transaction. */
+  readonly compactionId?: string
+  /** The summary text as written (engine-written marker, unframed). */
+  readonly summaryText?: string
 }
 
 /**
@@ -1398,7 +1406,7 @@ export class AcpCompactionEngine extends CompactionEngine {
                 this.noActionTurns.set(sessionKey, 0)
                 this.noActionCountedTurn.delete(sessionKey)
                 ctx.logger.warn(
-                  `billion-context-dsh: EMERGENCY no-action degrade — the model was reminded ${count} turn(s) at or above the emergency threshold without calling compress; folded procedurally (seqs ${folded.start}-${folded.end}, ~${folded.shadowedTokenCount} tokens shadowed, EMERGENCY PROVENANCE stamped, ledger row written). Semantic detail in the folded span is summarized by the marker; originals stay in the session log for recall. Overflow retry budget untouched.`,
+                  `billion-context-dsh: EMERGENCY no-action degrade — the model was reminded ${count} turn(s) at or above the emergency threshold without calling compress; folded procedurally (seqs ${folded.start}-${folded.end}, ~${folded.shadowedTokenCount} tokens shadowed, FOLD PROVENANCE stamped, ledger row written). Semantic detail in the folded span is summarized by the marker; originals stay in the session log for recall. Overflow retry budget untouched.`,
                 )
                 // The folded surface is what the next request must see; skip the
                 // (now stale) nudge this step and let the next step's nudge —
@@ -1981,7 +1989,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       // Engine-written marker: the shared constructor in src/messages.ts is what
       // makes the projection net exempt it from the model-written frame, so the
       // model-visible text and the durable/recalled text stay identical.
-      const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end })
+      const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, 'overflow')
       const applied = this.kernel.applyCompression({
         ranges: [{ startRef, endRef, summary, topic: 'context-overflow recovery' }],
         messages,
@@ -2000,7 +2008,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       if (shadowed.length === 0) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 }
       const shadowedTokenCount = shadowedTokensViaMeter(session, shadowed, agent.ctx)
       const { provider, model } = routeFor(agent)
-      runCompactionTransaction(session, {
+      const transaction = runCompactionTransaction(session, {
         start: best.start,
         end: best.end,
         shadowedSeqs: shadowed,
@@ -2028,7 +2036,14 @@ export class AcpCompactionEngine extends CompactionEngine {
         .filter((range) => range !== best && range.tokens >= minimumFold)
         .reduce((sum, range) => sum + range.tokens, 0)
       return {
-        record: { start: best.start, end: best.end, shadowedSeqs: shadowed, shadowedTokenCount },
+        record: {
+          start: best.start,
+          end: best.end,
+          shadowedSeqs: shadowed,
+          shadowedTokenCount,
+          transactionSeqs: transaction.seqs,
+          summaryText: summary,
+        },
         fitRisk,
         liveAfterTokens: priced.liveAfterTokens,
         remainingReclaimTokens: remainingReclaim,
@@ -2073,17 +2088,44 @@ export class AcpCompactionEngine extends CompactionEngine {
    * call), but NOT through `agent/request-error`: no retry is consumed and the
    * overflow budget is untouched. Runs at most once per session
    * (`degradedSessions`) so a still-ignored fold cannot loop into barrier spam.
-   * The marker carries an EMERGENCY PROVENANCE naming the no-action reason and
+   * The marker carries a FOLD PROVENANCE tag naming the no-action reason and
    * the reminder count, so a later reader knows the loss of semantic detail was
    * procedural, not model-written. The calibration anchor is re-pointed at the
    * folded surface exactly like `compactForOverflow` does.
    * Returns null when nothing eligible exists (nothing to reclaim).
    */
   private async emergencyNoActionFold(agent: Agent, reminderCount: number): Promise<OverflowRecoveryResult | null> {
+    const provenance = `no-action degrade: the model was reminded ${reminderCount} turn(s) at or above the emergency threshold without calling compress; this fold was written procedurally by the engine`
+    return this.foldLargestEligibleSpan(agent, 'no-action emergency degrade', provenance, 'degrade')
+  }
+
+  /**
+   * The ONE engine-written marker fold both procedural paths share: elect the
+   * largest guarded eligible span on the surface, fold it through the same
+   * durable transaction `compactForOverflow` runs (engine-written marker
+   * summary, runCompactionTransaction ledger, no LLM call), and re-point the
+   * calibration anchor at the folded surface. The caller owns WHEN — overflow
+   * recovery, the no-action degrade, and `/compact` each pass their own topic
+   * and provenance — while this method owns HOW, so the three paths cannot
+   * drift into three different guard sets.
+   * Returns null when nothing eligible exists (nothing to reclaim).
+   */
+  private async foldLargestEligibleSpan(
+    agent: Agent,
+    topic: string,
+    provenance: string,
+    reason: EngineFoldReason = 'manual',
+    sourceCommandId?: CommandId,
+    signal?: AbortSignal,
+  ): Promise<OverflowRecoveryResult | null> {
     const session = agent.session
     const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session))
     const tokenCount = resolveTokenCount(agent, surfaceMessages)
     const window = await this.windowFor(agent)
+    // The probe above is the one await a procedural fold performs; honouring the
+    // caller's signal here is what makes a cancelled `/compact` stop before it writes
+    // anything durable.
+    signal?.throwIfAborted()
     const config = kernelConfigFor({
       ...this.env,
       modelContextLimit: window.limit,
@@ -2109,38 +2151,74 @@ export class AcpCompactionEngine extends CompactionEngine {
       refs: { byRef: stateNow.messageRefs.byRef },
     }
     // Same guard set as the overflow path, same `preserveRecent: 5` pinned
-    // explicitly, same stale-instruction folding — the degrade can only shadow
-    // what the model itself could have compressed.
+    // explicitly, same stale-instruction folding — a procedural fold can only
+    // shadow what the model itself could have compressed.
+    //
+    // `buildCompressibleSeqRanges` is NOT read-only: it first strips orphaned tool
+    // pairs through the durable prune protocol, so an empty-geometry answer can arrive
+    // AFTER the surface already changed. Remember the log length, so the no-range
+    // branch cannot tell the operator "no history" about a session it just rewrote.
+    const seqBeforeRanges = session.snapshotEvents().length
     const ranges = buildCompressibleSeqRanges(session, view, {
       preserveRecent: 5,
       mediaPriceOf: meterMediaPriceResolver(agent, session),
       foldStaleInstructionRows: true,
       foldPricing: foldPricingFor(this.env),
     })
-    if (ranges.length === 0) return null
+    // `null` means EXACTLY "nothing eligible" — the command layer turns it into
+    // "No compactable history yet." The failures below are NOT that: the geometry
+    // existed and the kernel or an internal invariant refused it. Reporting them as an
+    // empty history is the残 half of the false-null bug this method was introduced to
+    // fix (a review pass, 2026-12-11). On the MANUAL path they become classified
+    // `ManualCompactionError`s, which the command layer already renders as friendly
+    // text; the automatic degrade path keeps returning null so a background fold never
+    // surfaces an error nobody asked for.
+    const fail = (message: string): null => {
+      if (reason !== 'manual') return null
+      throw new ManualCompactionError('summary', message)
+    }
+    if (ranges.length === 0) {
+      // Nothing is foldable — but the range builder may have pruned an orphaned tool
+      // pair on the way here. Saying "no compactable history" after changing the
+      // surface would be exactly the class of lie this path exists to stop telling.
+      if (reason === 'manual' && session.snapshotEvents().length !== seqBeforeRanges) {
+        throw new ManualCompactionError(
+          'changed',
+          'no foldable range remains, and the surface changed while it was being looked at (an orphaned tool pair was pruned), so /compact cannot report a clean no-op',
+        )
+      }
+      return null
+    }
     const aboveFloor = ranges.filter((range) => !range.belowFloor)
     const pool = aboveFloor.length > 0 ? aboveFloor : ranges
     const best = pool.reduce((largest, range) => (range.tokens > largest.tokens ? range : largest))
     const startRef = byRaw[String(best.start)]
     const endRef = byRaw[String(best.end)]
-    if (startRef === undefined || endRef === undefined) return null
-    const provenance = `no-action degrade: the model was reminded ${reminderCount} turn(s) at or above the emergency threshold without calling compress; this fold was written procedurally by the engine`
-    const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end })
+    if (startRef === undefined || endRef === undefined) {
+      return fail('the elected span ' + best.start + '..' + best.end + ' has no kernel ref, so the surface and the kernel disagree about what is foldable')
+    }
+    const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, reason)
     const applied = this.kernel.applyCompression({
-      ranges: [{ startRef, endRef, summary, topic: 'no-action emergency degrade' }],
+      ranges: [{ startRef, endRef, summary, topic }],
       messages,
       state: stateNow,
       config,
     })
-    if (applied.result.blocksCreated === 0) return null
+    if (applied.result.blocksCreated === 0) {
+      return fail('the compression kernel refused span ' + best.start + '..' + best.end + ' without saying why')
+    }
     const previousIds = new Set(stateNow.blocks.map((block) => block.blockId))
     const created = applied.state.blocks.find((block) => !previousIds.has(block.blockId))
-    if (created === undefined) return null
+    if (created === undefined) {
+      return fail('the kernel reported a new block for span ' + best.start + '..' + best.end + ' but the state carries none')
+    }
     const shadowed = shadowedSeqsOf(session, best.start, best.end)
-    if (shadowed.length === 0) return null
+    if (shadowed.length === 0) {
+      return fail('span ' + best.start + '..' + best.end + ' resolved to an empty surface slice')
+    }
     const shadowedTokenCount = shadowedTokensViaMeter(session, shadowed, agent.ctx)
     const { provider, model } = routeFor(agent)
-    runCompactionTransaction(session, {
+    const transaction = runCompactionTransaction(session, {
       start: best.start,
       end: best.end,
       shadowedSeqs: shadowed,
@@ -2148,7 +2226,8 @@ export class AcpCompactionEngine extends CompactionEngine {
       shadowedTokenCount,
       provider,
       model,
-      topic: 'no-action emergency degrade',
+      topic,
+      ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
       kernelBlockId: created.blockId,
       directMessageIds: created.directMessageIds,
       effectiveMessageIds: created.effectiveMessageIds,
@@ -2157,7 +2236,15 @@ export class AcpCompactionEngine extends CompactionEngine {
     // Same anchor discipline as compactForOverflow: the next billed request
     // belongs to the FOLDED surface and must not pair with the pre-fold one.
     setCalibrationAnchor(session, surfaceTokens(session))
-    return { start: best.start, end: best.end, shadowedSeqs: shadowed, shadowedTokenCount }
+    return {
+      start: best.start,
+      end: best.end,
+      shadowedSeqs: shadowed,
+      shadowedTokenCount,
+      transactionSeqs: transaction.seqs,
+      compactionId: transaction.compactionId,
+      summaryText: summary,
+    }
   }
 
   /** ACP is model-driven: automatic pressure policy never summarizes by itself. */
@@ -2170,13 +2257,108 @@ export class AcpCompactionEngine extends CompactionEngine {
     return null
   }
 
-  /** Explicit idle-session compaction: ACP leaves the decision to the model. */
+  /**
+   * Explicit idle-session compaction (`/compact`): an EXPLICIT user instruction
+   * is not the automatic policy this engine declines — automatic summarization
+   * stays off (`compactIfNeeded` returns null), but the command layer reports
+   * `null` as "No compactable history yet.", which on a session full of
+   * foldable history is a LIE the user sees. So the explicit path runs the ONE
+   * procedural fold this engine already owns (foldLargestEligibleSpan, the same
+   * guarded geometry the overflow recovery and the no-action degrade use, no
+   * LLM call), labeled with its own provenance; `null` means exactly what the
+   * command copy says — nothing eligible. `runMaintenance` serializes the fold
+   * against active turns, per the seam contract on `ManualCompactAgentContext`.
+   */
   override async compactNow(
-    _agent: ManualCompactAgentContext,
+    agent: ManualCompactAgentContext,
     signal: AbortSignal,
+    sourceCommandId?: CommandId,
   ): Promise<CompactionResult | null> {
     signal.throwIfAborted()
-    return null
+    // `runMaintenance` throws SYNCHRONOUSLY when the agent is not idle. The seam's
+    // contract (`ManualCompactionErrorCode`) says an expected busy path must arrive as
+    // `ManualCompactionError('busy')`; a bare Error is rethrown by the command layer and
+    // the user sees an internal failure instead of "compaction is unavailable". The
+    // host's own backend classifies it the same way (a review pass, 2026-12-11).
+    let running: Promise<CompactionResult | null>
+    // Set as soon as the maintenance scope aborts, so the async catch below can tell a
+    // cancellation apart from a real commit-side failure.
+    let maintenanceAborted = false
+    try {
+      running = agent.runMaintenance(async (maintenanceSignal) => {
+        maintenanceSignal.addEventListener('abort', () => { maintenanceAborted = true }, { once: true })
+        maintenanceSignal.throwIfAborted()
+        // Cancellation must honour BOTH signals the seam hands us: the maintenance scope the
+        // agent owns (it is cancelled when the agent leaves idle) and the request's own signal.
+        // Reading only the maintenance one means a user cancelling `/compact` waits for a fold
+        // whose re-pricing can take tens of seconds.
+        const operationSignal = AbortSignal.any([maintenanceSignal, signal])
+        operationSignal.throwIfAborted()
+        // TYPE ASSUMPTION (a review pass, 2026-12-11): `ManualCompactAgentContext` declares
+        // only session/options/runMaintenance, while the fold needs `ctx` (the token meter,
+        // the window probe). The command layer passes a real `Agent`, and every `ctx` read
+        // inside degrades cleanly when it is absent (estimator fallback, default window), so
+        // the cast is safe but the CONTRACT does not guarantee it. Narrow this to a
+        // structural type if the seam ever tightens.
+        const folded = await this.foldLargestEligibleSpan(
+          agent as unknown as Agent,
+          'manual /compact fold',
+          'manual fold: the user ran /compact on a session mounted with billion-context-dsh, so the engine folded the largest guarded span itself — the model was not asked to write a summary',
+          'manual',
+          sourceCommandId,
+          operationSignal,
+        )
+        // `null` means ONE thing to the command layer: there was no foldable geometry.
+        // A fold that committed a block and then came back with an incomplete
+        // transaction result is NOT that — saying "no compactable history" would be the
+        // exact lie this path was fixed to stop telling (the history was folded!).
+        if (folded === null) return null
+        const [startSeq, summarySeq, , endSeq] = folded.transactionSeqs ?? []
+        if (
+          folded.transactionSeqs === undefined || folded.summaryText === undefined
+          || startSeq === undefined || summarySeq === undefined || endSeq === undefined
+          || folded.compactionId === undefined
+        ) {
+          throw new ManualCompactionError(
+            'commit',
+            'the fold committed a block but its transaction result is incomplete, so /compact cannot report it',
+          )
+        }
+        return {
+          compactionId: CompactionId(folded.compactionId),
+          ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+          startSeq: SessionSeq(startSeq),
+          summarySeq: SessionSeq(summarySeq),
+          endSeq: SessionSeq(endSeq),
+          summary: [{ type: 'text', text: folded.summaryText }],
+          shadowedRange: { start: SessionSeq(folded.start), end: SessionSeq(folded.end) },
+          shadowedSeqs: folded.shadowedSeqs.map(SessionSeq),
+          shadowedTokenCount: folded.shadowedTokenCount,
+        }
+      })
+    } catch (error) {
+      if (error instanceof ManualCompactionError) throw error
+      throw new ManualCompactionError('busy', 'another compaction or an active turn holds this session: ' + String(error), { cause: error })
+    }
+    // The try above only sees a SYNCHRONOUS refusal. Everything the fold does after
+    // that is async, so a rejection there reached the command layer raw — and the
+    // transaction pre-checks (reversed range, an edge off the current surface, a stale
+    // span, an already-active transaction) are exactly the failures an operator should
+    // read as "this fold could not be committed", not as an internal crash. Nothing was
+    // written in any of those paths (they run before the first durable append), so
+    // 'commit' is the honest classification. An abort keeps its own identity: the command
+    // layer checks `signal.aborted` first and prints "Compaction cancelled."
+    return running.catch((error: unknown) => {
+      if (error instanceof ManualCompactionError) throw error
+      // An abort keeps its own identity so the command layer can say "Compaction
+      // cancelled" instead of "something may have changed". BOTH signals count: the
+      // request signal is the user's cancel, and the maintenance signal ends when the
+      // agent leaves idle — checking only the request one printed a scary commit-side
+      // warning (and contradicted the fact that nothing had been written) whenever the
+      // session went busy mid-fold.
+      if (signal.aborted || maintenanceAborted) throw error
+      throw new ManualCompactionError('commit', 'the fold was refused before anything was written: ' + String(error), { cause: error })
+    })
   }
 
   /**
