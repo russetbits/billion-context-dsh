@@ -180,6 +180,13 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     outputReservationTokens: window.outputReserved ?? 0,
     hostCompactionCeilingTokens: hostCeilingOf(window),
   })
+  // The floor must be derived from the window THIS request actually has. `env.modelContextLimit`
+  // is the configured value (or the 128K fallback), which is a DIFFERENT denominator whenever
+  // auto-detection resolved a smaller window — the same gap issue #63 closed for pressure was
+  // still open here. At a 96K window the fallback turned a 14,400-token floor (96K × 15%) into
+  // 16,384, while acp_status (which already resolves the real window) printed the smaller
+  // number, so a model that followed the report was refused by the gate it was quoting.
+  const foldEnv = { ...env, modelContextLimit: window.limit }
 
   // Assign refs / advance state exactly like a turn would.
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount })
@@ -256,7 +263,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
       )
     }
     const forcedElection = args.force === true || args.condense.force === true
-    const pick = pickCondenseSpan(session, turn, 5, foldPricingFor(env), { force: forcedElection })
+    const pick = pickCondenseSpan(session, turn, 5, foldPricingFor(foldEnv), { force: forcedElection })
     if ('reason' in pick) {
       // M2 (review 2026-12-06): candidates include rows that would land UNDER the floor —
       // listing them as plainly "eligible" sent the model into the :679 guard twice in
@@ -293,7 +300,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     // note. Advisory first, hard only here — the model can force it, because
     // overflow pressure is a legitimate reason to accept a thin context.
     const forced = forcedElection
-    const floor = foldPricingFor(env).floorTokens ?? 0
+    const floor = foldPricingFor(foldEnv).floorTokens ?? 0
 
     // Defensive only: without `force` the election never returns a shape that fails
     // a gate, so this can only fire on the forced path (where it is skipped) or if a
@@ -727,7 +734,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     // "below floor" and the guard can never disagree.
     // `forced` covers the content range condense synthesized above, so an
     // operator-accepted thin context is never re-refused by its own guard.
-    const priced = foldSpanPricing(session, resolved.start, resolved.end, foldPricingFor(env))
+    const priced = foldSpanPricing(session, resolved.start, resolved.end, foldPricingFor(foldEnv))
     if (priced.belowFloor && args.force !== true && args.condense?.force !== true) {
       return {
         // Copy rulings (Gemini + subagent review 2026-12-06): (m2) the figure printed is
@@ -744,7 +751,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
         // and strand it). (m1) "NARROW until clears" is unreachable when the surface sits
         // within ~MIN of the floor — no legal span small enough to fold can clear it — so
         // narrowing is stated as a DIRECTION with the dead-end named, not a guarantee.
-        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + billed(priced.liveAfterTokens) + ' tokens visible on the surface (kept rows and the host\'s re-injected copy), under the fold floor ~' + (foldPricingFor(env).floorTokens ?? 0) + ' — this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either — then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
+        refuse: '  seq ' + resolved.start + '..' + resolved.end + ' would leave ~' + billed(priced.liveAfterTokens) + ' tokens visible on the surface (kept rows and the host\'s re-injected copy), under the fold floor ~' + (foldPricingFor(foldEnv).floorTokens ?? 0) + ' — this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either — then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only — never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged.',
       }
     }
     // An edge on an ACTIVE block's checkpoint summary node resolves to the
@@ -1190,7 +1197,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     // `condense` quoted one — so a model reading a compress result could not
     // compute payback and kept folding spans that cost more than they save.
     // Same implementation as the nudge table rows, so the two cannot drift.
-    const priced = foldSpanPricing(session, start, end, foldPricingFor(env))
+    const priced = foldSpanPricing(session, start, end, foldPricingFor(foldEnv))
     const foldCost = priced.foldCostTokens
     netReclaimedLocal += priced.netSavingTokens
     const tier = block.tier === 2 || block.tier === 3 ? block.tier : 1
@@ -1499,7 +1506,7 @@ export async function handleCompress(env: ToolEnvironment, args: CompressArgs, e
     try {
       // Re-picked against the CURRENT surface: the fold just landed, so the
       // remaining geometry is what the model would face on its next call.
-      next = pickCondenseSpan(session, turn, 5, foldPricingFor(env))
+      next = pickCondenseSpan(session, turn, 5, foldPricingFor(foldEnv))
     } catch {
       // Advisory only — never let the follow-up hint break a landed fold.
       return ''

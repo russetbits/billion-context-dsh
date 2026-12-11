@@ -1840,7 +1840,10 @@ export class AcpCompactionEngine extends CompactionEngine {
     // pass anchors on (a review pass). Deriving it once here as well only ran
     // `processTurn` a second time on the same unchanged surface for pass 0 (a review pass
     // Q1/Q3a); we read nothing but the ref map.
-    const foldPricing = foldPricingFor(this.env)
+    // Priced from the window this request actually has, not the configured fallback: a
+    // smaller auto-detected window shrinks the honest floor, and the overflow path must not
+    // demand a floor its own window does not justify.
+    const foldPricing = foldPricingFor({ ...this.env, modelContextLimit: window.limit })
     const minimumFold = Math.min(
       MIN_OVERFLOW_FOLD_TOKENS,
       Math.max(1, Math.floor(window.limit * OVERFLOW_FOLD_WINDOW_RATIO)),
@@ -2163,7 +2166,9 @@ export class AcpCompactionEngine extends CompactionEngine {
       preserveRecent: 5,
       mediaPriceOf: meterMediaPriceResolver(agent, session),
       foldStaleInstructionRows: true,
-      foldPricing: foldPricingFor(this.env),
+      // Same denominator as the request shape just above: `window.limit`, not the
+      // configured fallback (see the overflow path's note).
+      foldPricing: foldPricingFor({ ...this.env, modelContextLimit: window.limit }),
     })
     // `null` means EXACTLY "nothing eligible" — the command layer turns it into
     // "No compactable history yet." The failures below are NOT that: the geometry

@@ -1594,3 +1594,47 @@ test('M3: decompress keeps every tool-heavy page under the host pruner threshold
   assert.ok(pages >= 2, 'a multi-KB tool block spans more than one page')
   assert.match(all, /\[tool-out \d+\]/, 'extractEventText recurses into the nested tool-result content on every page')
 })
+
+test('FC-2: the fold floor follows the window THIS request has, not the configured fallback', async () => {
+  // The bug (found by reading the code, 2026-12-11): `handleCompress` resolved the
+  // real window for the kernel config (`kernelConfigFor({ ...env, modelContextLimit:
+  // window.limit })`) but priced the floor from the UNRESOLVED `env.modelContextLimit`
+  // — the configured value, or the 128K fallback. At a 96K window the honest floor is
+  // 96K x 15% = 14,400, while the fallback produced 128K x 15% = 19,200, clamped to
+  // the 16,384 ceiling. acp_status already reads the real window and printed 14,400,
+  // so a model that folded to the number the report named was refused by the gate.
+  //
+  // The composed env below is the distinguishing shape: the CONFIGURED limit is 128K
+  // and the PROBED window is 96K, so the two denominators give different floors and
+  // the refusal text names which one the gate used.
+  const floorWith = async (probedWindow: number): Promise<string> => {
+    const env = {
+      ...makeEnv(),
+      foldFloorPct: 0.15,
+      windowFor: async () => ({
+        limit: probedWindow,
+        source: 'auto' as const,
+        provider: 'test-provider',
+        model: 'test-model',
+      }),
+    }
+    const session = buildTextSession(40)
+    const result = await toolOf(env, 'compress').execute({
+      content: [{ startSeq: 1, endSeq: 37, summary: 'x'.repeat(400) }],
+    } as never, fakeExec(session))
+    return (result as { text: string }).text
+  }
+
+  const smallWindow = await floorWith(96000)
+  assert.match(
+    smallWindow,
+    /under the fold floor ~14400/,
+    'a 96K window prices the floor at 96,000 x 0.15 = 14,400, not the 16,384 the 128K fallback demanded',
+  )
+  assert.doesNotMatch(smallWindow, /fold floor ~16384/, 'the configured fallback must not decide the floor')
+
+  // Control: at a real 128K window the same code prices 16,384, so the assertion
+  // above is not passing on a floor that never changes.
+  const fullWindow = await floorWith(128000)
+  assert.match(fullWindow, /under the fold floor ~16384/, 'a 128K window still prices the 16,384 ceiling')
+})
