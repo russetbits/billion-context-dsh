@@ -180,7 +180,7 @@ export declare function recordFoldOutcome(session: Session, billedSeq: number, b
  * and the number then belongs to the host rather than to the fold. The reader sees that
  * instead of being handed an excluded sample.
  */
-export declare function foldBillPhrase(session: Session): string;
+export declare function foldBillPhrase(session: Session, quoteBilled?: (tokens: number) => number): string;
 /**
  * The last fold whose bill the provider has answered, plus how many such pairs this process
  * has seen. `undefined` before the first answered fold — callers print nothing rather than

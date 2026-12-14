@@ -12,6 +12,7 @@
  */
 import type { Session, SessionEvent, SessionEventMap } from '@deepseek-ai/dsh-session';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
+import type { CommandId } from '@deepseek-ai/dsh-commands/brand';
 import { type ContentBlock } from '@deepseek-ai/dsh-llm';
 import { type AcpBlockLedgerPayload } from './block-ledger.ts';
 /** One durable ACP block as rebuilt from the session log. */
@@ -148,6 +149,13 @@ export interface CompactionTransactionInput {
     readonly effectiveMessageIds?: readonly string[];
     /** B3：压缩前已绿的验收读数（结构化，压缩后仍可读）。 */
     readonly verifiedReadings?: readonly string[];
+    /**
+     * The human command that asked for this fold (`/compact`). It rides the checkpoint
+     * node's source so a UI can correlate the fold with the command that initiated it —
+     * the same field `compaction-basic` sets. Absent on every path the model drives,
+     * which is most of them.
+     */
+    readonly sourceCommandId?: CommandId;
 }
 type CompactionSummaryData = SessionEventMap['compaction/summary'];
 /**
@@ -202,10 +210,10 @@ export declare function prefixSummaryBlocks(blocks: readonly ContentBlock[]): Co
  * why the two identifying fields are read through a structural view and the
  * normalized object is rebuilt from the fields both lines share.
  */
-export declare function checkpointSourceFor(session: Pick<Session, 'header'>, compactionId: CompactionId): Readonly<{
+export declare function checkpointSourceFor(session: Pick<Session, 'header'>, compactionId: CompactionId, sourceCommandId?: CommandId): Readonly<{
     kind: 'compact-checkpoint';
     compactionId: CompactionId;
-    sourceCommandId?: import("@deepseek-ai/dsh-commands").CommandId | undefined;
+    sourceCommandId?: CommandId | undefined;
 }>;
 /**
  * Run one durable compression transaction. Throws on invalid state; on success
@@ -372,6 +380,29 @@ export declare const MIN_CONDENSE_SPAN_TOKENS: number;
  * distillation — the most expensive rewrite point available (2026-11-29 ruling).
  */
 export declare function belowSurfaceFloor(totalTokens: number, liveAfterTokens: number, floor?: number): boolean;
+/**
+ * The floor test in ONE caliber — the bug this closes (live, session fc05162d,
+ * 2026-12-11).
+ *
+ * `floorTokens` is a PROVIDER-caliber amount: it is derived from
+ * `modelContextLimit`, which is the provider's own window, times `foldFloorPct`.
+ * Every surface figure here (`surfaceSuffixTokens`, `liveAfterTokens`) is OUR
+ * local `defaultCountTokens` estimate. Comparing them directly means the guard
+ * silently scales with the tokenizer gap: on a Chinese session the provider
+ * billed ×2.00 what the estimator counted, so a 16,384 provider floor became a
+ * 32,768 provider demand — exactly twice the arithmetic the paper's 16K ceiling
+ * was chosen to mean — and a condense that would have left 29,502 provider
+ * tokens standing was refused for sitting under a floor it actually cleared.
+ * The refusal copy then printed the floor THROUGH the same ratio, so the two
+ * numbers looked like one caliber and the arithmetic read as correct.
+ *
+ * Convert the floor into the local caliber once, here, and keep every caller in
+ * the local unit it already prices in (`foldSpanPricing`'s contract: "internally
+ * everything stays local; only the printed figure converts"). `billedRatioOf`
+ * is the GATE ratio (floored at `MIN_TOKENIZER_INFLATION`), not the display one:
+ * a safety guard must never assume the provider bills less than we estimate.
+ */
+export declare function belowSurfaceFloorFor(session: Session, totalLocal: number, liveAfterLocal: number, floor?: number): boolean;
 /**
  * Price an EXPLICIT span with the same implementation the range table uses
  * (`surfaceSuffixTokens` through the identical `nodePriceOf`), so the guard on a

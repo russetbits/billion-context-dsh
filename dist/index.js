@@ -1,6 +1,7 @@
 // src/index.ts
 import {
   CompactionEngine,
+  CompactionId as CompactionId2,
   ManualCompactionError
 } from "@deepseek-ai/dsh-compaction";
 
@@ -3054,6 +3055,9 @@ function renderNudgeText(decision, prompts = defaultPrompts, sections = {}) {
 }
 
 // src/kernel/report.ts
+function formatChars(n) {
+  return n.toLocaleString("en-US");
+}
 function formatTokens(n) {
   if (!Number.isFinite(n) || n <= 0) return "0";
   return n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
@@ -3117,12 +3121,14 @@ function collectVisible(messages, state, countTokens, visibleSummaryIds) {
     const ref = refForRaw(state.messageRefs, message.id);
     if (!ref) return;
     const tokens = countMessageTokens(message, countTokens);
+    const chars = (message.text ?? "").length;
     if (!coveredIds.has(message.id) && tokens > 0) {
       const isTool = isToolMessage(message);
       const tool = isTool ? message.toolName ?? (message.toolCallId ? toolCallNames.get(message.toolCallId) : void 0) ?? "tool" : "text";
       visible.push({
         ref,
         tokens,
+        chars,
         tool,
         isTool,
         index,
@@ -3288,6 +3294,7 @@ function renderUncompressedRanges(visible, sort, limit) {
       startIndex: first.index,
       count: 1,
       tokens: first.tokens,
+      chars: first.chars,
       toolTokens: /* @__PURE__ */ new Map([[first.tool, first.tokens]])
     };
     for (let i = 1; i < group.length; i++) {
@@ -3295,6 +3302,7 @@ function renderUncompressedRanges(visible, sort, limit) {
       r.endRef = m.ref;
       r.count += 1;
       r.tokens += m.tokens;
+      r.chars += m.chars;
       r.toolTokens.set(m.tool, (r.toolTokens.get(m.tool) ?? 0) + m.tokens);
     }
     merged.push(r);
@@ -3302,11 +3310,13 @@ function renderUncompressedRanges(visible, sort, limit) {
   if (sort !== "time")
     merged.sort((a, b) => b.tokens - a.tokens || a.startIndex - b.startIndex);
   lines.push(`Sorted by ${sort === "time" ? "time" : "size"}`);
+  lines.push("Row size: the token figure is an ESTIMATE from the host's counter; the Nch character count is MEASURED.");
   lines.push("");
   for (const r of merged.slice(0, limit)) {
     const range = r.count === 1 ? r.startRef : `${r.startRef}\u2013${r.endRef}`;
+    const perMsg = r.count > 1 ? ` (${Math.round(r.tokens / r.count)}/msg)` : "";
     lines.push(
-      `  ${range}  (${r.count} msgs, ${formatTokens(r.tokens)}${r.count > 1 ? ` (${Math.round(r.tokens / r.count)}/msg)` : ""}) ${dominantTool(r.toolTokens)}`
+      `  ${range}  (${r.count} msgs, ${formatTokens(r.tokens)}${perMsg}, ${formatChars(r.chars)}ch) ${dominantTool(r.toolTokens)}`
     );
   }
   if (merged.length > limit) {
@@ -3326,11 +3336,16 @@ function renderMessageDrilldown(visible, toolFilter, sort, limit) {
   const totalTokens = filtered.reduce((s, m) => s + m.tokens, 0);
   const allTokens = visible.reduce((s, m) => s + m.tokens, 0);
   const header = toolFilter ? `UNCOMPRESSED \u2014 ${toolFilter}: ${formatTokens(totalTokens)} | ${filtered.length} msgs | ${pct(totalTokens, allTokens)}% of visible` : `UNCOMPRESSED \u2014 ${formatTokens(totalTokens)} | ${filtered.length} msgs`;
-  const lines = [header, `Sorted by ${sort}`, ""];
+  const lines = [
+    header,
+    `Sorted by ${sort}`,
+    "Row size: the token figure is an ESTIMATE from the host's counter; the Nch character count is MEASURED.",
+    ""
+  ];
   const shown = filtered.slice(0, limit);
   for (const message of shown) {
     lines.push(
-      `  ${message.ref} (${formatTokens(message.tokens)}) ${message.tool}`
+      `  ${message.ref} (${formatTokens(message.tokens)}, ${formatChars(message.chars)}ch) ${message.tool}`
     );
   }
   if (filtered.length > shown.length) {
@@ -3695,6 +3710,7 @@ function makePreview(text, query, len) {
 }
 
 // src/index.ts
+import { SessionSeq } from "@deepseek-ai/dsh-session";
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
 
 // src/native-compact.ts
@@ -3946,9 +3962,10 @@ function withSummaryFramePrefix(text) {
   return `${SUMMARY_FRAME_PREFIX}
 ${text}`;
 }
-var ENGINE_SUMMARY_LEAD = "[engine-written summary \u2014 context-overflow emergency compaction";
+var ENGINE_SUMMARY_LEAD = "[engine-written summary \u2014 procedural fold";
+var LEGACY_ENGINE_SUMMARY_LEAD = "[engine-written summary \u2014 context-overflow emergency compaction";
 function isEngineWrittenSummary(text) {
-  return text.startsWith(ENGINE_SUMMARY_LEAD);
+  return text.startsWith(ENGINE_SUMMARY_LEAD) || text.startsWith(LEGACY_ENGINE_SUMMARY_LEAD);
 }
 function isEngineAuthoredSummary(text) {
   return isEngineWrittenSummary(text) || text.startsWith(SUMMARY_FRAME_PREFIX) || LEGACY_FRAME_PREFIXES.some((prefix) => text.startsWith(prefix));
@@ -3957,9 +3974,16 @@ function retireToolNamesInEngineText(text) {
   if (!isEngineWrittenSummary(text)) return text;
   return text.replace(/\b(?:search_context|decompress)\s+or\s+(?:search_context|decompress)\b/g, "recall").replace(/\b(?:search_context|decompress)\b/g, "recall");
 }
-function overflowMarkerSummary(hiddenCount, provenance, range) {
+var FOLD_CAUSE = {
+  overflow: "the provider rejected the request as exceeding the context window",
+  degrade: "the session kept growing past repeated reminders and nothing was folded, so the engine degraded the largest eligible span on its own",
+  manual: "the user ran /compact, and this engine folds the largest eligible span itself instead of asking the model to write a summary"
+};
+function overflowMarkerSummary(hiddenCount, provenance, range, reason = "overflow") {
   const rangeLine = range === void 0 ? "" : ` Covered range: surface seqs ${range.startSeq}..${range.endSeq}. FIRST, before continuing any task: recall({ seq }) that range's user instructions and current task state \u2014 standing directives and user-supplied values (ids, paths, credentials) live there and are NOT in this note.`;
-  return `${ENGINE_SUMMARY_LEAD}: ${hiddenCount} surface message(s) hidden because the provider rejected the request as exceeding the context window. This is an EMERGENCY fold written by the engine, not by the model \u2014 the note is minimal and replaces the originals' detail.${rangeLine} The originals are intact in the session log \u2014 use recall({ query }) to find them or recall({ blockId }) / recall({ seq }) to read them (see acp_status), or re-run the compress tool over this range to write a proper summary.${provenance === void 0 ? "" : " EMERGENCY PROVENANCE: " + provenance}]`;
+  const article = reason === "overflow" ? "an EMERGENCY fold" : "a procedural fold";
+  const provenanceTag = reason === "overflow" ? "EMERGENCY PROVENANCE" : "FOLD PROVENANCE";
+  return `${ENGINE_SUMMARY_LEAD} (${reason}): ${hiddenCount} surface message(s) hidden because ${FOLD_CAUSE[reason]}. This is ${article} written by the engine, not by the model \u2014 the note is minimal and replaces the originals' detail.${rangeLine} The originals are intact in the session log \u2014 use recall({ query }) to find them or recall({ blockId }) / recall({ seq }) to read them (see acp_status), or re-run the compress tool over this range to write a proper summary.${provenance === void 0 ? "" : " " + provenanceTag + ": " + provenance}]`;
 }
 function kernelBlockIdByCompactionId(events) {
   const map = /* @__PURE__ */ new Map();
@@ -4529,6 +4553,194 @@ function shadowedTokensViaMeter(session, seqs, ctx) {
   return shadowedHostTokens(session, seqs);
 }
 
+// src/usage.ts
+function providerUsage(agent) {
+  const projections = agent.ctx?.get?.("sessionProjections");
+  const raw = projections?.snapshot?.(agent.session)?.values?.tokenUsage;
+  if (raw === void 0 || typeof raw.uncachedInputTokens !== "number") return void 0;
+  return {
+    uncachedInputTokens: raw.uncachedInputTokens ?? 0,
+    cacheReadTokens: raw.cacheReadTokens ?? 0,
+    cacheWriteTokens: raw.cacheWriteTokens ?? 0,
+    outputTokens: raw.outputTokens ?? 0
+  };
+}
+function totalRequestInput(usage) {
+  return usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+}
+var peakCache = /* @__PURE__ */ new WeakMap();
+function peakRequestInput(session) {
+  const events = session.snapshotEvents();
+  const asKey = events;
+  const cached = peakCache.get(asKey);
+  if (cached !== void 0 && cached.len === events.length) return cached.peak;
+  let peak = 0;
+  for (const event of events) {
+    if (event.type !== "assistant/message" && event.type !== "assistant/attempt") continue;
+    const usage = event.data.usage;
+    if (usage === void 0) continue;
+    const total = (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    if (total > peak) peak = total;
+  }
+  peakCache.set(asKey, { len: events.length, peak });
+  return peak;
+}
+function lastRequestInput(session) {
+  return lastRequestUsage(session)?.tokens ?? 0;
+}
+function lastRequestUsage(session) {
+  const events = surfaceEventsOf(session);
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.type !== "assistant/message" && event.type !== "assistant/attempt") continue;
+    const usage = event.data.usage;
+    if (usage === void 0) continue;
+    return {
+      tokens: (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
+      seq: event.seq
+    };
+  }
+  return void 0;
+}
+var requestPairs = /* @__PURE__ */ new WeakMap();
+var MAX_TOKENIZER_INFLATION = 2;
+var MIN_TOKENIZER_INFLATION = 1.05;
+var DEFAULT_OVERFLOW_INFLATION = 1.15;
+var surfaceAtPrevStep = /* @__PURE__ */ new WeakMap();
+var lastPaired = /* @__PURE__ */ new WeakMap();
+function lastRecordedSeq(session) {
+  const nodes = session.surface.nodes;
+  const surfaceTail = nodes.length > 0 ? nodes[nodes.length - 1] : 0;
+  const events = session.snapshotEvents();
+  const logTail = events.length > 0 ? events[events.length - 1].seq : 0;
+  return Math.max(surfaceTail, logTail);
+}
+function calibrateRequestPair(session, billed, billedSeq, surfaceNow) {
+  const previous = surfaceAtPrevStep.get(session);
+  if (previous !== void 0 && billed > 0 && billedSeq > previous.seq) {
+    const seen = lastPaired.get(session);
+    if (seen === void 0 || seen.billed !== billed || seen.anchorSeq !== previous.seq) {
+      recordRequestPair(session, billed, previous.tokens);
+      lastPaired.set(session, { billed, anchorSeq: previous.seq });
+    }
+  }
+  if (surfaceNow > 0) {
+    surfaceAtPrevStep.set(session, { tokens: surfaceNow, seq: lastRecordedSeq(session) });
+  }
+}
+function setCalibrationAnchor(session, surface) {
+  if (surface <= 0) return;
+  surfaceAtPrevStep.set(session, { tokens: surface, seq: lastRecordedSeq(session) });
+}
+var calibrationRoute = /* @__PURE__ */ new WeakMap();
+function setCalibrationRoute(session, routeKey) {
+  const previous = calibrationRoute.get(session);
+  if (previous === routeKey) return;
+  calibrationRoute.set(session, routeKey);
+  if (previous === void 0) return;
+  requestPairs.delete(session);
+  surfaceAtPrevStep.delete(session);
+  lastPaired.delete(session);
+  lastFoldBill.delete(session);
+  supersededFoldBill.delete(session);
+  pendingFoldQuote.delete(session);
+}
+function recordRequestPair(session, billed, surface) {
+  if (billed <= 0 || surface <= 0) return;
+  requestPairs.set(session, { billed, surface });
+}
+function pairedInflation(session) {
+  const pair = requestPairs.get(session);
+  if (pair === void 0) return void 0;
+  return Math.min(MAX_TOKENIZER_INFLATION, Math.max(MIN_TOKENIZER_INFLATION, pair.billed / pair.surface));
+}
+var pendingFoldQuote = /* @__PURE__ */ new WeakMap();
+var lastFoldBill = /* @__PURE__ */ new WeakMap();
+var supersededFoldBill = /* @__PURE__ */ new WeakMap();
+function recordPendingFoldQuote(session, quote) {
+  if (quote <= 0) return;
+  const previous = lastFoldBill.get(session);
+  if (previous !== void 0 && previous.cached === 0) supersededFoldBill.set(session, true);
+  pendingFoldQuote.set(session, { quote, foldSeq: lastRecordedSeq(session) });
+}
+function lastRequestBreakdown(session) {
+  const events = surfaceEventsOf(session);
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.type !== "assistant/message" && event.type !== "assistant/attempt") continue;
+    const usage = event.data.usage;
+    if (usage === void 0) continue;
+    const uncached = usage.inputTokens ?? 0;
+    const cached = (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    return { uncached, cached, prompt: uncached + cached, seq: event.seq };
+  }
+  return void 0;
+}
+function foldAwaitingBill(session) {
+  return pendingFoldQuote.get(session) !== void 0;
+}
+function billPredatesLatestRewrite(session) {
+  const usage = lastRequestUsage(session);
+  if (usage === void 0) return false;
+  const events = surfaceEventsOf(session);
+  let latestRewriteSeq = -1;
+  for (const event of events) {
+    if (!isCheckpointNode(event)) continue;
+    if (event.seq > latestRewriteSeq) latestRewriteSeq = event.seq;
+  }
+  return latestRewriteSeq > usage.seq;
+}
+function recordFoldOutcome(session, billedSeq, breakdown) {
+  const pending = pendingFoldQuote.get(session);
+  if (pending === void 0 || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return;
+  pendingFoldQuote.delete(session);
+  supersededFoldBill.delete(session);
+  lastFoldBill.set(session, { quote: pending.quote, billed: breakdown.uncached, cached: breakdown.cached, prompt: breakdown.prompt });
+}
+function foldBillPhrase(session, quoteBilled) {
+  const bill = lastFoldBill.get(session);
+  if (bill === void 0) return "";
+  const shown = (n) => n.toLocaleString("en-US");
+  const quoteShown = quoteBilled === void 0 ? bill.quote : quoteBilled(bill.quote);
+  const superseded = supersededFoldBill.get(session) === true;
+  const head = superseded ? "An earlier fold" : "The previous fold";
+  const tail = bill.cached === 0 ? superseded ? ` with NOTHING reused \u2014 historical note only: that bill described the surface BEFORE the fold quoted below (it re-read its whole prompt, likely a changed request head), so it does not predict this fold's price.` : ` with NOTHING reused \u2014 that request re-read its whole prompt, so its bill is not the fold's.` : ` (its request reused ~${shown(bill.cached)}t).`;
+  return ` ${head} was quoted ~${shown(quoteShown)}t and its next request billed ~${shown(bill.billed)}t${tail}`;
+}
+function lastFoldBillOf(session) {
+  return lastFoldBill.get(session);
+}
+function billedRatioOf(session) {
+  return pairedInflation(session) ?? 1;
+}
+function displayInflation(session) {
+  const pair = requestPairs.get(session);
+  if (pair === void 0) return void 0;
+  return Math.min(MAX_TOKENIZER_INFLATION, pair.billed / pair.surface);
+}
+function caliberNameOf(ratio2) {
+  return ratio2 === void 0 ? "local-est" : `provider-est (x${ratio2.toFixed(2)})`;
+}
+function billedTokens(tokens, ratio2) {
+  return Math.round(tokens * ratio2);
+}
+function requestOverhead(session) {
+  const pair = requestPairs.get(session);
+  if (pair === void 0) return 0;
+  return Math.max(0, pair.billed - pair.surface);
+}
+var compressBaselines = /* @__PURE__ */ new WeakMap();
+function recordCompressCost(session, usage) {
+  if (usage === void 0) return;
+  const previous = compressBaselines.get(session);
+  compressBaselines.set(session, { uncached: usage.uncachedInputTokens, count: (previous?.count ?? 0) + 1 });
+}
+function costSinceLastCompress(session, usage) {
+  const baseline = compressBaselines.get(session);
+  if (baseline === void 0 || usage === void 0) return null;
+  return { delta: Math.max(0, usage.uncachedInputTokens - baseline.uncached), count: baseline.count };
+}
+
 // src/region.ts
 function findOpenTurn(events) {
   let open = null;
@@ -4697,16 +4909,16 @@ function prefixSummaryBlocks(blocks) {
     return { ...textBlock, text: withSummaryFramePrefix(textBlock.text) };
   });
 }
-function checkpointSourceFor(session, compactionId) {
-  const source = compactCheckpointSource(compactionId);
+function checkpointSourceFor(session, compactionId, sourceCommandId) {
+  const source = compactCheckpointSource(compactionId, sourceCommandId);
   const shape = source;
   if (shape.kind !== "plugin" || shape.plugin !== "compact") return source;
   if (Number(session.header.version) < 4) return source;
-  const { compactionId: id, sourceCommandId } = source;
+  const { compactionId: id, sourceCommandId: commandId } = source;
   return Object.freeze({
     kind: "compact-checkpoint",
     compactionId: id,
-    ...sourceCommandId === void 0 ? {} : { sourceCommandId }
+    ...commandId === void 0 ? {} : { sourceCommandId: commandId }
   });
 }
 function runCompactionTransaction(session, input) {
@@ -4754,7 +4966,7 @@ function runCompactionTransaction(session, input) {
       content: framedSummary,
       // Normalized for v4 writers when the resolved dsh-compaction copy still
       // emits the retired wrapper shape (issue #181); verbatim otherwise.
-      source: checkpointSourceFor(session, compactionId)
+      source: checkpointSourceFor(session, compactionId, input.sourceCommandId)
     });
     seqs.push(session.append("user/message", message, {
       surfaceOp: { op: "replace", startSeq: input.start, endSeq: input.end },
@@ -4837,6 +5049,12 @@ var MIN_CONDENSE_SPAN_TOKENS = Math.ceil(900 / 0.35);
 function belowSurfaceFloor(totalTokens, liveAfterTokens, floor) {
   return floor !== void 0 && floor > 0 && totalTokens > floor && liveAfterTokens < floor;
 }
+function belowSurfaceFloorFor(session, totalLocal, liveAfterLocal, floor) {
+  if (floor === void 0 || floor <= 0) return false;
+  const ratio2 = billedRatioOf(session);
+  const floorLocal = ratio2 > 0 ? Math.round(floor / ratio2) : floor;
+  return belowSurfaceFloor(totalLocal, liveAfterLocal, floorLocal);
+}
 function foldSpanPricing(session, startSeq, endSeq, pricing, noteTokens = 0) {
   const nodes = session.surface.nodes;
   const suffix = surfaceSuffixTokens(session);
@@ -4872,7 +5090,7 @@ function foldSpanPricing(session, startSeq, endSeq, pricing, noteTokens = 0) {
     // The floor is judged on the CAPACITY figure — the same quantity the range rows
     // and the fold plan are priced with. `workingSetTokens` stays on the record as a
     // diagnostic of how much of that is real conversation; it gates nothing.
-    belowFloor: belowSurfaceFloor(total, liveAfterTokens, floor),
+    belowFloor: belowSurfaceFloorFor(session, total, liveAfterTokens, floor),
     foldCostTokens,
     reinjectTokens,
     netSavingTokens,
@@ -5430,7 +5648,7 @@ function actionableFoldVolume(session, preserve, pricing) {
     const reinject = reinjectWithin(session, index, end);
     const net = spanTokens - reinject;
     const kept = Math.max(0, (suffix[0] ?? 0) - spanTokens + reinject);
-    const below = belowSurfaceFloor(suffix[0] ?? 0, kept, pricing?.floorTokens);
+    const below = belowSurfaceFloorFor(session, suffix[0] ?? 0, kept, pricing?.floorTokens);
     if (spanTokens >= MIN_CONDENSE_SPAN_TOKENS && net > 0 && !below) {
       runs += 1;
       if (net > best) best = net;
@@ -5543,7 +5761,11 @@ function buildCompressibleSeqRanges(session, kernelView, opts = {}) {
           files: segment.files,
           spills: segment.spills,
           liveAfterFoldTokens,
-          belowFloor: belowSurfaceFloor(
+          // Same one-caliber predicate every other gate uses: the floor is a PROVIDER
+          // amount, `suffix`/`liveAfterFoldTokens` are local estimates (see
+          // belowSurfaceFloorFor).
+          belowFloor: belowSurfaceFloorFor(
+            session,
             suffix[0] ?? 0,
             liveAfterFoldTokens,
             opts.foldPricing?.floorTokens
@@ -6250,190 +6472,6 @@ function kernelConfigFor(input) {
 // src/nudge.ts
 import { createUserMessage as createUserMessage2 } from "@deepseek-ai/dsh-llm";
 
-// src/usage.ts
-function providerUsage(agent) {
-  const projections = agent.ctx?.get?.("sessionProjections");
-  const raw = projections?.snapshot?.(agent.session)?.values?.tokenUsage;
-  if (raw === void 0 || typeof raw.uncachedInputTokens !== "number") return void 0;
-  return {
-    uncachedInputTokens: raw.uncachedInputTokens ?? 0,
-    cacheReadTokens: raw.cacheReadTokens ?? 0,
-    cacheWriteTokens: raw.cacheWriteTokens ?? 0,
-    outputTokens: raw.outputTokens ?? 0
-  };
-}
-function totalRequestInput(usage) {
-  return usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-}
-var peakCache = /* @__PURE__ */ new WeakMap();
-function peakRequestInput(session) {
-  const events = session.snapshotEvents();
-  const asKey = events;
-  const cached = peakCache.get(asKey);
-  if (cached !== void 0 && cached.len === events.length) return cached.peak;
-  let peak = 0;
-  for (const event of events) {
-    if (event.type !== "assistant/message" && event.type !== "assistant/attempt") continue;
-    const usage = event.data.usage;
-    if (usage === void 0) continue;
-    const total = (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-    if (total > peak) peak = total;
-  }
-  peakCache.set(asKey, { len: events.length, peak });
-  return peak;
-}
-function lastRequestInput(session) {
-  return lastRequestUsage(session)?.tokens ?? 0;
-}
-function lastRequestUsage(session) {
-  const events = surfaceEventsOf(session);
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event.type !== "assistant/message" && event.type !== "assistant/attempt") continue;
-    const usage = event.data.usage;
-    if (usage === void 0) continue;
-    return {
-      tokens: (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
-      seq: event.seq
-    };
-  }
-  return void 0;
-}
-var requestPairs = /* @__PURE__ */ new WeakMap();
-var MAX_TOKENIZER_INFLATION = 2;
-var MIN_TOKENIZER_INFLATION = 1.05;
-var DEFAULT_OVERFLOW_INFLATION = 1.15;
-var surfaceAtPrevStep = /* @__PURE__ */ new WeakMap();
-var lastPaired = /* @__PURE__ */ new WeakMap();
-function lastRecordedSeq(session) {
-  const nodes = session.surface.nodes;
-  const surfaceTail = nodes.length > 0 ? nodes[nodes.length - 1] : 0;
-  const events = session.snapshotEvents();
-  const logTail = events.length > 0 ? events[events.length - 1].seq : 0;
-  return Math.max(surfaceTail, logTail);
-}
-function calibrateRequestPair(session, billed, billedSeq, surfaceNow) {
-  const previous = surfaceAtPrevStep.get(session);
-  if (previous !== void 0 && billed > 0 && billedSeq > previous.seq) {
-    const seen = lastPaired.get(session);
-    if (seen === void 0 || seen.billed !== billed || seen.anchorSeq !== previous.seq) {
-      recordRequestPair(session, billed, previous.tokens);
-      lastPaired.set(session, { billed, anchorSeq: previous.seq });
-    }
-  }
-  if (surfaceNow > 0) {
-    surfaceAtPrevStep.set(session, { tokens: surfaceNow, seq: lastRecordedSeq(session) });
-  }
-}
-function setCalibrationAnchor(session, surface) {
-  if (surface <= 0) return;
-  surfaceAtPrevStep.set(session, { tokens: surface, seq: lastRecordedSeq(session) });
-}
-var calibrationRoute = /* @__PURE__ */ new WeakMap();
-function setCalibrationRoute(session, routeKey) {
-  const previous = calibrationRoute.get(session);
-  if (previous === routeKey) return;
-  calibrationRoute.set(session, routeKey);
-  if (previous === void 0) return;
-  requestPairs.delete(session);
-  surfaceAtPrevStep.delete(session);
-  lastPaired.delete(session);
-  lastFoldBill.delete(session);
-  supersededFoldBill.delete(session);
-  pendingFoldQuote.delete(session);
-}
-function recordRequestPair(session, billed, surface) {
-  if (billed <= 0 || surface <= 0) return;
-  requestPairs.set(session, { billed, surface });
-}
-function pairedInflation(session) {
-  const pair = requestPairs.get(session);
-  if (pair === void 0) return void 0;
-  return Math.min(MAX_TOKENIZER_INFLATION, Math.max(MIN_TOKENIZER_INFLATION, pair.billed / pair.surface));
-}
-var pendingFoldQuote = /* @__PURE__ */ new WeakMap();
-var lastFoldBill = /* @__PURE__ */ new WeakMap();
-var supersededFoldBill = /* @__PURE__ */ new WeakMap();
-function recordPendingFoldQuote(session, quote) {
-  if (quote <= 0) return;
-  const previous = lastFoldBill.get(session);
-  if (previous !== void 0 && previous.cached === 0) supersededFoldBill.set(session, true);
-  pendingFoldQuote.set(session, { quote, foldSeq: lastRecordedSeq(session) });
-}
-function lastRequestBreakdown(session) {
-  const events = surfaceEventsOf(session);
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event.type !== "assistant/message" && event.type !== "assistant/attempt") continue;
-    const usage = event.data.usage;
-    if (usage === void 0) continue;
-    const uncached = usage.inputTokens ?? 0;
-    const cached = (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-    return { uncached, cached, prompt: uncached + cached, seq: event.seq };
-  }
-  return void 0;
-}
-function foldAwaitingBill(session) {
-  return pendingFoldQuote.get(session) !== void 0;
-}
-function billPredatesLatestRewrite(session) {
-  const usage = lastRequestUsage(session);
-  if (usage === void 0) return false;
-  const events = surfaceEventsOf(session);
-  let latestRewriteSeq = -1;
-  for (const event of events) {
-    if (!isCheckpointNode(event)) continue;
-    if (event.seq > latestRewriteSeq) latestRewriteSeq = event.seq;
-  }
-  return latestRewriteSeq > usage.seq;
-}
-function recordFoldOutcome(session, billedSeq, breakdown) {
-  const pending = pendingFoldQuote.get(session);
-  if (pending === void 0 || breakdown.prompt <= 0 || billedSeq <= pending.foldSeq) return;
-  pendingFoldQuote.delete(session);
-  supersededFoldBill.delete(session);
-  lastFoldBill.set(session, { quote: pending.quote, billed: breakdown.uncached, cached: breakdown.cached, prompt: breakdown.prompt });
-}
-function foldBillPhrase(session) {
-  const bill = lastFoldBill.get(session);
-  if (bill === void 0) return "";
-  const shown = (n) => n.toLocaleString("en-US");
-  const superseded = supersededFoldBill.get(session) === true;
-  const head = superseded ? "An earlier fold" : "The previous fold";
-  const tail = bill.cached === 0 ? superseded ? ` with NOTHING reused \u2014 historical note only: that bill described the surface BEFORE the fold quoted below (it re-read its whole prompt, likely a changed request head), so it does not predict this fold's price.` : ` with NOTHING reused \u2014 that request re-read its whole prompt, so its bill is not the fold's.` : ` (its request reused ~${shown(bill.cached)}t).`;
-  return ` ${head} was quoted ~${shown(bill.quote)}t and its next request billed ~${shown(bill.billed)}t${tail}`;
-}
-function lastFoldBillOf(session) {
-  return lastFoldBill.get(session);
-}
-function displayInflation(session) {
-  const pair = requestPairs.get(session);
-  if (pair === void 0) return void 0;
-  return Math.min(MAX_TOKENIZER_INFLATION, pair.billed / pair.surface);
-}
-function caliberNameOf(ratio2) {
-  return ratio2 === void 0 ? "local-est" : `provider-est (x${ratio2.toFixed(2)})`;
-}
-function billedTokens(tokens, ratio2) {
-  return Math.round(tokens * ratio2);
-}
-function requestOverhead(session) {
-  const pair = requestPairs.get(session);
-  if (pair === void 0) return 0;
-  return Math.max(0, pair.billed - pair.surface);
-}
-var compressBaselines = /* @__PURE__ */ new WeakMap();
-function recordCompressCost(session, usage) {
-  if (usage === void 0) return;
-  const previous = compressBaselines.get(session);
-  compressBaselines.set(session, { uncached: usage.uncachedInputTokens, count: (previous?.count ?? 0) + 1 });
-}
-function costSinceLastCompress(session, usage) {
-  const baseline = compressBaselines.get(session);
-  if (baseline === void 0 || usage === void 0) return null;
-  return { delta: Math.max(0, usage.uncachedInputTokens - baseline.uncached), count: baseline.count };
-}
-
 // src/range-quote.ts
 var lastTableQuotes = /* @__PURE__ */ new WeakMap();
 function rememberRangeQuotes(session, quotes, atSeq) {
@@ -6585,11 +6623,12 @@ var TYPICAL_NOTE_TOKENS = 900;
 function nestedContainerOf(ranges, range) {
   return ranges.find((other) => other !== range && other.start <= range.start && other.end >= range.end && (other.start < range.start || other.end > range.end));
 }
-function foldPlanOf(ranges, notesTokens = TYPICAL_NOTE_TOKENS, pricing) {
+function foldPlanOf(ranges, notesTokens = TYPICAL_NOTE_TOKENS, pricing, session) {
   const usable = ranges.filter((range) => !range.belowFloor);
   if (usable.length === 0) return null;
   const ordered = [...usable].sort((a, b) => a.start - b.start);
   const floor = pricing?.floorTokens;
+  const belowFloorOf = (total, keptLocal) => session === void 0 ? belowSurfaceFloor(total, keptLocal, floor) : belowSurfaceFloorFor(session, total, keptLocal, floor);
   let best = null;
   let biggest = null;
   for (let index = 0; index < ordered.length; index += 1) {
@@ -6613,7 +6652,7 @@ function foldPlanOf(ranges, notesTokens = TYPICAL_NOTE_TOKENS, pricing) {
     const surfaceTotal = earliest.liveAfterFoldTokens + earliest.tokens - (earliest.reinjectTokens ?? 0);
     const kept = Math.max(0, surfaceTotal - reclaim - notesTokens);
     if (reclaim < MIN_CONDENSE_SPAN_TOKENS) continue;
-    if (belowSurfaceFloor(surfaceTotal, kept, floor)) continue;
+    if (belowFloorOf(surfaceTotal, kept)) continue;
     if (biggest === null || reclaim > biggest.reclaim + 1e-9 || Math.abs(reclaim - biggest.reclaim) < 1e-9 && cost < biggest.cost) {
       biggest = { reclaim, cost, set };
     }
@@ -6698,7 +6737,7 @@ function rangeTable(session, kernelView, prompts = DEFAULT_RESOLVED, mediaPriceO
   const candidates = allRanges.filter((range) => range.tokens >= MIN_CONDENSE_SPAN_TOKENS);
   if (candidates.length === 0) return withStranded(distillOnlyTable());
   const ranges = [...candidates].sort((a, b) => a.foldCostTokens - b.foldCostTokens || a.start - b.start).slice(0, 6);
-  const plan = foldPlanOf(ranges, TYPICAL_NOTE_TOKENS, foldPricing);
+  const plan = foldPlanOf(ranges, TYPICAL_NOTE_TOKENS, foldPricing, session);
   const obstacleLine = liveCarriers >= 2 && plan === null ? [`obstacle: barriers ${liveCarriers}, no plain fold clears the working-set gate (each foldable stretch is under the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t a note-carrying fold needs) \u2014 distill explicitly instead: ` + (distillLine === null ? `name single carriers instead: compress({ content: [{ startSeq: 'bN', summary }] }) over the checkpoint seqs acp_status lists (block-id boundaries are the tier-2 distill path \u2014 condense itself refuses to fold across them).` : "copy the endpoints from the distill line below (block-id boundaries are the tier-2 distill path \u2014 condense itself refuses to fold across them).")] : [];
   const lineTexts = ranges.map(
     (range) => renderTemplate(prompts.rangeTable.line, {
@@ -7567,7 +7606,7 @@ function condenseNoCandidateReason(input) {
     if (nearest.tokens < MIN_CONDENSE_SPAN_TOKENS) {
       lines.push(`  \xB7 capacity gate: ~${show(nearest.tokens)} tokens is under the ~${show(MIN_CONDENSE_SPAN_TOKENS)}-token minimum a condense must reach to carry a handoff note at all`);
     } else {
-      lines.push(`  \xB7 capacity gate: folding it leaves ~${show(nearest.keptTokens)} tokens visible on the surface (the WHOLE visible figure \u2014 injected rows and the note included, per the 2026-11-29 ruling), under the fold floor ~${show(input.floorTokens)} (short by ~${show(Math.max(0, input.floorTokens - nearest.keptTokens))}). The floor is not bypassable by waiting \u2014 only \`force:true\` crosses it`);
+      lines.push(`  \xB7 capacity gate: folding it leaves ~${show(nearest.keptTokens)} tokens visible on the surface (the WHOLE visible figure \u2014 injected rows and the note included, per the 2026-11-29 ruling), under the fold floor ~${input.floorTokens} (short by ~${Math.max(0, input.floorTokens - show(nearest.keptTokens))}). The floor is not bypassable by waiting \u2014 only \`force:true\` crosses it`);
     }
   }
   lines.push(`${input.eligibleRangeCount} foldable run(s) remain; ${input.guardedRowCount} more row(s) are guard-protected (current instruction copies, the newest skill catalog, the active user turn) and cannot join any fold. This election has NO fallback: it folds a shape that passes the capacity gate, or it folds nothing.`);
@@ -7586,7 +7625,7 @@ function condenseFloorRefusal(pick, floor, requestLiveTokens, caliber) {
   const lines = [];
   if (!pick.gates.capacity) {
     const headNote = requestLiveTokens === void 0 ? " \u2014 the request-input live shown by acp_status additionally counts the fixed head (system prompt, tool registry, injected rows)" : ` (surface estimate; request input live is ~${requestLiveTokens} \u2014 the difference is the fixed head: system prompt, tool registry, injected rows)`;
-    lines.push(`  \xB7 floor gate: ~${show(pick.keptTokens)} tokens stay visible on the surface after the fold (the WHOLE visible figure \u2014 injected rows and the note included, per the 2026-11-29 ruling)${headNote} \u2014 under the fold floor ~${show(floor)} (short by ~${show(Math.max(0, floor - pick.keptTokens))}), so folding it strands the working set. Fold a SMALLER span instead \u2014 a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`);
+    lines.push(`  \xB7 floor gate: ~${show(pick.keptTokens)} tokens stay visible on the surface after the fold (the WHOLE visible figure \u2014 injected rows and the note included, per the 2026-11-29 ruling)${headNote} \u2014 under the fold floor ~${floor} (short by ~${Math.max(0, floor - show(pick.keptTokens))}), so folding it strands the working set. Fold a SMALLER span instead \u2014 a fold leaves exactly as much room as it does NOT remove, so the widest available span is the one that strands it.`);
     lines.push(`  If you ACCEPT the smaller working set deliberately (operator judgement \u2014 imminent overflow qualifies), bypass with force: compress({ condense: { summary }, force: true }) \u2014 the floor exists to protect a shallow working set (arXiv 2611.05306 App. D), not to forbid compression.`);
   }
   if (lines.length === 0) {
@@ -7904,7 +7943,7 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
     // almost entirely of summaries and injected copies pass, which made the
     // cross-barrier distillation — the most expensive rewrite point on the surface — the
     // only shape ever available (2026-11-29 ruling).
-    capacity: tokens >= MIN_CONDENSE_SPAN_TOKENS && !belowSurfaceFloor(surfaceTotal, keptTokens, floorTokens)
+    capacity: tokens >= MIN_CONDENSE_SPAN_TOKENS && !belowSurfaceFloorFor(session, surfaceTotal, keptTokens, floorTokens)
     // Payback period, derived from the geometry alone (no session-length forecast):
     // the re-prefill is paid ONCE and the saving applies to every later request, so
     // the fold starts paying for itself after `cost / saving` requests. Compared as a
@@ -8230,7 +8269,7 @@ function pickCondenseSpan(session, turn, preserveRecent, foldPricing, election) 
     workingSetTokens: workingSet,
     workingSetTotal: wsTotal,
     floorTokens,
-    belowFloor: belowSurfaceFloor(surfaceTotal, kept, floorTokens),
+    belowFloor: belowSurfaceFloorFor(session, surfaceTotal, kept, floorTokens),
     aboveFloorAvailable: passing.length > 0,
     guardedRowCount: guarded.size,
     eligibleRangeCount: ranges.length,
@@ -8311,6 +8350,7 @@ async function handleCompress(env, args, exec) {
     outputReservationTokens: window.outputReserved ?? 0,
     hostCompactionCeilingTokens: hostCeilingOf(window)
   });
+  const foldEnv = { ...env, modelContextLimit: window.limit };
   const turn = env.kernel.processTurn({ messages: coreMessages, state, config, tokenCount });
   env.store.set(session, turn.state);
   const byRaw = turn.state.messageRefs.byRaw;
@@ -8347,7 +8387,7 @@ async function handleCompress(env, args, exec) {
       );
     }
     const forcedElection = args.force === true || args.condense.force === true;
-    const pick = pickCondenseSpan(session, turn, 5, foldPricingFor(env), { force: forcedElection });
+    const pick = pickCondenseSpan(session, turn, 5, foldPricingFor(foldEnv), { force: forcedElection });
     if ("reason" in pick) {
       const rows = pick.candidates.map(
         (range) => "  - seq " + range.start + ".." + range.end + " \u2014 " + range.count + " messages, ~" + billed(range.tokens) + " tokens \u2014 fold costs ~" + billed(range.foldCostTokens) + " once" + (range.belowFloor ? " \u2014 BELOW the fold floor: an explicit fold here is refused unless force:true" : "")
@@ -8358,7 +8398,7 @@ async function handleCompress(env, args, exec) {
       };
     }
     const forced = forcedElection;
-    const floor = foldPricingFor(env).floorTokens ?? 0;
+    const floor = foldPricingFor(foldEnv).floorTokens ?? 0;
     const gateFailed = !pick.gates.capacity;
     if (gateFailed && !forced) {
       const requestLive = lastRequestInput(session);
@@ -8424,14 +8464,14 @@ async function handleCompress(env, args, exec) {
           keptTokens: submittedKept,
           workingSetTokens: submittedWorking,
           workingSetTotal: pick.workingSetTotal,
-          belowFloor: belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens),
+          belowFloor: belowSurfaceFloorFor(session, surfaceTotal, submittedKept, pick.floorTokens),
           carrierCount: spansToSubmit.reduce((total, span) => total + span.carriers.length, 0),
           kind: batch1Distills ? "distill" : "fold",
           distilledBlocks: batch1Distills ? spansToSubmit.reduce((total, span) => total + span.carriers.length, 0) : 0,
           foldCostTokens: batch1FoldCost,
           paybackRequests: payback,
           gates: {
-            capacity: submittedTokens >= MIN_CONDENSE_SPAN_TOKENS && !belowSurfaceFloor(surfaceTotal, submittedKept, pick.floorTokens)
+            capacity: submittedTokens >= MIN_CONDENSE_SPAN_TOKENS && !belowSurfaceFloorFor(session, surfaceTotal, submittedKept, pick.floorTokens)
           }
         };
       }
@@ -8533,7 +8573,7 @@ async function handleCompress(env, args, exec) {
   let splitBlocks = 0;
   let splitExtraTokens = 0;
   const planResolved = (resolved, shadowedSpan) => {
-    const priced = foldSpanPricing(session, resolved.start, resolved.end, foldPricingFor(env));
+    const priced = foldSpanPricing(session, resolved.start, resolved.end, foldPricingFor(foldEnv));
     if (priced.belowFloor && args.force !== true && args.condense?.force !== true) {
       return {
         // Copy rulings (Gemini + subagent review 2026-12-06): (m2) the figure printed is
@@ -8550,7 +8590,7 @@ async function handleCompress(env, args, exec) {
         // and strand it). (m1) "NARROW until clears" is unreachable when the surface sits
         // within ~MIN of the floor — no legal span small enough to fold can clear it — so
         // narrowing is stated as a DIRECTION with the dead-end named, not a guarantee.
-        refuse: "  seq " + resolved.start + ".." + resolved.end + " would leave ~" + billed(priced.liveAfterTokens) + " tokens visible on the surface (kept rows and the host's re-injected copy), under the fold floor ~" + billed(foldPricingFor(env).floorTokens ?? 0) + " \u2014 this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either \u2014 then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only \u2014 never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged."
+        refuse: "  seq " + resolved.start + ".." + resolved.end + " would leave ~" + billed(priced.liveAfterTokens) + " tokens visible on the surface (kept rows and the host's re-injected copy), under the fold floor ~" + (foldPricingFor(foldEnv).floorTokens ?? 0) + " \u2014 this span covers MORE history than the floor lets you fold at once, so what stays behind is too small to keep working in. NARROW it (fold fewer rows) toward the floor; if the surface itself sits barely above the floor, no smaller span may clear it either \u2014 then wait for context to grow or use force:true. Do NOT widen: widening folds even more and sinks the remainder further below the floor. Current instruction copies, the newest skill catalog and the active user turn are refused by a DIFFERENT guard (they appear as their own rejection line when hit), so no wider eligible stretch hides behind them either. Read consumed bytes back from files instead of folding. force:true bypasses THIS floor only \u2014 never the guarded rows. Other ranges in this batch already landed, so do not resend this one unchanged."
       };
     }
     const startBlockRef = blockRefForSummarySeq(session, resolved.start);
@@ -8784,7 +8824,7 @@ async function handleCompress(env, args, exec) {
       continue;
     }
     const shadowedTokens = Math.max(0, shadowedTokensViaMeter(session, shadowed, agent.ctx) - reinjectAllowanceOfHost(session, shadowed));
-    const priced = foldSpanPricing(session, start, end, foldPricingFor(env));
+    const priced = foldSpanPricing(session, start, end, foldPricingFor(foldEnv));
     const foldCost = priced.foldCostTokens;
     netReclaimedLocal += priced.netSavingTokens;
     const tier = block.tier === 2 || block.tier === 3 ? block.tier : 1;
@@ -8897,7 +8937,7 @@ async function handleCompress(env, args, exec) {
     }
     const digest = condensePick.carrierCount > 0 ? `, distilling ${condensePick.carrierCount} block(s)` : "";
     const paybackCopy = foldCost === 0 ? "costs nothing to rewrite (nothing sits after the rewrite point)" : `pays back in ${formatPayback(foldCost, netSaving)} at that bound`;
-    return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? " in " + condensePick.spans.length + " ranges" : ""})${digest}, re-prefills ${foldPrice} once${reinjectCopy} \u2014 an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session)}${// Same correction as the plain path: the row the model read was priced at
+    return `  condense folds ~${billed(condensePick.tokens)}t (seqs ${firstSpan.start}..${lastSpan.end}${condensePick.spans.length > 1 ? " in " + condensePick.spans.length + " ranges" : ""})${digest}, re-prefills ${foldPrice} once${reinjectCopy} \u2014 an UPPER bound (every token AFTER the rewrite point; the fixed request head sits BEFORE it and is outside this price, and a warm cache bills below the bound). ${paybackCopy}, and the note (~${billed(noteTok)} tokens) stays resident after it, saving ~${billed(netSaving)} per request thereafter (net of the re-injected copy above). Figures in ${caliber}.${foldBillPhrase(session, billed)}${// Same correction as the plain path: the row the model read was priced at
     // turn start, the fold pays against the surface as it is now.
     quoteStalenessNote(quoteForFold(session, firstSpan.start, lastSpan.end), billed(foldCost), billed) ?? ""}
   Batching spans into ONE call pays a single re-prefill, measured from the EARLIEST rewrite point of that batch; splitting them across calls pays one re-prefill each, so batch only what you would fold anyway.`;
@@ -8906,7 +8946,7 @@ async function handleCompress(env, args, exec) {
     if (applied.result.blocksCreated === 0) return "";
     let next;
     try {
-      next = pickCondenseSpan(session, turn, 5, foldPricingFor(env));
+      next = pickCondenseSpan(session, turn, 5, foldPricingFor(foldEnv));
     } catch {
       return "";
     }
@@ -8982,8 +9022,12 @@ function resolveBlockId(session, arg) {
   const byKernelRef = blockIdOfKernelRef(session, arg);
   if (byKernelRef !== null) return byKernelRef;
   if (/^b\d+$/.test(arg)) return null;
+  const bare = arg.replace(/^native-/i, "");
+  if (bare === "") return null;
   const ledger = rebuildBlockLedger(sessionEventsOf(session));
-  const byPrefix = ledger.find((entry) => entry.blockId.startsWith(arg));
+  const exact = ledger.find((entry) => entry.blockId === bare);
+  if (exact !== void 0) return exact.blockId;
+  const byPrefix = ledger.find((entry) => entry.blockId.startsWith(bare));
   return byPrefix?.blockId ?? null;
 }
 function handleBlockRead(session, rawBlockId, offset, limit) {
@@ -9308,11 +9352,11 @@ async function handleStatus(env, rawArgs, exec) {
   const statusPricing = foldPricingFor({ ...env, modelContextLimit: contextLimit });
   const floorTokens = statusPricing.floorTokens;
   const foldBill = lastFoldBillOf(session);
-  lines.push("", `Fold payback: a printed fold cost is an UPPER bound, not a prediction \u2014 a fold re-reads everything after the rewrite point only if the provider's cache gives nothing back, and measured folds bill anywhere from ~0 up to the whole post-fold prompt. payback = fold cost / net saving in REQUESTS (reported for each range row; the condense election is gated by the working-set floor alone).${foldBill === void 0 ? "" : ` Last fold in this session: quoted ~${billed(foldBill.quote)}t, actually billed ~${billed(foldBill.billed)}t.`}`);
+  lines.push("", `Fold payback: a printed fold cost is an UPPER bound, not a prediction \u2014 a fold re-reads everything after the rewrite point only if the provider's cache gives nothing back, and measured folds bill anywhere from ~0 up to the whole post-fold prompt. payback = fold cost / net saving in REQUESTS (reported for each range row; the condense election is gated by the working-set floor alone).${foldBill === void 0 ? "" : ` Last fold in this session: quoted ~${billed(foldBill.quote)}t, actually billed ~${foldBill.billed.toLocaleString("en-US")}t${foldBill.cached === 0 ? " (that request reused NOTHING, so its bill is the WHOLE prompt \u2014 the worst case, not the fold price)" : ` (its request reused ~${foldBill.cached.toLocaleString("en-US")}t)`}.`}`);
   if (floorTokens !== void 0 && floorTokens > 0) {
-    const floorShown = billed(floorTokens);
+    const floorShown = floorTokens;
     const close = live > 0 && live < floorShown * 2;
-    lines.push("", `Fold floor (${caliber}): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? " \u2014 close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing" : ""})` : ""}`);
+    lines.push("", `Fold floor (provider tokens \u2014 window \xD7 foldFloorPct, NOT a local estimate): a fold must leave at least ~${floorShown} tokens visible on the WHOLE surface (injected rows and the note included, per the 2026-11-29 ruling), below which compress and condense both refuse${live > 0 ? ` (live is ${live}${close ? " \u2014 close to the floor: a fold leaves exactly the room it does NOT remove, so the SMALLER span is the one that stays above the floor; better still, stop compressing" : ""})` : ""}`);
   }
   const actionable = actionableFoldVolume(session, 5, statusPricing);
   lines.push("", actionable.tokens > 0 ? `Actionable fold volume (${caliber}): ${billed(actionable.tokens)}t \u2014 the largest single fold the current guards and the working-set floor allow (${actionable.runs} of ${actionable.candidates} unguarded run(s) clear the gates). The kernel ready figure above is a cross-barrier pending sum, not a foldable amount.` : `Actionable fold volume (${caliber}): 0t \u2014 no unguarded run clears both the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t election minimum and the working-set floor, so a fold would be refused; the kernel ready figure above is a cross-barrier pending sum, not a foldable amount.`);
@@ -9701,7 +9745,7 @@ async function statusText(env, agent) {
   }
   return lines.join("\n");
 }
-function compressText(_env, agent, args) {
+function compressText(_env, agent, args, sourceCommandId) {
   if (args.length < 3) {
     return "/acp-prune compress <startSeq> <endSeq> <summary...>";
   }
@@ -9737,7 +9781,11 @@ function compressText(_env, agent, args) {
     summary: [{ type: "text", text: summary }],
     shadowedTokenCount: shadowedTokens,
     provider,
-    model
+    model,
+    // A slash command IS a human command: without this the checkpoint node could not
+    // be correlated with the `/acp-prune compress` that asked for it, while the
+    // `/compact` path (compactNow) already carries the id.
+    ...sourceCommandId === void 0 ? {} : { sourceCommandId }
   });
   setCalibrationAnchor(session, surfaceTokens(session));
   return `Compressed seqs ${start}..${end} (${shadowed.length} messages) as block ${compactionId.slice(0, 8)}${swapped ? ` (args ${rawStart}..${rawEnd} were reversed \u2014 swapped)` : ""}`;
@@ -9790,7 +9838,7 @@ function acpCommand(env) {
         return { kind: "success", text: await configText(env, raw.slice("config".length).trim()) };
       }
       if (raw.startsWith("compress")) {
-        return { kind: "success", text: compressText(env, invocation.agent, raw.slice("compress".length).trim().split(/\s+/)) };
+        return { kind: "success", text: compressText(env, invocation.agent, raw.slice("compress".length).trim().split(/\s+/), invocation.commandId) };
       }
       if (raw.startsWith("decompress")) {
         return { kind: "success", text: decompressText(env, invocation.agent, raw.slice("decompress".length).trim().split(/\s+/)) };
@@ -10182,7 +10230,7 @@ var DEFAULT_CONFIG = {
   nudgeEmergencyThresholdPct: 0.85,
   // No-action degrade fold: after 3 consecutive emergency-nudged turns without
   // a successful compress the engine folds the largest eligible span itself
-  // (once per session, EMERGENCY PROVENANCE stamped, no overflow retry spent).
+  // (once per session, FOLD PROVENANCE stamped with the degrade cause, no overflow retry spent).
   emergencyFoldAfterTurns: 3,
   // Tool-result middle truncation: the host's own default budget (one source —
   // `DEFAULT_TRUNCATE_CHARS`), so a truncated result is byte-identical to what
@@ -10711,7 +10759,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
                 this.noActionTurns.set(sessionKey, 0);
                 this.noActionCountedTurn.delete(sessionKey);
                 ctx.logger.warn(
-                  `billion-context-dsh: EMERGENCY no-action degrade \u2014 the model was reminded ${count} turn(s) at or above the emergency threshold without calling compress; folded procedurally (seqs ${folded.start}-${folded.end}, ~${folded.shadowedTokenCount} tokens shadowed, EMERGENCY PROVENANCE stamped, ledger row written). Semantic detail in the folded span is summarized by the marker; originals stay in the session log for recall. Overflow retry budget untouched.`
+                  `billion-context-dsh: EMERGENCY no-action degrade \u2014 the model was reminded ${count} turn(s) at or above the emergency threshold without calling compress; folded procedurally (seqs ${folded.start}-${folded.end}, ~${folded.shadowedTokenCount} tokens shadowed, FOLD PROVENANCE stamped, ledger row written). Semantic detail in the folded span is summarized by the marker; originals stay in the session log for recall. Overflow retry budget untouched.`
                 );
                 return decision;
               }
@@ -11061,7 +11109,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       outputReservationTokens: window.outputReserved ?? 0,
       hostCompactionCeilingTokens: hostCeilingOf(window)
     });
-    const foldPricing = foldPricingFor(this.env);
+    const foldPricing = foldPricingFor({ ...this.env, modelContextLimit: window.limit });
     const minimumFold = Math.min(
       MIN_OVERFLOW_FOLD_TOKENS,
       Math.max(1, Math.floor(window.limit * OVERFLOW_FOLD_WINDOW_RATIO))
@@ -11124,7 +11172,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       const startRef = byRaw[String(best.start)];
       const endRef = byRaw[String(best.end)];
       if (startRef === void 0 || endRef === void 0) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 };
-      const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end });
+      const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, "overflow");
       const applied = this.kernel.applyCompression({
         ranges: [{ startRef, endRef, summary, topic: "context-overflow recovery" }],
         messages,
@@ -11139,7 +11187,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       if (shadowed.length === 0) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 };
       const shadowedTokenCount = shadowedTokensViaMeter(session, shadowed, agent.ctx);
       const { provider, model } = routeFor(agent);
-      runCompactionTransaction(session, {
+      const transaction = runCompactionTransaction(session, {
         start: best.start,
         end: best.end,
         shadowedSeqs: shadowed,
@@ -11155,7 +11203,14 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       this.store.set(session, applied.state);
       const remainingReclaim = ranges.filter((range) => range !== best && range.tokens >= minimumFold).reduce((sum, range) => sum + range.tokens, 0);
       return {
-        record: { start: best.start, end: best.end, shadowedSeqs: shadowed, shadowedTokenCount },
+        record: {
+          start: best.start,
+          end: best.end,
+          shadowedSeqs: shadowed,
+          shadowedTokenCount,
+          transactionSeqs: transaction.seqs,
+          summaryText: summary
+        },
         fitRisk,
         liveAfterTokens: priced.liveAfterTokens,
         remainingReclaimTokens: remainingReclaim,
@@ -11187,17 +11242,33 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
    * call), but NOT through `agent/request-error`: no retry is consumed and the
    * overflow budget is untouched. Runs at most once per session
    * (`degradedSessions`) so a still-ignored fold cannot loop into barrier spam.
-   * The marker carries an EMERGENCY PROVENANCE naming the no-action reason and
+   * The marker carries a FOLD PROVENANCE tag naming the no-action reason and
    * the reminder count, so a later reader knows the loss of semantic detail was
    * procedural, not model-written. The calibration anchor is re-pointed at the
    * folded surface exactly like `compactForOverflow` does.
    * Returns null when nothing eligible exists (nothing to reclaim).
    */
   async emergencyNoActionFold(agent, reminderCount) {
+    const provenance = `no-action degrade: the model was reminded ${reminderCount} turn(s) at or above the emergency threshold without calling compress; this fold was written procedurally by the engine`;
+    return this.foldLargestEligibleSpan(agent, "no-action emergency degrade", provenance, "degrade");
+  }
+  /**
+   * The ONE engine-written marker fold both procedural paths share: elect the
+   * largest guarded eligible span on the surface, fold it through the same
+   * durable transaction `compactForOverflow` runs (engine-written marker
+   * summary, runCompactionTransaction ledger, no LLM call), and re-point the
+   * calibration anchor at the folded surface. The caller owns WHEN — overflow
+   * recovery, the no-action degrade, and `/compact` each pass their own topic
+   * and provenance — while this method owns HOW, so the three paths cannot
+   * drift into three different guard sets.
+   * Returns null when nothing eligible exists (nothing to reclaim).
+   */
+  async foldLargestEligibleSpan(agent, topic, provenance, reason = "manual", sourceCommandId, signal) {
     const session = agent.session;
     const surfaceMessages = eventsToCoreMessages(surfaceEventsOf(session));
     const tokenCount = resolveTokenCount(agent, surfaceMessages);
     const window = await this.windowFor(agent);
+    signal?.throwIfAborted();
     const config = kernelConfigFor({
       ...this.env,
       modelContextLimit: window.limit,
@@ -11222,36 +11293,58 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       ranges: [{ startRef: byRaw[String(firstSeq)], endRef: byRaw[String(lastSeq)] }],
       refs: { byRef: stateNow.messageRefs.byRef }
     };
+    const seqBeforeRanges = session.snapshotEvents().length;
     const ranges = buildCompressibleSeqRanges(session, view, {
       preserveRecent: 5,
       mediaPriceOf: meterMediaPriceResolver(agent, session),
       foldStaleInstructionRows: true,
-      foldPricing: foldPricingFor(this.env)
+      // Same denominator as the request shape just above: `window.limit`, not the
+      // configured fallback (see the overflow path's note).
+      foldPricing: foldPricingFor({ ...this.env, modelContextLimit: window.limit })
     });
-    if (ranges.length === 0) return null;
+    const fail = (message) => {
+      if (reason !== "manual") return null;
+      throw new ManualCompactionError("summary", message);
+    };
+    if (ranges.length === 0) {
+      if (reason === "manual" && session.snapshotEvents().length !== seqBeforeRanges) {
+        throw new ManualCompactionError(
+          "changed",
+          "no foldable range remains, and the surface changed while it was being looked at (an orphaned tool pair was pruned), so /compact cannot report a clean no-op"
+        );
+      }
+      return null;
+    }
     const aboveFloor = ranges.filter((range) => !range.belowFloor);
     const pool = aboveFloor.length > 0 ? aboveFloor : ranges;
     const best = pool.reduce((largest, range) => range.tokens > largest.tokens ? range : largest);
     const startRef = byRaw[String(best.start)];
     const endRef = byRaw[String(best.end)];
-    if (startRef === void 0 || endRef === void 0) return null;
-    const provenance = `no-action degrade: the model was reminded ${reminderCount} turn(s) at or above the emergency threshold without calling compress; this fold was written procedurally by the engine`;
-    const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end });
+    if (startRef === void 0 || endRef === void 0) {
+      return fail("the elected span " + best.start + ".." + best.end + " has no kernel ref, so the surface and the kernel disagree about what is foldable");
+    }
+    const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, reason);
     const applied = this.kernel.applyCompression({
-      ranges: [{ startRef, endRef, summary, topic: "no-action emergency degrade" }],
+      ranges: [{ startRef, endRef, summary, topic }],
       messages,
       state: stateNow,
       config
     });
-    if (applied.result.blocksCreated === 0) return null;
+    if (applied.result.blocksCreated === 0) {
+      return fail("the compression kernel refused span " + best.start + ".." + best.end + " without saying why");
+    }
     const previousIds = new Set(stateNow.blocks.map((block) => block.blockId));
     const created = applied.state.blocks.find((block) => !previousIds.has(block.blockId));
-    if (created === void 0) return null;
+    if (created === void 0) {
+      return fail("the kernel reported a new block for span " + best.start + ".." + best.end + " but the state carries none");
+    }
     const shadowed = shadowedSeqsOf(session, best.start, best.end);
-    if (shadowed.length === 0) return null;
+    if (shadowed.length === 0) {
+      return fail("span " + best.start + ".." + best.end + " resolved to an empty surface slice");
+    }
     const shadowedTokenCount = shadowedTokensViaMeter(session, shadowed, agent.ctx);
     const { provider, model } = routeFor(agent);
-    runCompactionTransaction(session, {
+    const transaction = runCompactionTransaction(session, {
       start: best.start,
       end: best.end,
       shadowedSeqs: shadowed,
@@ -11259,24 +11352,90 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       shadowedTokenCount,
       provider,
       model,
-      topic: "no-action emergency degrade",
+      topic,
+      ...sourceCommandId === void 0 ? {} : { sourceCommandId },
       kernelBlockId: created.blockId,
       directMessageIds: created.directMessageIds,
       effectiveMessageIds: created.effectiveMessageIds
     });
     this.store.set(session, applied.state);
     setCalibrationAnchor(session, surfaceTokens(session));
-    return { start: best.start, end: best.end, shadowedSeqs: shadowed, shadowedTokenCount };
+    return {
+      start: best.start,
+      end: best.end,
+      shadowedSeqs: shadowed,
+      shadowedTokenCount,
+      transactionSeqs: transaction.seqs,
+      compactionId: transaction.compactionId,
+      summaryText: summary
+    };
   }
   /** ACP is model-driven: automatic pressure policy never summarizes by itself. */
   async compactIfNeeded(_agent, _trigger, signal) {
     signal.throwIfAborted();
     return null;
   }
-  /** Explicit idle-session compaction: ACP leaves the decision to the model. */
-  async compactNow(_agent, signal) {
+  /**
+   * Explicit idle-session compaction (`/compact`): an EXPLICIT user instruction
+   * is not the automatic policy this engine declines — automatic summarization
+   * stays off (`compactIfNeeded` returns null), but the command layer reports
+   * `null` as "No compactable history yet.", which on a session full of
+   * foldable history is a LIE the user sees. So the explicit path runs the ONE
+   * procedural fold this engine already owns (foldLargestEligibleSpan, the same
+   * guarded geometry the overflow recovery and the no-action degrade use, no
+   * LLM call), labeled with its own provenance; `null` means exactly what the
+   * command copy says — nothing eligible. `runMaintenance` serializes the fold
+   * against active turns, per the seam contract on `ManualCompactAgentContext`.
+   */
+  async compactNow(agent, signal, sourceCommandId) {
     signal.throwIfAborted();
-    return null;
+    let running;
+    let maintenanceAborted = false;
+    try {
+      running = agent.runMaintenance(async (maintenanceSignal) => {
+        maintenanceSignal.addEventListener("abort", () => {
+          maintenanceAborted = true;
+        }, { once: true });
+        maintenanceSignal.throwIfAborted();
+        const operationSignal = AbortSignal.any([maintenanceSignal, signal]);
+        operationSignal.throwIfAborted();
+        const folded = await this.foldLargestEligibleSpan(
+          agent,
+          "manual /compact fold",
+          "manual fold: the user ran /compact on a session mounted with billion-context-dsh, so the engine folded the largest guarded span itself \u2014 the model was not asked to write a summary",
+          "manual",
+          sourceCommandId,
+          operationSignal
+        );
+        if (folded === null) return null;
+        const [startSeq, summarySeq, , endSeq] = folded.transactionSeqs ?? [];
+        if (folded.transactionSeqs === void 0 || folded.summaryText === void 0 || startSeq === void 0 || summarySeq === void 0 || endSeq === void 0 || folded.compactionId === void 0) {
+          throw new ManualCompactionError(
+            "commit",
+            "the fold committed a block but its transaction result is incomplete, so /compact cannot report it"
+          );
+        }
+        return {
+          compactionId: CompactionId2(folded.compactionId),
+          ...sourceCommandId === void 0 ? {} : { sourceCommandId },
+          startSeq: SessionSeq(startSeq),
+          summarySeq: SessionSeq(summarySeq),
+          endSeq: SessionSeq(endSeq),
+          summary: [{ type: "text", text: folded.summaryText }],
+          shadowedRange: { start: SessionSeq(folded.start), end: SessionSeq(folded.end) },
+          shadowedSeqs: folded.shadowedSeqs.map(SessionSeq),
+          shadowedTokenCount: folded.shadowedTokenCount
+        };
+      });
+    } catch (error) {
+      if (error instanceof ManualCompactionError) throw error;
+      throw new ManualCompactionError("busy", "another compaction or an active turn holds this session: " + String(error), { cause: error });
+    }
+    return running.catch((error) => {
+      if (error instanceof ManualCompactionError) throw error;
+      if (signal.aborted || maintenanceAborted) throw error;
+      throw new ManualCompactionError("commit", "the fold was refused before anything was written: " + String(error), { cause: error });
+    });
   }
   /**
    * The model-driven path lands through the `compress` tool, which runs the

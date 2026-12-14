@@ -140,13 +140,22 @@ export declare function condenseNoteBudget(tokens: number): number;
 /**
  * Split the elected prefix into the ranges `applyCompression` receives.
  *
- * WHY one range is the cheapest shape — barriers, re-prefills and kept AREA, not
- * prefix-cache reuse. Measured 2026-11-24 on this provider: a live session reported
- * 88,775,441 uncached input tokens with 0 cache read and 0 cache write, so a
- * cache-hit saving has never actually paid out here; do not argue the design from
- * it. The three costs that DO show up are: one kernel block per range (= one barrier
- * each), one re-prefill per submitted range, and the note text staying resident —
- * and all three scale with the range count, not with how much the fold removes.
+ * WHY one range is the cheapest shape — barriers, re-prefills and kept AREA, argued
+ * from how prefix reuse actually works, never from a provider's reported counters.
+ *
+ * The physics: a prompt cache matches the LONGEST UNCHANGED PREFIX, so a fold
+ * invalidates exactly the bytes after its rewrite point and nothing before it. One
+ * range therefore pays one invalidated suffix; N ranges pay N of them, each measured
+ * from its own rewrite point — and a batch submitted together still prices from the
+ * EARLIEST of those points, so splitting the same content across calls only adds
+ * rewrite points. The other two costs scale the same way: one kernel block per range
+ * (= one barrier each), one re-prefill per submitted range, and the note text staying
+ * resident — all three grow with the RANGE COUNT, not with how much the fold removes.
+ *
+ * Do NOT argue this from a provider's cache counters. A gateway may reuse a prefix
+ * silently and report nothing (or report zeros), so those fields describe the
+ * gateway's reporting, not whether reuse happened. The decision rests on the
+ * invalidation geometry above.
  *
  * WHY SO FEW RANGES — this is the load-bearing fact of the whole design:
  * `applyCompression` creates ONE BLOCK PER RANGE (`applySingleRange` in

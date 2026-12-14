@@ -29,6 +29,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { CompactionEngine, type CompactionAgentContext, type CompactionResult, type CompactionTrigger, type ManualCompactAgentContext } from '@deepseek-ai/dsh-compaction';
 import { type CompressionCore } from './kernel/index.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { CommandId } from '@deepseek-ai/dsh-commands/brand';
 import { AcpStateStore } from './state.ts';
 import { type ToolEnvironment } from './tools.ts';
 import { type AcpPrompts, type ResolvedPrompts, type TextOverrides } from './prompts.ts';
@@ -207,7 +208,7 @@ export interface AcpConfig {
      * span itself in `agent/pre-step`. The counter increments once per
      * emergency nudge that actually reached the model and resets on a successful
      * compress. The degrade fires AT MOST ONCE per session (a loop guard), is
-     * stamped with EMERGENCY PROVENANCE like the overflow path, and never
+     * stamped with a FOLD PROVENANCE tag carrying its own cause, like the overflow path, and never
      * touches the overflow retry budget. Default 3; `0` disables the degrade
      * (the hard nudge copy remains). Mirrors what the host's compaction-basic
      * used to buy for free at its 80% line: a no-thought pressure reset.
@@ -575,17 +576,40 @@ export declare class AcpCompactionEngine extends CompactionEngine {
      * call), but NOT through `agent/request-error`: no retry is consumed and the
      * overflow budget is untouched. Runs at most once per session
      * (`degradedSessions`) so a still-ignored fold cannot loop into barrier spam.
-     * The marker carries an EMERGENCY PROVENANCE naming the no-action reason and
+     * The marker carries a FOLD PROVENANCE tag naming the no-action reason and
      * the reminder count, so a later reader knows the loss of semantic detail was
      * procedural, not model-written. The calibration anchor is re-pointed at the
      * folded surface exactly like `compactForOverflow` does.
      * Returns null when nothing eligible exists (nothing to reclaim).
      */
     private emergencyNoActionFold;
+    /**
+     * The ONE engine-written marker fold both procedural paths share: elect the
+     * largest guarded eligible span on the surface, fold it through the same
+     * durable transaction `compactForOverflow` runs (engine-written marker
+     * summary, runCompactionTransaction ledger, no LLM call), and re-point the
+     * calibration anchor at the folded surface. The caller owns WHEN — overflow
+     * recovery, the no-action degrade, and `/compact` each pass their own topic
+     * and provenance — while this method owns HOW, so the three paths cannot
+     * drift into three different guard sets.
+     * Returns null when nothing eligible exists (nothing to reclaim).
+     */
+    private foldLargestEligibleSpan;
     /** ACP is model-driven: automatic pressure policy never summarizes by itself. */
     compactIfNeeded(_agent: CompactionAgentContext, _trigger: CompactionTrigger, signal: AbortSignal): Promise<CompactionResult | null>;
-    /** Explicit idle-session compaction: ACP leaves the decision to the model. */
-    compactNow(_agent: ManualCompactAgentContext, signal: AbortSignal): Promise<CompactionResult | null>;
+    /**
+     * Explicit idle-session compaction (`/compact`): an EXPLICIT user instruction
+     * is not the automatic policy this engine declines — automatic summarization
+     * stays off (`compactIfNeeded` returns null), but the command layer reports
+     * `null` as "No compactable history yet.", which on a session full of
+     * foldable history is a LIE the user sees. So the explicit path runs the ONE
+     * procedural fold this engine already owns (foldLargestEligibleSpan, the same
+     * guarded geometry the overflow recovery and the no-action degrade use, no
+     * LLM call), labeled with its own provenance; `null` means exactly what the
+     * command copy says — nothing eligible. `runMaintenance` serializes the fold
+     * against active turns, per the seam contract on `ManualCompactAgentContext`.
+     */
+    compactNow(agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId): Promise<CompactionResult | null>;
     /**
      * The model-driven path lands through the `compress` tool, which runs the
      * full durable transaction directly. This seam method rejects with guidance:

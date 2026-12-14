@@ -47,6 +47,12 @@ export interface RecallArgs {
     offset?: number;
     pageLimit?: number;
 }
+/** Resolve a block arg to its durable compaction id: exact `bN` kernel ref
+ *  first (acp_status shows `bN`), then the compaction-id prefix match that
+ *  `recall` and /acp-prune have always used. The `bN` branch is exact
+ *  (`/^b\d+$/` with `$`), so a UUID that happens to start with `b1` cannot be
+ *  shadowed — full UUIDs and 8-char prefixes never match the anchored regex. */
+export declare function resolveBlockId(session: Session, arg: string): string | null;
 /**
  * The ONE model-facing way back into the append-only log.
  *

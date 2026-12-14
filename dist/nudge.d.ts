@@ -8,6 +8,7 @@
 import { type CompressionCore, type ContextBreakdown, type CoreMessage, type NudgeDecision } from './kernel/index.ts';
 import { type UserMessage } from '@deepseek-ai/dsh-llm';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { Session } from '@deepseek-ai/dsh-session';
 import { AcpStateStore } from './state.ts';
 import { isCheckpointNode } from './messages.ts';
 import { type FoldPricing, type KernelRangeView, type MediaPriceOf, type SeqCompressibleRange } from './region.ts';
@@ -142,7 +143,7 @@ export declare function nestedContainerOf<T extends {
  * 候选必须来自**全部**可压段（调用方不要先 slice），否则最优下界可能落在被
  * 截掉的后半段里 —— 真机上最老 6 段恰好最碎、fold 价最高。
  */
-export declare function foldPlanOf(ranges: readonly SeqCompressibleRange[], notesTokens?: number, pricing?: FoldPricing): FoldPlan | null;
+export declare function foldPlanOf(ranges: readonly SeqCompressibleRange[], notesTokens?: number, pricing?: FoldPricing, session?: Session): FoldPlan | null;
 /**
  * Lazy per-seq media price. The FIRST lookup triggers one meter measurement, so
  * the range walk only asks about seqs that really carry an attachment — a
