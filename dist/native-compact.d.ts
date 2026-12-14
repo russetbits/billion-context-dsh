@@ -28,8 +28,16 @@
  * Chinese-prompted session actually wants: the structure is machine-aligned, the
  * content is in the language the task is being conducted in.
  */
-/** The stable marker of the host's compaction instruction (its opening sentence). */
-export declare const NATIVE_COMPACTION_MARKER = "You are now acting as a compaction engine";
+/**
+ * The stable marker of the host's compaction instruction (its opening sentence).
+ *
+ * Host 0.3.0 reworded it: the 0.2.x line opened with `You are now acting as a compaction
+ * engine`, 0.3.0 opens with `You are performing a CONTEXT CHECKPOINT COMPACTION`. One
+ * build serves one host line, so this constant tracks the 0.3.0 spelling only — NC-1 and
+ * HC-3 go red when the host rewords it again, which is the only way this rewrite can
+ * break silently (a missed marker leaves `nativeCompactLanguage` mounted and inert).
+ */
+export declare const NATIVE_COMPACTION_MARKER = "You are performing a CONTEXT CHECKPOINT COMPACTION";
 /**
  * True when a request's text carries the host's compaction instruction. Matched on
  * the marker alone: the rest of that instruction is a long template the host may

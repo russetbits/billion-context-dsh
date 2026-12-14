@@ -3714,12 +3714,12 @@ import { SessionSeq } from "@deepseek-ai/dsh-session";
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
 
 // src/native-compact.ts
-var NATIVE_COMPACTION_MARKER = "You are now acting as a compaction engine";
+var NATIVE_COMPACTION_MARKER = "You are performing a CONTEXT CHECKPOINT COMPACTION";
 function isNativeCompactionInstruction(text) {
   return text.includes(NATIVE_COMPACTION_MARKER);
 }
 var NATIVE_COMPACTION_INSTRUCTION_ZH = [
-  "\u4F60\u73B0\u5728\u5145\u5F53\u8FD9\u4E2A AI \u7F16\u7801\u52A9\u624B\u7684\u538B\u7F29\u5F15\u64CE\u3002\u628A ABOVE \u4EE5\u4E0A\u7684\u5BF9\u8BDD\u6D53\u7F29\u6210\u4E00\u4E2A\u7ED3\u6784\u5316 checkpoint\uFF0C\u8BA9\u53E6\u4E00\u4E2A\u6A21\u578B\u5728\u5B8C\u5168\u4E0D\u4E22\u5931\u5173\u952E\u4E0A\u4E0B\u6587\u7684\u60C5\u51B5\u4E0B\u63A5\u624B\u8FD9\u9879\u5DE5\u4F5C\u3002",
+  "\u4F60\u6B63\u5728\u751F\u6210\u4E00\u4EFD CONTEXT CHECKPOINT COMPACTION\uFF1A\u4E3A\u5373\u5C06\u63A5\u624B\u4EFB\u52A1\u7684\u53E6\u4E00\u4E2A LLM \u5199\u4E00\u4EFD\u4EA4\u63A5\u6458\u8981\u3002",
   "",
   '\u4E25\u683C\u8F93\u51FA\u4E0B\u9762\u8FD9\u4EFD Markdown \u7ED3\u6784\uFF1A\u4FDD\u7559\u6BCF\u4E2A\u5C0F\u8282\uFF0C\u4FDD\u6301\u987A\u5E8F\u3002\u7528\u7B80\u77ED\u7684\u6761\u76EE\uFF08bullet\uFF09\uFF0C\u4E0D\u8981\u5199\u6563\u6587\u6BB5\u843D\u3002\u7A7A\u7684\u5C0F\u8282\u5199 "(none)"\uFF0C\u7EDD\u4E0D\u5220\u9664\u5C0F\u8282\u3002',
   "\u5C0F\u8282\u6807\u9898\u4FDD\u6301\u82F1\u6587\u539F\u6587\u9010\u5B57\u4E0D\u53D8\uFF1B\u5C0F\u8282\u6B63\u6587\u4E00\u5F8B\u7528\u4E2D\u6587\u5199\uFF0C\u4F46\u6587\u4EF6\u8DEF\u5F84\u3001\u51FD\u6570\u540D\u3001\u6807\u8BC6\u7B26\u3001\u62A5\u9519\u539F\u6587\u3001\u6570\u503C\u4E0E\u547D\u4EE4\u4FDD\u7559\u82F1\u6587\u9010\u5B57\u3002",
@@ -4941,7 +4941,7 @@ function runCompactionTransaction(session, input) {
     );
   }
   try {
-    seqs.push(session.append("compaction/start", { compactionId, turn }).seq);
+    seqs.push(session.append([["compaction/start", { compactionId, turn }]])[0].seq);
     const ledgerPayload = {
       tier: input.tier ?? 1,
       ...input.kernelBlockId === void 0 ? {} : { kernelBlockId: input.kernelBlockId },
@@ -4952,7 +4952,7 @@ function runCompactionTransaction(session, input) {
       ...input.verifiedReadings === void 0 || input.verifiedReadings.length === 0 ? {} : { verifiedReadings: [...input.verifiedReadings] }
     };
     const framedSummary = prefixSummaryBlocks(input.summary);
-    seqs.push(session.append("compaction/summary", {
+    seqs.push(session.append([["compaction/summary", {
       compactionId,
       summary: framedSummary,
       shadowedRange: { start: input.start, end: input.end },
@@ -4961,21 +4961,21 @@ function runCompactionTransaction(session, input) {
       provider: input.provider,
       model: input.model,
       rawOutput: encodeAcpBlockLedger(ledgerPayload)
-    }).seq);
+    }]])[0].seq);
     const message = createUserMessage({
       content: framedSummary,
       // Normalized for v4 writers when the resolved dsh-compaction copy still
       // emits the retired wrapper shape (issue #181); verbatim otherwise.
       source: checkpointSourceFor(session, compactionId, input.sourceCommandId)
     });
-    seqs.push(session.append("user/message", message, {
+    seqs.push(session.append([["user/message", message, {
       surfaceOp: { op: "replace", startSeq: input.start, endSeq: input.end },
       sourceEventSeqs: [...input.shadowedSeqs]
-    }).seq);
-    seqs.push(session.append("compaction/end", { compactionId, turn }).seq);
+    }]])[0].seq);
+    seqs.push(session.append([["compaction/end", { compactionId, turn }]])[0].seq);
   } catch (error) {
     try {
-      session.append("compaction/end", { compactionId, turn });
+      session.append([["compaction/end", { compactionId, turn }]]);
     } catch (compensateError) {
       console.warn("billion-context-dsh: failed to write a compensating compaction/end", compensateError);
     }
@@ -5345,13 +5345,13 @@ function hideSurfaceSeqs(session, seqs, text, priceEvent = hostPriceEvent) {
     const event = eventAtOf(session, seq);
     if (event !== void 0) shadowedTokenCount += priceEvent(event);
   }
-  session.append("compaction/prune", {
+  session.append([["compaction/prune", {
     shadowedRange: { start, end },
     shadowedSeqs: [...seqs],
     shadowedTokenCount
-  });
+  }]]);
   const body = text !== void 0 && text.trim().length > 0 ? text : PRUNE_NOTE;
-  session.append("user/message", createUserMessage({
+  session.append([["user/message", createUserMessage({
     content: [{ type: "text", text: body }],
     // V4 producer kind (issue #163): DSH ≥0.1.7's V4 admission rejects the
     // legacy wrapper `{ kind: 'plugin', plugin: … }`; `plugin:<name>` is what
@@ -5360,7 +5360,7 @@ function hideSurfaceSeqs(session, seqs, text, priceEvent = hostPriceEvent) {
   }), {
     surfaceOp: { op: "replace", startSeq: start, endSeq: end },
     sourceEventSeqs: [...seqs]
-  });
+  }]]);
 }
 function hideCompressToolPair(session, callId, resultSeq) {
   let callSeq = null;
@@ -10180,17 +10180,17 @@ function truncateToolResults(session, processed, thresholdChars) {
     const replacement = truncateToolResultContent(message.content ?? [], pruner);
     if (replacement === null) continue;
     const callId = toolCallIdOfResultEvent(event) ?? "";
-    session.append("compaction/prune", {
+    session.append([["compaction/prune", {
       shadowedRange: { start: seq, end: seq },
       shadowedSeqs: [seq],
       shadowedTokenCount: hostPriceEvent(event)
-    });
+    }]]);
     const replacementData = { ...event.data };
     replacementData.message = { ...message, content: replacement.content };
-    const replacementEvent = session.append("tool/result", replacementData, {
+    const replacementEvent = session.append([["tool/result", replacementData, {
       surfaceOp: { op: "replace", startSeq: seq, endSeq: seq },
       sourceEventSeqs: [seq]
-    });
+    }]])[0];
     processed.add(replacementEvent.seq);
     pruned.push({ originalSeq: seq, replacementSeq: replacementEvent.seq, callId, charsBefore: replacement.charsBefore, charsAfter: replacement.charsAfter });
     charsRemoved += replacement.charsBefore - replacement.charsAfter;

@@ -29,7 +29,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { CompactionEngine, type CompactionAgentContext, type CompactionResult, type CompactionTrigger, type ManualCompactAgentContext } from '@deepseek-ai/dsh-compaction';
 import { type CompressionCore } from './kernel/index.ts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand';
+import type { CommandId } from '@deepseek-ai/dsh-commands';
 import { AcpStateStore } from './state.ts';
 import { type ToolEnvironment } from './tools.ts';
 import { type AcpPrompts, type ResolvedPrompts, type TextOverrides } from './prompts.ts';
