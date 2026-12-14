@@ -80,12 +80,11 @@ dsh plugin --profile web add billion-context-dsh
 > `dsh-session` / `dsh-llm` / `dsh-tools` / `dsh-settings` / `dsh-token-meter` /
 > `dsh-compaction-tool-result-pruner`）都声明为 peer
 > 依赖，共享同一个
-> 范围 `>=0.2.1-0 <0.3.0-0`——**有意让最近两个宿主版本线同时可跑**：`0.2.2`（devDep 基线）与 `0.2.3`（本机安装的宿主）都逐线验证过，`0.2.1` 作为下限仍在范围内。宿主的安装门禁会把每个 `@deepseek-ai/dsh*` peer 与正在运行的宿主版本逐个核对，所以只要有一个 peer 的下界高于这个区间，整条安装就会在较旧的宿主上被拒（pruner 包曾这样钉过，现已并入统一区间）。验证走代码真正读取宿主的方式：`DSH_HOST_MODULES=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules npm test` 让宿主兼容探针咬住**已安装的宿主**而不是静默跳过。从 `0.1.5` 线起，会话 replace 操作的协议字段由 `{ op, start, end }`
-> 改名为 `{ op, startSeq, endSeq }`，且校验严格（只接受这三个字段）；本引擎只
-> 输出新形态，因此在更旧的 DSH（< 0.1.5）上每次 `compress` 都会被宿主在运行时
-> 拒绝（issue #136）——旧版本不再受支持，请先升级 DSH 再安装本发行版。范围
-> 写成显式区间而非 caret 是**有意为之**：上界 `0.3.0-0` 挡住未经验证的下一版本线
-> （house rule；上界每完成一轮逐线验证才放宽一次，本轮由 `0.2.1-0` 提到 `0.3.0-0`）。`0.2.0` 线还改了两处读取形状——工具结果事件的调用 id 提升到消息级、宿主新增 `developer/message` 工具注册表行——引擎对整条范围按线读取，单一构建即可服务全区间（issue #192）。把这七个 seam 包一并声明为 peer（而不只是 `dsh-compaction`），是为了让
+> 范围 `>=0.3.0-0 <0.4.0-0`——**只支持 0.3.0 线**，当前开发基线是 devDeps 钉住的 DSH `0.3.0-rc.1`。宿主的安装门禁会把每个 `@deepseek-ai/dsh*` peer 与正在运行的宿主版本逐个核对，所以只要有一个 peer 的下界高于这个区间，整条安装就会在较旧的宿主上被拒（pruner 包曾这样钉过，现已并入统一区间）。验证走代码真正读取宿主的方式：`DSH_HOST_MODULES=/usr/lib/node_modules/@deepseek-ai/dsh/node_modules npm test` 让宿主兼容探针咬住**已安装的宿主**而不是静默跳过。
+>
+> **0.2.x 及更早的宿主线不再受支持。** 0.3.0 重构了会话 API：`Session.append` 的签名从 `append(type, data, opts?)` 改成 `append([type, data, opts?][])`（运行时仍兼容旧形态，但类型只认新签名），`Session.create` 静态工厂被删除，`Session` 的值从 `@deepseek-ai/dsh-session` 搬到 `@deepseek-ai/dsh-session-store`。插件源码已按新签名书写，因此无法同时在 0.2.x 宿主上运行——这与之前「保留最后两条宿主线」的策略不同，是这次有意的取舍。
+>
+> 范围写成显式区间而非 caret 是**有意为之**：下界 `0.3.0-0` 在 node-semver 里排序在任何 `0.3.0-x` 预发布之前（数字标识符先于字母标识符），所以 0.3.0 的 alpha / rc / 正式版全部落在带内，0.2.x 全部落在带外；`-0` 后缀同时让普通 semver 与宿主门禁的 `{ includePrerelease: true }` 两种求值口径一致。上界 `0.4.0-0` 挡住未经验证的下一版本线（house rule；上界每完成一轮逐线验证才放宽一次）。带内的 replace 协议自 `0.1.5` 线起就是严格的 `{ op, startSeq, endSeq }`（只接受这三个字段，issue #136），本引擎只输出这一形态；更旧的线如今也一并落在下界之外。把这七个 seam 包一并声明为 peer（而不只是 `dsh-compaction`），是为了让
 > 安装在 pnpm 的集成/封存布局下仍能把它们解析到**宿主自己的副本**，而不是
 > 某个与宿主不一致的陈旧嵌套副本。
 >
