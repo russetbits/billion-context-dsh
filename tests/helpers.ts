@@ -106,20 +106,15 @@ export async function stateContext(): Promise<Context> {
 }
 
 /**
- * A kernel for tests that are NOT about the benefit floor.
+ * A kernel for tests.
  *
- * `nudge.minFoldableTokens` (default 24,576) silences a nudge whose largest
- * pending tier cannot repay the interruption. That is the right default for a
- * real session and the wrong default for a fixture built from a dozen short
- * messages: the gate would swallow the very injection a pacing / tier /
- * territory test is trying to observe, and the test would fail for a reason it
- * does not claim to cover.
- *
- * The floor itself is covered explicitly by the CL-BF tests in
- * `tests/nudge.test.ts`, which set the value they mean to exercise.
+ * Until 2026-12-14 this injected `nudge.minFoldableTokens: 0` to keep the benefit
+ * floor out of fixtures far smaller than any production session. The floor is gone
+ * (it silenced long sessions near the host's compaction line), so the wrapper is a
+ * plain pass-through kept for its many call sites.
  */
 export function testCore(overrides: Parameters<typeof createCore>[0] = {}): CompressionCore {
-  return createCore({ ...overrides, nudge: { minFoldableTokens: 0, ...overrides.nudge } } as never)
+  return createCore(overrides as never)
 }
 
 /** One message template: long enough to clear the kernel's min-compress gate

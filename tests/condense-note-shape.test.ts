@@ -33,7 +33,6 @@ function env(): ToolEnvironment {
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     foldFloorPct: 0,
-    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

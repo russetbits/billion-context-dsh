@@ -1,7 +1,7 @@
 {
   "name": "compress-then-decompress",
   "persona": "You are a concise coding agent.",
-  "engine": { "modelContextLimit": 60000, "autoCommand": false, "coreOverrides": { "nudge": { "minFoldableTokens": 0 } } },
+  "engine": { "modelContextLimit": 60000, "autoCommand": false },
   "userTurns": [
   { "filler": { "topic": "pruning", "count": 300 } },
   { "filler": { "topic": "ledger", "count": 300 } },

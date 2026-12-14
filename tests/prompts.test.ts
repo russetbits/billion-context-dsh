@@ -75,11 +75,11 @@ async function realTierTarget(limit: number, summary: string) {
   return { env, session, block: block! }
 }
 
-function fakeDecision(pct: number, emergency: boolean): NudgeDecision {
+function fakeDecision(pct: number, emergency: boolean, ranges: NudgeDecision['compressibleRanges'] = []): NudgeDecision {
   return {
     shouldInject: true,
     reason: 'probe',
-    compressibleRanges: [],
+    compressibleRanges: ranges,
     tierTargetBlocks: [],
     contextUsage: pct / 100,
     tier: null,
@@ -232,7 +232,9 @@ test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the stand
 
 test('M4/prompts 3: default emergency nudge — ⚠️ frame + seq example, NO philosophy/rule blocks (B6)', () => {
   const session = buildTextSession(4)
-  const text = buildNudgeText(fakeDecision(96, true), true, session, wholeSurfaceRangeView(session))
+  // A non-empty table: the seq example says "use the seqs from the range table above"
+  // only when there IS a table (round-3 audit 2026-12-15).
+  const text = buildNudgeText(fakeDecision(96, true, [{ startRef: 'm1', endRef: 'm2', count: 2, tokens: 1000, toolPct: 0, textPct: 100 } as never]), true, session, wholeSurfaceRangeView(session))
   // Frame: emergency style（B6 起哲学/规则段摘出，只留动作指令）
   assert.ok(text.includes('⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.'), 'emergency frame starts with compress now')
   assert.ok(!text.includes('Compression Philosophy:'), 'B6：哲学段不在 emergency nudge')
@@ -522,7 +524,6 @@ test('M4/prompts 11: tier line renders (0 tokens) when pending is missing (B2 fa
 test('M4/prompts 12: buildNudge forwards env.prompts into the injected message (B1)', () => {
   const env: NudgeEnvironment = {
     // 本文件测 frames/copy 的转发，不测 benefit floor：fixture 的可折量远低于生产门禁。
-    nudgeMinFoldableTokens: 0,
     kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     // ~77.5% usage for 12 messages: over-limit (>= 0.70) but below emergency
@@ -578,10 +579,6 @@ test('M4/prompts 14: engine-level — config.prompts reaches system prompt secti
   ctx.provide('tools' as never, { register: (tool: never) => tools.push(tool as never) } as never)
   ctx.plugin(AcpCompactionEngine as never, {
     modelContextLimit: 16000,
-    // 门禁不是本测试的对象：fixture 的可折量远低于生产阈值。
-    // 走 coreOverrides 而不是新键：它是 kernelConfigFor 里最后合并的通道，
-    // 能确保真正落到 kernel。
-    coreOverrides: { nudge: { minFoldableTokens: 0 } },
     prompts: {
       nudge: { normal: '引擎级自定义 {pct}' },
       systemPrompt: '引擎级系统提示\n{philosophy}',

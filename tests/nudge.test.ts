@@ -47,7 +47,6 @@ function makeEnv(limit: number): ToolEnvironment {
     // otherwise clamp the working-set floor to its 8K minimum and refuse the
     // tier-1 compressions this fixture needs to exist.
     foldFloorPct: 0,
-    nudgeMinFoldableTokens: 0,
   }
 }
 
@@ -822,41 +821,31 @@ test('M4: a range table whose every row is below MIN_CONDENSE_SPAN_TOKENS lists 
   assert.match(table, /`condense` folds the oldest prefix/, 'and the working move is named')
 })
 
-test('CL-BF: a nudge whose pending tier cannot repay the interruption stays silent', () => {
-  // The operator-requested benefit floor (2026-12-10). A fold that reclaims less than
-  // `nudge.minFoldableTokens` cannot repay one model decision plus ~1.5K of injected
-  // text, so the engine asks for nothing instead of asking for something small.
-  //
-  // The unit is TOKENS on purpose: a window percentage was the alternative and it
-  // reads very differently across windows (50% of a 1M window abandons two thirds of
-  // the session).
+test('CL-BF: a small foldable volume no longer silences the change gate (the benefit floor is gone)', () => {
+  // History worth keeping. Until 2026-12-14 a `nudge.minFoldableTokens` floor compared
+  // the actionable fold volume against a fixed amount (49,152t) and fell silent when the
+  // volume was smaller. That volume shrinks with every fold — each fold leaves a barrier —
+  // so a long session drove its own volume below the floor and silenced itself exactly
+  // when the host's compaction line was nearest (live session 729318dc: 45 blocks folded,
+  // 101 barriers, 34K actionable against the 49,152 floor while the host was already
+  // compacting). The floor is REMOVED: the change gate alone decides cadence, and the
+  // range table prints what a fold can reclaim for the model to judge.
   const env = makeEnv(400000)
-  const session = buildTextSession(10)
+  const session = buildTextSession(2) // deliberately tiny: a fold here reclaims almost nothing
   const base = kernelConfigFor(env)
   const state = env.store.stateFor(session)
-  // Δ is large (a whole session appeared), so the CHANGE gate wants to speak.
+  // Δ is large (a whole session appeared), so the CHANGE gate agrees to speak.
   state.nudge.lastNudgeShownTokens = 0
-  const tokenCount = 135_000
-
-  const quiet = env.kernel.processTurn({
+  const turn = env.kernel.processTurn({
     messages: allLogMessages(session),
     state,
-    config: { ...base, nudge: { ...base.nudge, changeFloorPct: 0.0125, minFoldableTokens: 1_000_000 } },
-    tokenCount,
+    config: { ...base, nudge: { ...base.nudge, changeFloorPct: 0.0125 } },
+    tokenCount: 135_000,
   })
-  assert.equal(quiet.nudge?.shouldInject, false, 'a 1M floor silences a 135K session')
-  assert.match(quiet.nudge?.reason ?? '', /minFoldableTokens/, 'the reason names the floor, so a stuck session is diagnosable')
-
-  const loud = env.kernel.processTurn({
-    messages: allLogMessages(session),
-    state,
-    config: { ...base, nudge: { ...base.nudge, changeFloorPct: 0.0125, minFoldableTokens: 0 } },
-    tokenCount,
-  })
-  assert.equal(loud.nudge?.shouldInject, true, 'the same session nudges once the floor is gone')
+  assert.equal(turn.nudge?.shouldInject, true, 'a tiny surface no longer vetoes the change gate')
 })
 
-test('CL-BF: the EMERGENCY band ignores the benefit floor — silence near the ceiling is the failure', () => {
+test('CL-BF: the EMERGENCY band speaks by itself — silence near the ceiling is the failure', () => {
   const env = makeEnv(200_000)
   const session = buildTextSession(10)
   const base = kernelConfigFor(env)
@@ -865,11 +854,32 @@ test('CL-BF: the EMERGENCY band ignores the benefit floor — silence near the c
   const turn = env.kernel.processTurn({
     messages: allLogMessages(session),
     state,
-    // 96% of a 200K window: the emergency line, with a floor no fold could ever meet.
-    config: { ...base, nudge: { ...base.nudge, minFoldableTokens: 10_000_000 } },
+    // 96% of a 200K window: past the emergency line on its own.
+    config: { ...base, nudge: { ...base.nudge } },
     tokenCount: 192_000,
   })
-  assert.equal(turn.nudge?.shouldInject, true, 'emergency must never be silenced by an economic floor')
+  assert.equal(turn.nudge?.shouldInject, true, 'emergency fires without any change-gate help')
+  assert.match(turn.nudge?.reason ?? '', /EMERGENCY/, 'and it still says why')
+})
+
+test('CL-BF: the EMERGENCY band still speaks when the surface offers no foldable range', () => {
+  // Round-2 audit (2026-12-15): the empty-table gate added with P2 silenced the whole
+  // decision when no range cleared minCompressRange — including the EMERGENCY band,
+  // whose contract is that silence near the ceiling is itself the failure. A two-message
+  // surface has nothing to fold; the band must still fire (tier 1, empty table and all).
+  const env = makeEnv(200_000)
+  const session = buildTextSession(2)
+  const base = kernelConfigFor(env)
+  const state = env.store.stateFor(session)
+  state.nudge.lastNudgeShownTokens = 0
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config: { ...base, nudge: { ...base.nudge } },
+    tokenCount: 192_000,
+  })
+  assert.equal(turn.nudge?.shouldInject, true, 'emergency must speak even with an empty range table')
+  assert.equal(turn.nudge?.tier, 1)
   assert.match(turn.nudge?.reason ?? '', /EMERGENCY/, 'and it still says why')
 })
 
@@ -1579,27 +1589,18 @@ test('CL-N: a row nested inside another is marked, so it is not folded twice', (
   assert.equal(nestedContainerOf([wide, inner, disjoint], disjoint), undefined, 'a disjoint row is untouched')
 })
 
-test('CL-BF2: the floor reads the ACTIONABLE fold volume, not the kernel cross-barrier sum', () => {
-  // 2026-12-10 correction of 8d9353d. `maxPending` adds every recommended range in the
-  // log — overlapping and barrier-split ones included: a live session reported 235,452t
-  // pending against 152,032t of genuinely foldable work and 33,351t printed in six rows,
-  // so a 48K floor compared against 235K could never bite. `buildNudge` now re-checks the
-  // floor against `actionableFoldVolume`, which walks the same guards the tool walks.
+test('CL-BF2: the engine no longer re-gates the nudge on a fold-volume floor', () => {
+  // History: 2026-12-10 added an engine-side re-check of `nudge.minFoldableTokens`
+  // against `actionableFoldVolume` (the kernel's `maxPending` was a cross-barrier sum
+  // that no real session could trip). That re-check had the same disease as the kernel
+  // floor it corrected — the volume shrinks with every fold — and was REMOVED on
+  // 2026-12-14 together with the floor itself. This pins that the engine gate is gone:
+  // the same fixture nudges with no floor knob anywhere.
   //
-  // This pins the ENGINE-side gate on its own: the kernel floor here is 0 (makeEnv), so
-  // the only thing that can silence this nudge is the actionable check.
+  // 15000 keeps this OFF the emergency band (12 messages ≈ 83% — over-limit, not emergency);
+  // if the engine still vetoed on fold volume, this session would come back null.
   const session = buildTextSession(12)
-  // 15000 keeps this OFF the emergency band (12 messages ≈ 83% — over-limit, not emergency),
-  // because emergency deliberately ignores the floor.
-  const base = makeEnv(15000)
-  const env: ToolEnvironment = { ...base, nudgeMinFoldableTokens: 10_000_000 }
-  const blocked = buildNudge(fakeAgent(session), env, new Map(), new Map())
-  assert.equal(blocked, null, 'a floor no fold can reach silences the nudge at the engine layer')
-
-  // Same fixture, same record: only the floor differs. A null here would mean the floor
-  // was never the gate.
-  const other = buildTextSession(12)
-  const openEnv = makeEnv(15000)
-  const open = buildNudge(fakeAgent(other), openEnv, new Map(), new Map())
-  assert.notEqual(open, null, 'the same session nudges with the floor off — the gate is the only difference')
+  const env = makeEnv(15000)
+  const nudge = buildNudge(fakeAgent(session), env, new Map(), new Map())
+  assert.notEqual(nudge, null, 'the engine no longer vetoes a nudge on fold volume')
 })

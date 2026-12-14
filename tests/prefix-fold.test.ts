@@ -48,7 +48,6 @@ function makeEnv(): ToolEnvironment {
     // numeric gate left on the condense path, and it has its own file. Turning it on
     // here would refuse fixture geometries for reasons this file does not test.
     foldFloorPct: 0,
-    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

@@ -46,6 +46,8 @@ const nudgeInjections = (requests) => {
   })
   return out
 }
+const activeNudgeTextsOf = (request) =>
+  outboundMessagesOf(request).filter(carriesActiveNudge).map(messageText)
 const wirePairing = (requests) => {
   const last = requests.filter((request) => request.kind === 'tool').slice(-1)[0]
   const roles = last.body.messages.map((message) => message.role)
@@ -152,9 +154,28 @@ const checksRhythm = (result) => {
   // re-fire needs a change at least one floor wide (max(minCompressRange, limit×0.10)),
   // so two adjacent requests cannot both inject and the small turns after the first
   // nudge stay quiet until a fold-sized growth arrives.
-  list.push(['first firing needs a measured prompt, not an occupancy line', fired.length >= 1 && fired[0] <= 3, `fired on ${fired.join(',') || 'none'}`])
+  // P2 (2026-12-15): a ready gate with an EMPTY range table no longer injects, so the
+  // first firing now waits for a foldable range instead of firing on the first billed
+  // request with an empty table. The old `<= 3` bound described that pre-P2 behaviour;
+  // what must still hold is that no nudge precedes a measured prompt (request 1 carries
+  // no bill) and that one eventually arrives. The old `fired.some(i => i >= 6)` row was
+  // dropped: under this scenario it is satisfied by the same single firing as row 1 and
+  // only pins the fixture's request count.
+  // P2 detection (audit 2026-12-15, round 3): the FIRST firing must carry a
+  // NON-EMPTY range table. Without the P2 gate the first billed request fires
+  // with `[No specific ranges …]` (or `Compressible ranges (0, …)`), and the
+  // old `fired[0] >= 2` bound passed for BOTH shapes — measured: rolling P2
+  // back left this scenario green with fired 6 → 2,6.
+  const firstFiring = fired.length > 0 ? result.requests[fired[0] - 1] : undefined
+  // Join EVERY active nudge row: the request that first fires a new nudge can still
+// show an older row beside it, and the non-empty table is the property of the
+// firing, not of whichever row happens to be listed first.
+  const firstFiringText = firstFiring === undefined ? '' : activeNudgeTextsOf(firstFiring).join('\n')
+  // The engine re-renders the kernel's table as `Ranges (N, … latest rewrite point
+  // first)`; accept the kernel header too so the check survives either render path.
+  const firstCarriesRows = /(?:Compressible ranges|Ranges) \([1-9]/.test(firstFiringText)
+  list.push(['first firing needs a measured prompt AND a non-empty table', fired.length >= 1 && fired[0] >= 2 && firstCarriesRows, `fired on ${fired.join(',') || 'none'}; first-firing rows=${firstCarriesRows}`])
   list.push(['small turns do not re-fire the nudge', fired.every((index, i) => i === 0 || index - fired[i - 1] >= 2), `fired=${fired.join(',') || 'none'}`])
-  list.push(['nudge once history is large', fired.some((index) => index >= 6), `fired on ${fired.join(',') || 'none'}`])
   list.push(['nudge not on every request', fired.length < result.requests.length, `fired=${fired.length} of ${result.requests.length}`])
   list.push(...nudgeTableChecks(result))
   return list

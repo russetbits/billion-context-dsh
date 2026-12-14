@@ -133,13 +133,12 @@ test('CL-ST: acp_status names the spans below the per-range floor and points at 
   assert.match(out.text, /`condense` folds the oldest prefix/, 'and the only working move is named')
 })
 
-test('CL-ST2: the nudge verdict is MUTED when the actionable volume is under the floor', async () => {
-  // 2026-12-10: the status line printed the kernel's verdict, which decides with
-  // `maxPending` (a cross-barrier pending sum), while the injection is gated in
-  // `buildNudge` on `actionableFoldVolume`. A live session read
-  // `Nudge: ACTIVE — CHANGE: 117926t` against a 30,370t actionable volume and a 49,152t
-  // floor: the model was told a nudge was coming and none ever arrived. The line must
-  // speak the same quantity the gate does.
+test('CL-ST2: the status verdict and the injection can no longer disagree', async () => {
+  // 2026-12-10: the status line printed the kernel's verdict while the injection was
+  // gated on a different quantity — a live session read `Nudge: ACTIVE — CHANGE: 117926t`
+  // against a 30,370t actionable volume and a 49,152t floor, and no nudge ever arrived.
+  // 2026-12-14 removed the engine-side floor entirely, so the panel now prints exactly the
+  // kernel verdict; this pins that no "muted" middle state can come back.
   const session = createTestSession('status-nudge-muted')
   session.append('turn/start', { turn: 1 })
   const body = 'body ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(40)
@@ -155,9 +154,8 @@ test('CL-ST2: the nudge verdict is MUTED when the actionable volume is under the
       }, { surfaceOp: 'append' })
     }
   }
-  const env: ToolEnvironment = { ...makeEnv(10_000), nudgeMinFoldableTokens: 3000 }
-  const out = await handleStatus(env, {}, execStub(session))
+  const out = await handleStatus(makeEnv(10_000), {}, execStub(session))
   const nudgeLine = out.text.match(/Nudge:[^\n]*/)?.[0] ?? 'NO NUDGE LINE'
-  assert.match(out.text, /Nudge: muted —/, nudgeLine)
-  assert.match(out.text, /under the 3000t floor/, 'and the reason names the floor it could not repay')
+  assert.doesNotMatch(out.text, /Nudge: muted/, nudgeLine)
+  assert.match(out.text, /Nudge: (ACTIVE|idle) —/, nudgeLine)
 })

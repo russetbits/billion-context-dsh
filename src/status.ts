@@ -156,23 +156,12 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
   if (args.scope === undefined) {
     const nudge = turn.nudge
     if (nudge !== undefined) {
-      // The kernel decides with `maxPending`, a CROSS-BARRIER PENDING SUM, while the nudge
-      // is actually gated in `buildNudge` on `actionableFoldVolume`. Printing the kernel
-      // verdict alone reported `Nudge: ACTIVE — CHANGE: 117926t ...` on a surface whose
-      // actionable volume was 30,370t against a 49,152t floor: the model would be told a
-      // nudge is coming and never receive one. Same judgement here, same quantity, so the
-      // status line and the injection agree — so this reads `foldPricingFor(env)`, the exact
-      // price `buildNudge` uses, not the display context limit computed further down.
-      const nudgeFloor = kernelConfigFor(env).nudge.minFoldableTokens
-      const muted = nudge.shouldInject
-        && nudge.breakdown?.emergencyOverride !== 1
-        && nudgeFloor > 0
-        && actionableFoldVolume(session, kernelConfigFor(env).preserveRecentMessages, foldPricingFor(env)).tokens < nudgeFloor
-      const verdict = muted ? 'muted' : nudge.shouldInject ? 'ACTIVE' : 'idle'
-      const note = muted
-        ? `the change gate would fire, but the actionable fold volume is under the ${nudgeFloor}t floor every fold must repay — no nudge is injected, and the emergency band would bypass this floor`
-        : nudge.reason
-      lines.push('', `Nudge: ${verdict} — ${note}`)
+      // Verdict and reason both come straight from the kernel. The engine-side "muted"
+      // hedging existed only because the benefit floor could veto a gate that had already
+      // decided to fire — a status line arguing with the injection it described. That
+      // floor is gone (2026-12-14), so the panel and the model's nudge cannot disagree.
+      const verdict = nudge.shouldInject ? 'ACTIVE' : 'idle'
+      lines.push('', `Nudge: ${verdict} — ${nudge.reason}`)
     }
     // Issue #60 P2: the model's only route to T2/T3 distillation is a LIVE
     // checkpoint seq — but acp_status (kernel buildStatusReport) is blind to

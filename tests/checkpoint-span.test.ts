@@ -64,7 +64,6 @@ function makeEnv(): ToolEnvironment {
     // This file tests the checkpoint-carrier guard; the working-set floor would
     // refuse its small fixtures for an unrelated reason (floor = window × 0.15).
     foldFloorPct: 0,
-    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

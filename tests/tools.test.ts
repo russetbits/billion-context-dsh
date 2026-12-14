@@ -21,7 +21,6 @@ function makeEnv(limit = 128000): ToolEnvironment {
     // Tool-wiring tests build tiny fixtures; the working-set floor is tested in
     // fold-floor.test.ts with a surface sized to clear it.
     foldFloorPct: 0,
-    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

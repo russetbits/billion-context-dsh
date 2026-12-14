@@ -43,7 +43,6 @@ function makeEnv(): ToolEnvironment {
     // small on purpose, so the 15% floor would refuse every fold (see
     // tests/fold-floor.test.ts for the guard itself).
     foldFloorPct: 0,
-    nudgeMinFoldableTokens: 0,
     compressCallIdsToHide: new Set(),
   }
 }

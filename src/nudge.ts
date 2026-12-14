@@ -25,7 +25,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from './state.ts'
 import { allLogMessages, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from './messages.ts'
-import { MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, belowSurfaceFloor, belowSurfaceFloorFor, buildCompressibleSeqRanges, findOpenTurn, summarySeqOfKernelBlock, surfaceCarrierEntries, surfaceSummary, type FoldPricing, type KernelRangeView, type MediaPriceOf, type SeqCompressibleRange } from './region.ts'
+import { MIN_CONDENSE_SPAN_TOKENS, belowSurfaceFloor, belowSurfaceFloorFor, buildCompressibleSeqRanges, findOpenTurn, summarySeqOfKernelBlock, surfaceCarrierEntries, surfaceSummary, type FoldPricing, type KernelRangeView, type MediaPriceOf, type SeqCompressibleRange } from './region.ts'
 import { mediaPriceViaMeter } from './host-tokens.ts'
 import type { HostPressureFacts } from './host-pressure.ts'
 import { displayInflation, costSinceLastCompress, lastRequestUsage, providerUsage, type ProviderUsage } from './usage.ts'
@@ -996,26 +996,15 @@ export function buildNudge(
     unwindRecord()
     return null
   }
-  // THE BENEFIT FLOOR READS WHAT A FOLD CAN ACTUALLY TAKE (2026-12-10, correction of 8d9353d).
-  // The kernel's `maxPending` is a CROSS-BARRIER PENDING SUM: it adds every recommended
-  // range in the log, overlapping and barrier-split ones included. On a live session it
-  // read 235,452t while the surface held 152,032t of truly foldable work and the table
-  // offered 33,351t in six rows — so a 48K floor compared against 235K can never bite, and
-  // the gate was inert on every real session. `actionableFoldVolume` walks the same guards
-  // the tool walks (protected rows, checkpoints, the working-set floor) and reports the
-  // largest single fold that would ACTUALLY be accepted, which is the quantity the floor is
-  // about. The kernel keeps its floor for hosts that only have the kernel view; this check
-  // is the DSH-accurate one and it sits here because the guards are the engine's.
-  if (nudge.breakdown?.emergencyOverride !== 1) {
-    const floorTokens = config.nudge.minFoldableTokens
-    if (floorTokens > 0) {
-      const actionable = actionableFoldVolume(session, config.preserveRecentMessages, foldPricingFor(env))
-      if (actionable.tokens < floorTokens) {
-        unwindRecord()
-        return null
-      }
-    }
-  }
+  // The engine-side benefit floor was REMOVED on 2026-12-14 together with the kernel
+  // one (`minFoldableTokens`). It gated on `actionableFoldVolume` — the largest fold the
+  // current guards would accept — and that number shrinks with every fold, because each
+  // fold leaves a barrier. A long session therefore drove its own foldable volume below
+  // any production-sized floor and silenced the nudge exactly when the host's compaction
+  // line was nearest; the status line even had to explain the silence ("muted — the
+  // change gate would fire, but the actionable fold volume is under the floor"), which is
+  // the gate arguing with itself. The change gate alone now decides cadence, and how much
+  // a fold can reclaim is printed in the range table for the model to judge.
   // Media-bearing spans are invisible to every text estimator, so their price
   // comes from the host meter. Lazily: a media-free session never pays for a
   // measurement (meterMediaPriceResolver only measures on first lookup).

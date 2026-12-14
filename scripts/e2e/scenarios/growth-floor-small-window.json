@@ -1,7 +1,7 @@
 {
   "name": "growth-floor-small-window",
   "persona": "You are a concise coding agent.",
-  "engine": { "modelContextLimit": 96000, "autoCommand": false, "coreOverrides": { "nudge": { "minFoldableTokens": 0 } } },
+  "engine": { "modelContextLimit": 96000, "autoCommand": false },
   "userTurns": [
   { "filler": { "topic": "pruning", "count": 880 } },
   { "filler": { "topic": "ledger", "count": 880 } },

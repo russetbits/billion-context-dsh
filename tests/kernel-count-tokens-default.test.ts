@@ -105,7 +105,6 @@ function probeWith(ports: Record<string, unknown>, label: string): NudgeProbe {
     nudgeMaxContextLimitPct: 0.7,
     nudgeEmergencyThresholdPct: 0.85,
     // 本探针测的是每 range 的计数口径，不是 benefit floor。
-    nudgeMinFoldableTokens: 0,
   })
   const turn = kernel.processTurn({
     messages: allLogMessages(buildCjkSession()),

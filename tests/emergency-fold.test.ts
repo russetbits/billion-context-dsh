@@ -77,7 +77,6 @@ function nudgeBase() {
     // window would clamp the working-set floor to its minimum and starve the
     // range table the emergency example needs.
     foldFloorPct: 0,
-    nudgeMinFoldableTokens: 0,
   }
 }
 

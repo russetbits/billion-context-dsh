@@ -39,9 +39,10 @@ export interface KernelConfigInput {
   readonly hostCompactionCeilingTokens?: number
   /** Nudge window lower bound (usage fraction; validation only — the growth-driven trigger has no percentage floor). Kernel default: 0.45. */
   readonly nudgeChangeFloorPct?: number
-  /** Silence a nudge whose largest pending tier cannot reclaim this many tokens.
-   *  Default 49,152 (kernel `nudge.minFoldableTokens`); 0 disables the floor. */
-  readonly nudgeMinFoldableTokens?: number
+  // `nudgeMinFoldableTokens` was REMOVED on 2026-12-14. It gated the nudge on the
+  // actionable fold volume, which every fold shrinks (barriers), so long sessions
+  // silenced themselves near the host's compaction line. Nothing replaces it: the
+  // range table prints what each fold can reclaim, and the model decides.
   /** Nudge window upper bound — over-limit guarantee line. Kernel default: 0.75. */
   readonly nudgeMaxContextLimitPct?: number
   /** Emergency nudge threshold (bypasses per-turn dedup; capped at 3 injections per user turn — issue #108). Kernel default: 0.95. */
@@ -135,7 +136,6 @@ export function foldPricingFor(input: KernelConfigInput): FoldPricing {
 export function kernelConfigFor(input: KernelConfigInput): Config {
   const nudgePatch: Partial<Config['nudge']> = {}
   if (input.nudgeChangeFloorPct !== undefined) nudgePatch.changeFloorPct = input.nudgeChangeFloorPct
-  if (input.nudgeMinFoldableTokens !== undefined) nudgePatch.minFoldableTokens = input.nudgeMinFoldableTokens
   if (input.nudgeMaxContextLimitPct !== undefined) nudgePatch.maxContextLimitPct = input.nudgeMaxContextLimitPct
   if (input.nudgeEmergencyThresholdPct !== undefined) nudgePatch.emergencyThresholdPct = input.nudgeEmergencyThresholdPct
 
