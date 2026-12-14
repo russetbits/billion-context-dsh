@@ -179,17 +179,18 @@ export function truncateToolResults(
     const callId = toolCallIdOfResultEvent(event) ?? ''
     // Shadow-price claim FIRST (host vocabulary — rule 12), then the 1:1
     // replace. Same order and same protocol as `hideSurfaceSeqs` (src/region.ts).
-    session.append('compaction/prune', {
+    // DSH 0.3.0: `append` takes a list of `[type, data, opts?]` tuples.
+    session.append([['compaction/prune', {
       shadowedRange: { start: seq, end: seq },
       shadowedSeqs: [seq],
       shadowedTokenCount: hostPriceEvent(event),
-    })
+    }]])
     const replacementData = { ...event.data } as Record<string, unknown>
     replacementData.message = { ...message, content: replacement.content }
-    const replacementEvent = session.append('tool/result', replacementData as typeof event.data, {
+    const replacementEvent = session.append([['tool/result', replacementData as typeof event.data, {
       surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
       sourceEventSeqs: [seq],
-    })
+    }]])[0]!
     // A 1:1 replace takes a NEW seq (the slot keeps one node, but the log seq
     // is fresh) — the processed set must remember the LIVE seq, or a later
     // pass would re-truncate the already-pruned node.

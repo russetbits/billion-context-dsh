@@ -19,7 +19,7 @@ import type { Session, SessionEvent, SessionEventMap } from '@deepseek-ai/dsh-se
 // session version. The issue #124 local-mirror workaround is gone (see
 // docs/dsh-porting-verification.md); tests/tool-pairing-host.test.ts guards it.
 import { CompactionId, compactCheckpointSource, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defaultCountTokens } from './kernel/index.ts'
 import {
@@ -627,7 +627,9 @@ export function runCompactionTransaction(
   }
 
   try {
-    seqs.push(session.append('compaction/start', { compactionId, turn }).seq)
+    // DSH 0.3.0: `append` takes a LIST of `[type, data, opts?]` tuples and returns
+    // the committed events. One tuple here, so the single event is `[0]`.
+    seqs.push(session.append([['compaction/start', { compactionId, turn }]])[0]!.seq)
     // The six tier/lineage fields ride in the admitted optional `rawOutput`
     // member (namespaced JSON via encodeAcpBlockLedger), NOT as top-level
     // members: the frozen released-v0 reader rejects any non-admitted member and
@@ -656,7 +658,7 @@ export function runCompactionTransaction(
     // the projection net in src/messages.ts, so what the model sees and what the
     // recall's block header reads back are the same bytes.
     const framedSummary = prefixSummaryBlocks(input.summary)
-    seqs.push(session.append('compaction/summary', {
+    seqs.push(session.append([['compaction/summary', {
       compactionId,
       summary: framedSummary,
       shadowedRange: { start: input.start, end: input.end },
@@ -665,7 +667,7 @@ export function runCompactionTransaction(
       provider: input.provider,
       model: input.model,
       rawOutput: encodeAcpBlockLedger(ledgerPayload),
-    } as CompactionSummaryData).seq)
+    } as CompactionSummaryData]])[0]!.seq)
 
     // The checkpoint node carries the SAME framed blocks as the compaction/summary
     // event (see above); projection-time framing in messages.ts stays as an
@@ -681,12 +683,12 @@ export function runCompactionTransaction(
     // the pre-0.1.5 { op, start, end } dialect with "invalid replace surfaceOp"
     // (issue #136). Both validators force exactly-three-keys, so a single
     // dialect is the only option — hence the peer floor at 0.1.5-alpha.1.
-    seqs.push(session.append('user/message', message, {
+    seqs.push(session.append([['user/message', message, {
       surfaceOp: { op: 'replace', startSeq: input.start as SurfaceSeq, endSeq: input.end as SurfaceSeq },
       sourceEventSeqs: [...input.shadowedSeqs] as SurfaceSeq[],
-    }).seq)
+    }]])[0]!.seq)
 
-    seqs.push(session.append('compaction/end', { compactionId, turn }).seq)
+    seqs.push(session.append([['compaction/end', { compactionId, turn }]])[0]!.seq)
   } catch (error) {
     // Backstop: if any append AFTER compaction/start throws (the host rejects
     // the surfaceOp replace for a reason we did not pre-validate, the summary
@@ -696,7 +698,7 @@ export function runCompactionTransaction(
     // surfaced as an orphan ledger block, which is preferable to a hard
     // permanent block.
     try {
-      session.append('compaction/end', { compactionId, turn })
+      session.append([['compaction/end', { compactionId, turn }]])
     } catch (compensateError) {
       // The durable log may now hold a dangling compaction/start; the next
       // assertNoActiveCompaction call heals it. Never mask the original error.
@@ -1739,13 +1741,13 @@ export function hideSurfaceSeqs(
     // NEVER defaultCountTokens — that overdraws the meter on CJK (#54).
     if (event !== undefined) shadowedTokenCount += priceEvent(event)
   }
-  session.append('compaction/prune', {
+  session.append([['compaction/prune', {
     shadowedRange: { start: start as SurfaceSeq, end: end as SurfaceSeq },
     shadowedSeqs: [...seqs] as SurfaceSeq[],
     shadowedTokenCount,
-  })
+  }]])
   const body = text !== undefined && text.trim().length > 0 ? text : PRUNE_NOTE
-  session.append('user/message', createUserMessage({
+  session.append([['user/message', createUserMessage({
     content: [{ type: 'text', text: body }],
     // V4 producer kind (issue #163): DSH ≥0.1.7's V4 admission rejects the
     // legacy wrapper `{ kind: 'plugin', plugin: … }`; `plugin:<name>` is what
@@ -1754,7 +1756,7 @@ export function hideSurfaceSeqs(
   }), {
     surfaceOp: { op: 'replace', startSeq: start as SurfaceSeq, endSeq: end as SurfaceSeq },
     sourceEventSeqs: [...seqs] as SurfaceSeq[],
-  })
+  }]])
 }
 
 /**

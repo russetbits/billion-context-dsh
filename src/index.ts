@@ -39,7 +39,7 @@ import {
 import { createCore, setDocCacheCap, type CompressionCore } from './kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionSeq, type Session } from '@deepseek-ai/dsh-session'
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import { applyNativeCompactionLanguage, NATIVE_COMPACTION_INSTRUCTION_ZH } from './native-compact.ts'
 import { DEFAULT_SESSION_CACHE_LIMIT, LruMap } from './lru.ts'

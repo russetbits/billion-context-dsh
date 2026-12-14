@@ -29,8 +29,16 @@
  * content is in the language the task is being conducted in.
  */
 
-/** The stable marker of the host's compaction instruction (its opening sentence). */
-export const NATIVE_COMPACTION_MARKER = 'You are now acting as a compaction engine'
+/**
+ * The stable marker of the host's compaction instruction (its opening sentence).
+ *
+ * Host 0.3.0 reworded it: the 0.2.x line opened with `You are now acting as a compaction
+ * engine`, 0.3.0 opens with `You are performing a CONTEXT CHECKPOINT COMPACTION`. One
+ * build serves one host line, so this constant tracks the 0.3.0 spelling only — NC-1 and
+ * HC-3 go red when the host rewords it again, which is the only way this rewrite can
+ * break silently (a missed marker leaves `nativeCompactLanguage` mounted and inert).
+ */
+export const NATIVE_COMPACTION_MARKER = 'You are performing a CONTEXT CHECKPOINT COMPACTION'
 
 /**
  * True when a request's text carries the host's compaction instruction. Matched on
@@ -46,7 +54,7 @@ export function isNativeCompactionInstruction(text: string): boolean {
  * (see the module note); every instruction sentence is Chinese.
  */
 export const NATIVE_COMPACTION_INSTRUCTION_ZH = [
-  '你现在充当这个 AI 编码助手的压缩引擎。把 ABOVE 以上的对话浓缩成一个结构化 checkpoint，让另一个模型在完全不丢失关键上下文的情况下接手这项工作。',
+  '你正在生成一份 CONTEXT CHECKPOINT COMPACTION：为即将接手任务的另一个 LLM 写一份交接摘要。',
   '',
   '严格输出下面这份 Markdown 结构：保留每个小节，保持顺序。用简短的条目（bullet），不要写散文段落。空的小节写 "(none)"，绝不删除小节。',
   '小节标题保持英文原文逐字不变；小节正文一律用中文写，但文件路径、函数名、标识符、报错原文、数值与命令保留英文逐字。',
