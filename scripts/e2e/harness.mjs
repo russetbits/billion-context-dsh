@@ -92,7 +92,11 @@ const runScenario = async (scenario, hooks = {}) => {
   const AcpEngine = (await import(String(ENGINE))).default
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { persona: scenario.persona } })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  // DSH 0.3.0 removed the declarative `config.agents` list (`agents?: never`):
+  // any configured value now fails validation, and Agents are created through
+  // `ctx.agents`. This harness never declared real agents, so an empty config is
+  // the faithful equivalent.
+  await ctx.plugin(AgentLoop, {})
   if (legacyPlugin) {
     await ctx.plugin(LlmDeepSeek, { models: [{ id: 'deepseek-v4-flash', contextWindow: scenario.engine.modelContextLimit }] })
   } else {

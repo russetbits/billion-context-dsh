@@ -17,11 +17,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, splitAroundProtected, type ToolEnvironment } from '../src/tools.ts'
 import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 const SUMMARY = '## Task\nRotate the auth token store and prove the split keeps the live turn on the surface.\n'
   + '## Now\nAsserting the cut-around semantics; done when every protected row is still visible.\n'
@@ -89,7 +89,7 @@ function big(label: string, seed: number): string {
  * MIDDLE of a span rather than a tail.
  */
 function middleFixture(id: string): { session: Session; seqs: { q0: number; a0: number; q1: number; last: number } } {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   // Surface seqs are NOT array indices (a `turn/start` event consumes a seq without
   // landing on the surface), so every anchor is read back from the surface tail.
   const tail = (): number => session.surface.nodes[session.surface.nodes.length - 1]!
@@ -187,7 +187,7 @@ test('split ③: a span that IS the protected row is still refused, and says so'
 // ---------------------------------------------------------------- ④
 test('split ④: with no protected row inside, the result is byte-identical to before', async () => {
   const env = makeEnv()
-  const session = Session.create('split-clean')
+  const session = createTestSession('split-clean')
   const tail = (): number => session.surface.nodes[session.surface.nodes.length - 1]!
   appendTurn(session, 1)
   appendUser(session, big('q0', 1))

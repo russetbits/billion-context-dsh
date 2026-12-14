@@ -26,13 +26,13 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { allLogMessages } from '../src/messages.ts'
 import { computeProtectedRefs } from '../src/kernel/recommend.ts'
 import { assignRefs, createInitialState, defaultConfig, defaultCountTokens } from '../src/kernel/index.ts'
 import { NEVER_PRESERVE_RECENT_TOOLS, isNeverPreserveRecent } from '../src/kernel/protected.ts'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText } from './helpers.ts'
 
 /** A tool call with a controllable tool name — the shape `recall` really has. */
 function appendNamedToolCall(
@@ -84,7 +84,7 @@ function refStateOf(session: Session) {
 
 /** A session whose tail is: recall call, huge recall result, three short turns. */
 function buildRecallTailSession(dumpTokens: number) {
-  const session = Session.create('recall-zone')
+  const session = createTestSession('recall-zone')
   appendTurn(session, 1)
   appendUser(session, longText('early', 1))
   appendAssistant(session, longText('answer', 1), 1, 1)

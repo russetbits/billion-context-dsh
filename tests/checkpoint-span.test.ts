@@ -31,13 +31,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { allLogMessages, eventsToCoreMessages, isCheckpointNode } from '../src/messages.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { blockRegistry, blockRefForSummarySeq, rebuildBlockLedger, resolveSurfaceRange, shadowedSeqsOf } from '../src/region.ts'
 import { edgeRefForSeq, makeTools, type ToolEnvironment } from '../src/tools.ts'
-import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 /** Two stacked longText copies — one message alone clears the kernel's 5000-char floor. */
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(`${label}b`, seed + 100)
@@ -97,7 +97,7 @@ function tool(env: ToolEnvironment, name: string) {
  * checkpoint later lands, with a second multi-call + empty result pair behind it.
  */
 function crossCheckpointFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, bigText('u1', 1))                        // seq 1 — ref 1
   appendMultiToolCall(session, bigText('a2', 2), ['c1', 'c2']) // seq 2 — refs 2#c1, 2#c2

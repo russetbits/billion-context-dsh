@@ -23,11 +23,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import AcpCompactionEngine, { AcpCompactionEngine as Named } from '../src/index.ts'
 import { rebuildBlockLedger } from '../src/region.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { buildTextSession } from './helpers.ts'
+import { buildTextSession, createTestSession } from './helpers.ts'
 import { ManualCompactionError, type ManualCompactAgentContext } from '@deepseek-ai/dsh-compaction'
 
 /** An idle agent whose `runMaintenance` just runs the task (no turns are active in a test). */
@@ -83,7 +83,7 @@ test('MC-1: compactNow folds the largest eligible span and returns a real result
 test('MC-2: compactNow on an EMPTY surface returns null — the honest "no history"', async () => {
   const engine = new Named(new Context(), { modelContextLimit: 100000 })
   // A session with only an open turn marker: no foldable surface at all.
-  const session = Session.create('mc2-empty')
+  const session = createTestSession('mc2-empty')
   const result = await engine.compactNow(fakeIdleAgent(session), new AbortController().signal)
   assert.equal(result, null, 'nothing eligible — null now means what the command copy says')
   assert.equal(compactionSummaryCount(session), 0, 'nothing was written')

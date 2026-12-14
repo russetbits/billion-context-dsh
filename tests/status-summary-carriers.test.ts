@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { buildStatusReport, defaultCountTokens } from '../src/kernel/index.ts'
 import { AcpStateStore } from '../src/state.ts'
+import { createTestSession } from './helpers.ts'
 
 /**
  * The host can fold a block's OWN summary node away while state still marks the block `active`.
@@ -42,7 +43,7 @@ function summariesFigure(report: string): number {
 }
 
 test('K-REPORT-1: visibleSummaryIds drops a block whose carrier left the request', () => {
-  const session = Session.create('summary-carriers')
+  const session = createTestSession('summary-carriers')
   const state = stateWithTwoBlocks(session)
 
   // No option = the host makes no distinction (an in-memory host really has none): every active

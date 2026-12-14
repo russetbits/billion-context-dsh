@@ -24,7 +24,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, defaultCountTokens, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { allLogMessages } from '../src/messages.ts'
@@ -35,7 +35,7 @@ import {
   type CondensePick,
   type ToolEnvironment,
 } from '../src/tools.ts'
-import { appendAssistant, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 const NOTE = '## Task\nPin the fold-cost reporting contract.\n'
   + '## Now\nAssert the reported re-prefill equals the pre-fold election price; done when both branches match.\n'
@@ -103,7 +103,7 @@ async function foldOneGap(session: Session, env: ToolEnvironment, index: number)
 /** A fragmented surface: `blocks` carriers each reset by a protected-window pad,
  *  then a long protected tail — the fixture that elects the multi-span distill. */
 async function fragmentedFixture(id: string, blocks: number): Promise<Session> {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   const env = makeEnv()
   appendUser(session, 'kickoff turn')
   for (let index = 0; index < blocks; index += 1) await foldOneGap(session, env, index)
@@ -116,7 +116,7 @@ async function fragmentedFixture(id: string, blocks: number): Promise<Session> {
 
 /** One big foldable gap above the minimum, behind an expensive protected tail. */
 function batchFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendUser(session, prose('ledger', 60000))
   for (let index = 0; index < 5; index += 1) {
     if (index % 2 === 0) appendUser(session, prose('tail' + index, 40000))
@@ -192,7 +192,7 @@ test('FC-6: a plain fold crossing shadowed holes prices from the REWRITE POINT, 
   // rows on BOTH sides, so the elected plain run starts BEFORE the carrier and
   // ends after it — the folded bytes are not contiguous, and the end-suffix form
   // drops the carrier's neighbours between the rewrite point and the range end.
-  const session = Session.create('foldcost-holey')
+  const session = createTestSession('foldcost-holey')
   appendUser(session, prose('kickoff', 3000))
   appendAssistant(session, prose('early', 40000))
   await foldOneGap(session, env, 0) // carrier + pads → checkpoint in the middle

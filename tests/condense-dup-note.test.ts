@@ -9,12 +9,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { duplicateCondenseNoteVerdict } from '../src/condense-apply.ts'
 import { rebuildBlockLedger, shadowedSeqsOf, runCompactionTransaction } from '../src/region.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 const NOTE = [
   '## Task', 'Fix the duplicate-note defect on the condense path.',
@@ -47,7 +47,7 @@ function execStub(session: Session, callId: string): never {
 
 /** Volume for condense elections: several long work pairs plus a protected-style tail. */
 function fixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let i = 0; i < 12; i += 1) {
     appendUser(session, longText('bulk' + i, i))
@@ -84,7 +84,7 @@ function seedBlock(session: Session, start: number, end: number, note: string) {
 }
 
 test('an identical note on an intersecting, non-absorbing span is refused', () => {
-  const session = Session.create('dup-verdict-refuse')
+  const session = createTestSession('dup-verdict-refuse')
   appendTurn(session, 1)
   for (let i = 0; i < 6; i += 1) {
     appendUser(session, longText('u' + i, i))
@@ -101,7 +101,7 @@ test('an identical note on an intersecting, non-absorbing span is refused', () =
 })
 
 test('a whitespace-equal note is refused too', () => {
-  const session = Session.create('dup-verdict-ws')
+  const session = createTestSession('dup-verdict-ws')
   appendTurn(session, 1)
   for (let i = 0; i < 6; i += 1) {
     appendUser(session, longText('u' + i, i))
@@ -114,7 +114,7 @@ test('a whitespace-equal note is refused too', () => {
 })
 
 test('a span that ABSORBS the recent checkpoint is exempt (distill rhythm)', () => {
-  const session = Session.create('dup-verdict-absorb')
+  const session = createTestSession('dup-verdict-absorb')
   appendTurn(session, 1)
   for (let i = 0; i < 6; i += 1) {
     appendUser(session, longText('u' + i, i))
@@ -127,7 +127,7 @@ test('a span that ABSORBS the recent checkpoint is exempt (distill rhythm)', () 
 })
 
 test('a DISJOINT span is exempt (same-note distills across one prefix)', () => {
-  const session = Session.create('dup-verdict-disjoint')
+  const session = createTestSession('dup-verdict-disjoint')
   appendTurn(session, 1)
   for (let i = 0; i < 8; i += 1) {
     appendUser(session, longText('u' + i, i))
@@ -139,7 +139,7 @@ test('a DISJOINT span is exempt (same-note distills across one prefix)', () => {
 })
 
 test('a genuinely DIFFERENT note on the same span is not refused', () => {
-  const session = Session.create('dup-verdict-diff')
+  const session = createTestSession('dup-verdict-diff')
   appendTurn(session, 1)
   for (let i = 0; i < 6; i += 1) {
     appendUser(session, longText('u' + i, i))
@@ -152,7 +152,7 @@ test('a genuinely DIFFERENT note on the same span is not refused', () => {
 })
 
 test('a session with no landed block has no verdict', () => {
-  const session = Session.create('dup-verdict-empty')
+  const session = createTestSession('dup-verdict-empty')
   appendTurn(session, 1)
   for (let i = 0; i < 3; i += 1) {
     appendUser(session, longText('u' + i, i))

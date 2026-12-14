@@ -49,7 +49,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, type SessionHeader } from '@deepseek-ai/dsh-session'
+import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
 import { CompactionId, compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { AcpStateStore } from '../src/state.ts'
 import {
@@ -62,7 +62,7 @@ import { blockRefForSummarySeq, checkpointSourceFor, expandShadowedSeqs, rebuild
 import { encodeAcpBlockLedger } from '../src/block-ledger.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { eventAtOf } from '../src/session-events.ts'
-import { appendAssistant, appendTurn, appendUser, buildTextSession, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, buildTextSession, createTestSession, longText, testCore } from './helpers.ts'
 import { randomUUID } from 'node:crypto'
 
 const NEW_SHAPE_ID = 'id-new-shape-0001'
@@ -140,7 +140,7 @@ function appendManualTransaction(session: Session, opts: ManualTransactionOption
  *   seq 14: user q3 (plain — the last real user turn)
  */
 function mixedShapeFixture(name: string, firstShape: 'new' | 'old'): Session {
-  const session = Session.create(name)
+  const session = createTestSession(name)
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   appendAssistant(session, longText('a1', 1), 1, 1)
@@ -294,7 +294,7 @@ test('#168: decompressing a tier-2 block recurses through a new-shape parent che
   // originals MUST recurse through the parent checkpoint into the original
   // seqs; before the fix the recursion failed to recognize the new-shape
   // parent and reported the checkpoint node itself as the "original".
-  const session = Session.create('ckpt-tier2-recursion')
+  const session = createTestSession('ckpt-tier2-recursion')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 0))                    // seq 1
   appendAssistant(session, longText('a2', 1), 1, 1)         // seq 2
@@ -346,7 +346,7 @@ test('#168: decompressing a tier-2 block recurses through a new-shape parent che
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('#181: checkpointSourceFor keeps the wrapper verbatim on a v3 session', () => {
-  const session = Session.create('ckpt-v4-normalize-v3')
+  const session = createTestSession('ckpt-v4-normalize-v3')
   const compactionId = CompactionId(randomUUID())
   assert.deepEqual(
     checkpointSourceFor(session, compactionId),

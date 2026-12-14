@@ -28,7 +28,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, defaultCountTokens, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -49,7 +49,7 @@ import { buildCompressibleSeqRanges } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
 import { hostMediaStructuralPrice, mediaPriceViaMeter } from '../src/host-tokens.ts'
 import { DEFAULT_RESOLVED } from '../src/prompts.ts'
-import { appendAssistant, appendToolCall, appendTurn, appendUser, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendTurn, appendUser, buildTextSession, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const IMAGE_BLOCK = {
   type: 'image',
@@ -89,7 +89,7 @@ function appendImageUser(session: Session): void {
  * the tool-result pair at the middle, which carries one image.
  */
 function buildMediaSession(id: string, result: 'image' | 'mixed' = 'image'): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let index = 0; index < 14; index += 1) {
     if (index === 4) {
@@ -187,7 +187,7 @@ test('#117: extractText renders a placeholder for image/file blocks, at any nest
 })
 
 test('#117: attachmentsOfEvent counts images/files where extractEventText looks', () => {
-  const session = Session.create('media-count')
+  const session = createTestSession('media-count')
   appendTurn(session, 1)
   appendUser(session, longText('question', 1))
   appendImageUser(session)
@@ -208,7 +208,7 @@ test('#117: attachmentsOfEvent counts images/files where extractEventText looks'
 })
 
 test('#117: an image-only user message now has a ref and a plain-ref boundary', () => {
-  const session = Session.create('media-projection')
+  const session = createTestSession('media-projection')
   appendTurn(session, 1)
   appendUser(session, longText('question', 1))
   appendImageUser(session)
@@ -288,7 +288,7 @@ test('#117: the range table prices media spans and marks them; text-only session
 })
 
 test('#117: mediaPriceViaMeter reads the routed surcharge and degrades on every broken meter', () => {
-  const session = Session.create('media-meter')
+  const session = createTestSession('media-meter')
   appendTurn(session, 1)
   appendUser(session, longText('question', 1))
   const ctx = {
@@ -333,7 +333,7 @@ test('#117: mediaPriceViaMeter reads the routed surcharge and degrades on every 
 })
 
 test('#117: acp_status explains the two calibers only when media is on the surface', async () => {
-  const withMedia = Session.create('media-status')
+  const withMedia = createTestSession('media-status')
   appendTurn(withMedia, 1)
   appendUser(withMedia, longText('look at this', 1))
   appendImageUser(withMedia)
@@ -352,7 +352,7 @@ test('#117: acp_status explains the two calibers only when media is on the surfa
 })
 
 test('#117: an image-only last user turn is visible, protected and never offered', () => {
-  const session = Session.create('media-last-user')
+  const session = createTestSession('media-last-user')
   appendTurn(session, 1)
   for (let index = 0; index < 8; index += 1) {
     if (index % 2 === 0) appendUser(session, longText('q', index))

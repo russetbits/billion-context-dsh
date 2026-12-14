@@ -4,14 +4,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { createCore, indexToRef, type CompressionCore } from '../src/kernel/index.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { edgeRefForSeq, makeTools, mnRefIndex, type ToolEnvironment } from '../src/tools.ts'
 import { blockRegistry, rebuildBlockLedger, sliceDecompressPage, DEFAULT_DECOMPRESS_PAGE, DEFAULT_DECOMPRESS_PAGE_CHARS } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
 import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
-import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolCall, appendToolResult, appendTurn, appendUser, buildShortTextSession, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolCall, appendToolResult, appendTurn, appendUser, buildShortTextSession, buildTextSession, createTestSession, longText, stateContext, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
   return {
@@ -38,12 +38,12 @@ function recordingCore(modelContextLimits: number[]): CompressionCore {
 }
 
 /** Minimal agent handle: the tools only read session/options. */
-function fakeExec(session: Parameters<typeof buildTextSession>[0] extends never ? never : import('@deepseek-ai/dsh-session').Session, overrides: Partial<ToolRunContext> = {}): ToolRunContext {
+function fakeExec(session: Parameters<typeof buildTextSession>[0] extends never ? never : import('@deepseek-ai/dsh-session').Session, overrides: Partial<ToolRunContext> = {}, ctx: Context = new Context()): ToolRunContext {
   const agent = {
     id: session.id,
     session,
     options: { provider: 'test-provider', model: 'test-model' },
-    ctx: new Context(),
+    ctx,
   } as unknown as Agent
   return {
     callId: 'call-acp',
@@ -130,7 +130,10 @@ test('M3: compress stamps the summary with the LIVE route, not stale agent.optio
   // Reading provenance from agent.options mislabels the summary — the same
   // stale read the window cap had, which this PR fixes for the window only.
   const env = makeEnv()
-  const session = buildTextSession(12)
+  // A hosted ctx: `requestContext()` reads REGISTERED Session state on 0.3.0,
+  // so the detached fixture needs the real `sessionData` service behind it.
+  const ctx = await stateContext()
+  const session = buildTextSession(12, 'test-session', ctx)
   session.append('request/context', { provider: 'live-provider', model: 'live-model' })
   const compress = toolOf(env, 'compress')
   await compress.execute({
@@ -139,7 +142,7 @@ test('M3: compress stamps the summary with the LIVE route, not stale agent.optio
       endSeq: 5,
       summary: 'Authentication system: JWT access tokens with 15 minute expiry, refresh tokens in Redis with 30 day TTL, login flow in src/auth/login.ts with sliding-window rate limiting at 10 requests per minute per IP address.',
     }],
-  } as never, fakeExec(session))
+  } as never, fakeExec(session, {}, ctx))
 
   const summaryEvent = session.snapshotEvents().find((event) => event.type === 'compaction/summary')
   assert.ok(summaryEvent, 'compaction/summary landed')
@@ -635,7 +638,7 @@ test('M3: acp_status attributes tool results to their real tool name (toolName b
   // output must be counted under "bash", not an empty-name bucket — which
   // previously made Top tools render ` (62%)` and the kernel Tip `tool:""`.
   const env = makeEnv()
-  const session = Session.create('test-session')
+  const session = createTestSession('test-session')
   appendTurn(session, 1)
   appendUser(session, 'list the workspace')
   appendToolCall(session, 'calling bash', 'call_1', 1, 1)
@@ -789,7 +792,7 @@ test('M3: acp_status drilldown survives multi-tool-call nodes (seq#callId ids)',
   // Multi-call assistant nodes project to id `seq#callId` (messages.ts:147);
   // drilldown refs are still assigned and rendered per call.
   const env = makeEnv()
-  const session = Session.create('test-session')
+  const session = createTestSession('test-session')
   appendTurn(session, 1)
   appendUser(session, 'run two tools')
   appendMultiToolCall(session, 'run two tools', ['call_a', 'call_b'], 1, 1)
@@ -1035,7 +1038,7 @@ test('M3: an empty array content is benign — zero blocks, no error', async () 
 
 /** A session whose second node is a multi-tool-call assistant message. */
 function buildMultiCallSession(): Session {
-  const session = Session.create('multi')
+  const session = createTestSession('multi')
   appendTurn(session, 1)
   appendUser(session, longText('msg', 0))                     // seq 1
   appendMultiToolCall(session, 'plan', ['c1', 'c2'], 1, 1)   // seq 2 (2 calls: no bare ref)
@@ -1076,7 +1079,7 @@ test('M3: compress maps a lone multi-tool-call boundary onto its own round (issu
 
 test('M3: edgeRefForSeq falls back through sub-ids and the live surface (issue #155)', () => {
   // Fixture A: [1 user, 2 multi-call(a,b), 3 EMPTY result(a), 4 text result(b)]
-  const sessionA = Session.create('edgerefs-a')
+  const sessionA = createTestSession('edgerefs-a')
   appendTurn(sessionA, 1)
   appendUser(sessionA, longText('q', 0))                      // seq 1
   appendMultiToolCall(sessionA, 'plan', ['a', 'b'], 1, 1)     // seq 2
@@ -1101,7 +1104,7 @@ test('M3: edgeRefForSeq falls back through sub-ids and the live surface (issue #
   assert.equal(edgeRefForSeq(sessionA, byRawA, 3, 'end', 2), 'm00003')
 
   // Fixture B: two ADJACENT empty results — a span with no messages at all.
-  const sessionB = Session.create('edgerefs-b')
+  const sessionB = createTestSession('edgerefs-b')
   appendTurn(sessionB, 1)
   appendUser(sessionB, longText('q', 0))                      // seq 1
   appendMultiToolCall(sessionB, 'plan', ['a', 'b'], 1, 1)     // seq 2
@@ -1125,7 +1128,7 @@ test('M3: compressing an all-empty round folds only the multi-call subs (issue #
   // content folded into the block); the end edge must fall back onto the round's
   // own last sub-id instead, so only the two sub-messages are consumed.
   const env = makeEnv()
-  const session = Session.create('allempty')
+  const session = createTestSession('allempty')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))                      // seq 1 (must survive)
   // Multi-call round whose RESULTS are empty — the span's volume comes from
@@ -1556,7 +1559,7 @@ test('M3: sliceDecompressPage caps the limit, guards bad input, and stops at the
 
 test('M3: decompress keeps every tool-heavy page under the host pruner threshold (issue #112)', async () => {
   const env = makeEnv()
-  const session = Session.create('tool-heavy')
+  const session = createTestSession('tool-heavy')
   appendTurn(session, 1)
   appendUser(session, longText('request', 0))
   for (let i = 0; i < 6; i += 1) {

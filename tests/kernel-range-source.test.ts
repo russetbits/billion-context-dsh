@@ -20,14 +20,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { buildCompressibleSeqRanges, runCompactionTransaction, shadowedSeqsOf, type KernelRangeView } from '../src/region.ts'
 import { allLogMessages, isRealUserTurn } from '../src/messages.ts'
 import { eventAtOf } from '../src/session-events.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { AcpStateStore } from '../src/state.ts'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 interface KernelProbe {
   readonly view: KernelRangeView
@@ -82,7 +82,7 @@ function appendWorkTurn(session: Session, turn: number): void {
 }
 
 function denseSession(turns: number): Session {
-  const session = Session.create('kernel-range-source')
+  const session = createTestSession('kernel-range-source')
   for (let turn = 1; turn <= turns; turn += 1) appendWorkTurn(session, turn)
   return session
 }
@@ -234,7 +234,7 @@ test('kernel range source: host guards still apply on top of the kernel geometry
   // the barrier keeps them out of the table — and folding one still buys
   // nothing, because the host re-injects the current copy the moment a row
   // disappears (issue #71).
-  const session = Session.create('kernel-range-guards')
+  const session = createTestSession('kernel-range-guards')
   appendWorkTurn(session, 1)
   appendTurn(session, 2)
   appendUser(session, longText('q2', 5))
@@ -280,7 +280,7 @@ function appendCjkWorkTurn(session: Session, turn: number, charsPerMessage: numb
 }
 
 function cjkDenseSession(turns: number, charsPerMessage: number): Session {
-  const session = Session.create('kernel-range-source-cjk')
+  const session = createTestSession('kernel-range-source-cjk')
   for (let turn = 1; turn <= turns; turn += 1) appendCjkWorkTurn(session, turn, charsPerMessage)
   return session
 }

@@ -14,17 +14,17 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import {
   toolPairingBalancedAfter as hostAfter,
   toolPairingBalancedBefore as hostBefore,
 } from '@deepseek-ai/dsh-compaction'
 import { resolveSurfaceRange } from '../src/region.ts'
-import { appendToolCall, appendToolResult, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText } from './helpers.ts'
 
 /** Battle-report fixture: surface [1 user, 2 tool-call, 3 tool/result, 4 user]. */
 function buildPairSession(): Session {
-  const session = Session.create('tool-pair-124')
+  const session = createTestSession('tool-pair-124')
   appendTurn(session, 1)
   appendUser(session, longText('q1', 1))
   appendToolCall(session, 'checking the docs', 'call_1')

@@ -31,7 +31,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -46,7 +46,7 @@ import {
 import { condenseNoteBudget } from '../src/condense-elect.ts'
 import { foldPlanOf } from '../src/nudge.ts'
 import { billedRatioOf } from '../src/usage.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const NOTE = '## Task\nPin the batch merge re-prefill pricing contract.\n'
   + '## Now\nAssert the multi-span batch is priced at the earliest rewrite point; done when BP-1..BP-4 match.\n'
@@ -124,7 +124,7 @@ function appendInstruction(session: Session, digest: string): number {
  * the distinction BP-2 pins.
  */
 function batchFixture(id: string, runChars: number[] = [45000, 30000, 15000]): { session: Session; walls: number[] } {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   const walls: number[] = []
   for (let run = 0; run < runChars.length; run += 1) {
@@ -375,7 +375,7 @@ test('BP-5 (review Major 4): an over-threshold pick SPLITS and the result line r
 
 test('BP-6 (review Major 4): batch 1 CARRYING a carrier re-prices as a distillation with a NON-zero block count', async () => {
   const env = makeEnv()
-  const session = Session.create('batch-split-distill')
+  const session = createTestSession('batch-split-distill')
   appendTurn(session, 1)
   // A carrier folded at the FRONT: when the oversized prefix elects and splits, batch 1 must
   // carry this checkpoint so the re-price takes the distill path — the 877f61cd shape whose

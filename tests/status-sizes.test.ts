@@ -12,12 +12,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { lastRequestInput } from '../src/usage.ts'
-import { longText, testCore } from './helpers.ts'
+import { createTestSession, longText, testCore } from './helpers.ts'
 import { handleStatus } from '../src/status.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
@@ -57,14 +57,14 @@ function request(session: Session, turn: number, text: string, usage: Usage): vo
 }
 
 test('lastRequestInput reads the newest request, not a cumulative sum', () => {
-  const session = Session.create('sizes-last')
+  const session = createTestSession('sizes-last')
   request(session, 1, longText('u1', 1), { inputTokens: 2000, outputTokens: 100, cacheReadTokens: 60000, cacheWriteTokens: 0 })
   request(session, 2, longText('u2', 2), { inputTokens: 3000, outputTokens: 120, cacheReadTokens: 1000, cacheWriteTokens: 0 })
   assert.equal(lastRequestInput(session), 4000, 'the newest request input, not 62000 nor 66000')
 })
 
 test('acp_status shows live, peak, window and room in one row', async () => {
-  const session = Session.create('sizes-status')
+  const session = createTestSession('sizes-status')
   request(session, 1, longText('u1', 1), { inputTokens: 2000, outputTokens: 100, cacheReadTokens: 60000, cacheWriteTokens: 0 })
   request(session, 2, longText('u2', 2), { inputTokens: 3000, outputTokens: 120, cacheReadTokens: 1000, cacheWriteTokens: 0 })
   const definition = makeTools(makeEnv()).find((candidate) => candidate.name === 'acp_status')
@@ -82,7 +82,7 @@ test('acp_status shows live, peak, window and room in one row', async () => {
 // by 196608 while naming raw as the divisor, so the operator read an occupancy no
 // measurement produced. Every percentage in this row divides by the RAW window.
 test('the window row prints ONE denominator: raw window for every percentage', async () => {
-  const session = Session.create('sizes-single-caliber')
+  const session = createTestSession('sizes-single-caliber')
   request(session, 1, longText('u1', 1), { inputTokens: 118563, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 })
   const definition = makeTools({
     ...makeEnv(196608),
@@ -100,7 +100,7 @@ test('the window row prints ONE denominator: raw window for every percentage', a
 })
 
 test('the row degrades quietly when the session has no billed request yet', async () => {
-  const session = Session.create('sizes-empty')
+  const session = createTestSession('sizes-empty')
   session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
   const definition = makeTools(makeEnv()).find((candidate) => candidate.name === 'acp_status')
   const result = await definition.execute({}, execStub(session))
@@ -113,7 +113,7 @@ test('CL-ST: acp_status names the spans below the per-range floor and points at 
   // to say nothing about what was left over — so a fragmented surface read as "nothing to
   // do" while `condense` could still fold the oldest prefix and absorb the small spans into
   // it. The leftover is now counted and the working move is named.
-  const session = Session.create('status-below-floor')
+  const session = createTestSession('status-below-floor')
   session.append('turn/start', { turn: 1 })
   const tiny = 'tiny ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(2)
   for (let i = 0; i < 30; i++) {
@@ -140,7 +140,7 @@ test('CL-ST2: the nudge verdict is MUTED when the actionable volume is under the
   // `Nudge: ACTIVE — CHANGE: 117926t` against a 30,370t actionable volume and a 49,152t
   // floor: the model was told a nudge was coming and none ever arrived. The line must
   // speak the same quantity the gate does.
-  const session = Session.create('status-nudge-muted')
+  const session = createTestSession('status-nudge-muted')
   session.append('turn/start', { turn: 1 })
   const body = 'body ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(40)
   for (let i = 0; i < 24; i++) {

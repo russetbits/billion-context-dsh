@@ -16,13 +16,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import { classifySurfaceEvent, isRealUserTurn } from '../src/messages.ts'
 import { buildCompressibleSeqRanges } from '../src/region.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 
 /** One fake surface event with an arbitrary source payload (unit level). */
 function ev(source: Record<string, unknown> | undefined): never {
@@ -46,7 +46,7 @@ function appendWithSource(session: Session, source: Record<string, unknown>): nu
  * now the 0.1.7 direct-kind shapes).
  */
 function sessionWithTrailingRow(source: Record<string, unknown>): { session: Session; realLastUser: number; trailing: number } {
-  const session = Session.create('v4-direct-kind-tail')
+  const session = createTestSession('v4-direct-kind-tail')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))              // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1)   // seq 2

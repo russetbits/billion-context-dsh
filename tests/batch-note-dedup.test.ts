@@ -17,13 +17,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
 import { readCompactionSummary, blockRegistry } from '../src/region.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 const NOTE = '## Task\nFold the consumed prefix and keep the ledger honest.\n'
   + '## Now\nRe-measure the election; done when every gate is named in the result.\n'
@@ -80,7 +80,7 @@ function withoutFrame(note: string): string {
  *  condense election returns a MULTI-SPAN batch. Head/body big enough that each
  *  run clears MIN_CONDENSE_SPAN_TOKENS on its own (longText ~4 chars/token). */
 function walledFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let index = 1; index <= 4; index += 1) {
     if (index % 2 === 1) appendUser(session, longText('a' + index, index) + longText('a' + index + 'x', index + 50))

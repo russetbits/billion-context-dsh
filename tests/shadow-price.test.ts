@@ -34,13 +34,12 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Context } from '@deepseek-ai/cordis'
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
-import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import type { Context } from '@deepseek-ai/cordis'
+import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
-import { testCore } from './helpers.ts'
+import { createTestSession, hostedContext, testCore } from './helpers.ts'
 import { createCore, defaultCountTokens, type CompressionCore } from '../src/kernel/index.ts'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -62,8 +61,8 @@ function cjkText(label: string, chars: number): string {
 }
 
 /** A CJK-heavy session with real step/start events (the meter's measure() throws on step-less logs). */
-function buildCjkPairSession(pairs: number): Session {
-  const session = Session.create('cjk-session')
+function buildCjkPairSession(pairs: number, ctx?: Context): Session {
+  const session = createTestSession('cjk-session', ctx)
   session.append('turn/start', { turn: 1 })
   for (let index = 0; index < pairs; index += 1) {
     const step = index + 1
@@ -88,16 +87,14 @@ function buildCjkPairSession(pairs: number): Session {
 
 /** Host machinery: real TokenMeter + SessionProjectionRegistry (breakdown projection included). */
 async function makeHosted(): Promise<{ ctx: Context; meter: TokenMeter; env: ToolEnvironment }> {
-  const ctx = new Context()
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(TokenMeter)
+  const { ctx, meter } = await hostedContext()
   const env: ToolEnvironment = {
     kernel: testCore() as CompressionCore,
     store: new AcpStateStore(),
     modelContextLimit: 128000,
     compressCallIdsToHide: new Set(),
   }
-  return { ctx, meter: ctx.get('tokenMeter') as TokenMeter, env }
+  return { ctx, meter, env }
 }
 
 function fakeExec(session: Session, ctx: Context | { get(name: string): unknown }, callId = 'call-acp'): ToolRunContext {
@@ -170,7 +167,7 @@ function routedMeterStub(imageSeqs: ReadonlySet<number>, visualTokens: number): 
 
 test('L3: compress tool claims the HOST price — host projection stays non-negative (issue #54)', async () => {
   const { ctx, meter, env } = await makeHosted()
-  const session = buildCjkPairSession(4)
+  const session = buildCjkPairSession(4, ctx)
   // surface nodes: 2,3 (pair 0), 6,7 (pair 1), 10,11, 14,15
   const shadowed = [2, 3, 6, 7]
   const preTotal = meter.measure(session).surfaceTokens
@@ -180,10 +177,6 @@ test('L3: compress tool claims the HOST price — host projection stays non-nega
 
   const compress = makeTools(env).find((definition) => definition.name === 'compress')
   assert.ok(compress)
-  // handleCompress snapshots the registry (resolveTokenCount) BEFORE the
-  // transaction, so the projection cell is already folded to the pre-transaction
-  // log — drive ONLY the transaction events appended after this point.
-  const beforeEvents = session.snapshotEvents().length
   const result = await compress.execute({
     content: [{
       startSeq: 2,
@@ -210,20 +203,17 @@ test('L3: compress tool claims the HOST price — host projection stays non-nega
 
   // 3. The REAL host projection (the fold that threw in production) stays
   //    non-negative and agrees with the meter — both price the same surface.
-  //    The registry is event-driven (ctx.on('session/event')) and detached
-  //    test sessions never emit, so drive the post-transaction events once.
-  const registry = ctx.sessionProjections
-  for (let index = beforeEvents; index < session.snapshotEvents().length; index += 1) {
-    registry.drive(session, session.snapshotEvents()[index]!)
-  }
-  const snap = registry.snapshot(session)
+  //    DSH 0.3.0 serves the projection from the `sessionData` state cells and
+  //    folds a missing cell lazily over the in-memory log, so a detached test
+  //    Session that never emits `session/event` still reads the full log here.
+  const snap = ctx.sessionProjections.getProjections(session)
   const messageTokens = snap.values.contextBreakdown!.messageTokens
   assert.ok(messageTokens >= 0, `host projection non-negative, got ${messageTokens}`)
   assert.equal(messageTokens, meter.measure(session).surfaceTokens, 'projection and meter agree when the claim is host-priced')
 })
 
 test('L3: prune (orphan cleanup) claims the HOST price too', async () => {
-  const session = Session.create('orphan')
+  const session = createTestSession('orphan')
   session.append('turn/start', { turn: 1 })
   // Orphan tool/result — no matching assistant tool-call. CJK content so the
   // old defaultCountTokens pricing would visibly overclaim.
@@ -256,7 +246,7 @@ test('L3: prune (orphan cleanup) claims the HOST price too', async () => {
 
 test('L3: /acp-prune compress uses RESOLVED edges and prices the host vocabulary (raw-vs-resolved fix)', async () => {
   const { ctx, meter, env } = await makeHosted()
-  const session = Session.create('acp-range')
+  const session = createTestSession('acp-range', ctx)
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append('user/message', createUserMessage({
@@ -347,7 +337,7 @@ test('L3: the fallback claim IS the host estimator (numbers pinned on the publis
 })
 
 test('L3: hostPriceEvent projects non-surface events to 0 and empty assistant messages to 0', () => {
-  const session = Session.create('projection')
+  const session = createTestSession('projection')
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append('user/message', createUserMessage({
@@ -373,7 +363,7 @@ test('L3: hostPriceEvent projects non-surface events to 0 and empty assistant me
 
 test('L3: image-route meters price the claim in heuristicTokens — a node.tokens claim folds the projection negative (issue #103)', async () => {
   const { ctx, meter, env } = await makeHosted()
-  const session = Session.create('image-route')
+  const session = createTestSession('image-route', ctx)
   session.append('turn/start', { turn: 1 })
   // Pair 0 — the image turn (the range to compress): a real-shape image block
   // (attachment ref — the fallback and the host ledger both price it via the
@@ -471,11 +461,8 @@ test('L3: image-route meters price the claim in heuristicTokens — a node.token
 
   // 3. The REAL host projection (the fold that threw in production) accepts
   //    the heuristic claim: non-negative and in exact agreement with the meter.
-  const registry = ctx.sessionProjections
-  for (let index = beforeEvents; index < session.snapshotEvents().length; index += 1) {
-    registry.drive(session, session.snapshotEvents()[index]!)
-  }
-  const snap = registry.snapshot(session)
+  //    The 0.3.0 read folds the state cell lazily over the in-memory log.
+  const snap = ctx.sessionProjections.getProjections(session)
   const messageTokens = snap.values.contextBreakdown!.messageTokens
   assert.ok(messageTokens >= 0, `host projection non-negative, got ${messageTokens}`)
   assert.equal(messageTokens, postTotal, 'projection and meter agree when the claim is heuristic-priced')
@@ -529,8 +516,8 @@ function appendToolCallRow(session: Session, toolArguments: unknown): SessionEve
 
 test('L3: a tool-call row logged with parsed arguments still claims a finite host price', () => {
   const args = { code: 'await tools.compress({ content: [] })', description: 'fold the consumed span' }
-  const wire = appendToolCallRow(Session.create('wire-args'), JSON.stringify(args))
-  const parsed = appendToolCallRow(Session.create('parsed-args'), args)
+  const wire = appendToolCallRow(createTestSession('wire-args'), JSON.stringify(args))
+  const parsed = appendToolCallRow(createTestSession('parsed-args'), args)
 
   const price = hostPriceEvent(parsed)
   assert.ok(Number.isFinite(price), `parsed arguments must not poison the claim, got ${price}`)

@@ -30,7 +30,7 @@ import z from '@deepseek-ai/schemastery'
 import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
 import type { SettingsDescriptor, SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import {
   ACP_SETTINGS_NAMESPACE,
   AcpPluginConfigSchema,
@@ -49,7 +49,7 @@ import { kernelConfigFor } from '../src/config.ts'
 import { acpCommand } from '../src/commands.ts'
 import type { ToolEnvironment } from '../src/tools.ts'
 import { DEFAULT_CONTEXT_WINDOW } from '../src/window.ts'
-import { buildTextSession } from './helpers.ts'
+import { buildTextSession, createTestSession } from './helpers.ts'
 
 // ── Legacy installSection seam (dsh-settings ≤0.1.6) ─────────────────────────
 // ≥0.1.7 renamed the service to SettingsForms and removed installSection /
@@ -578,7 +578,7 @@ test('M6: a settings-layer autoModelContextLimit false gates the window projecti
     })
     const agent = {
       id: 'test-session',
-      session: Session.create('test-session'),
+      session: createTestSession('test-session'),
       options: { provider: 'test-provider', model: 'test-model' },
       ctx,
     } as unknown as Agent
@@ -614,7 +614,7 @@ test('M6: a COMPOSITION autoModelContextLimit false gates the window projection'
     })
     const agent = {
       id: 'test-session',
-      session: Session.create('test-session'),
+      session: createTestSession('test-session'),
       options: { provider: 'test-provider', model: 'test-model' },
       ctx,
     } as unknown as Agent

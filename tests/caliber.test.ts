@@ -19,10 +19,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Session } from '@deepseek-ai/dsh-session'
 import { MAX_TOKENIZER_INFLATION, MIN_TOKENIZER_INFLATION, billedRatioOf, billedTokens, caliberLabelOf, displayInflation, recordRequestPair } from '../src/usage.ts'
 import { condenseFloorRefusal, condenseNoCandidateReason } from '../src/condense-note.ts'
 import { MIN_CONDENSE_SPAN_TOKENS } from '../src/region.ts'
+import { createTestSession } from './helpers.ts'
 
 const pick = (tokens: number, kept: number, floor: number, foldCost: number): never => ({
   spans: [{ start: 1, end: 4, endBlock: null, carriers: [], tokens }],
@@ -43,14 +43,14 @@ const pick = (tokens: number, kept: number, floor: number, foldCost: number): ne
 }) as never
 
 test('CL-1: an uncalibrated session prints local-est with ratio 1', () => {
-  const session = Session.create('cl1')
+  const session = createTestSession('cl1')
   assert.equal(billedRatioOf(session), 1)
   assert.equal(caliberLabelOf(session), 'local-est')
   assert.equal(billedTokens(1000, 1), 1000)
 })
 
 test('CL-2: a paired sample labels the printed caliber with its factor', () => {
-  const session = Session.create('cl2')
+  const session = createTestSession('cl2')
   recordRequestPair(session, 20000, 10000)
   assert.equal(billedRatioOf(session), 2)
   assert.equal(caliberLabelOf(session), 'provider-est (x2.00)')
@@ -62,15 +62,15 @@ test('CL-2b: DISPLAY keeps a cheaper-than-estimated provider, the safety gate do
   // for fit checks — correct there, catastrophic here: the range table multiplied a
   // 107.8K local estimate by 1.05 and advertised 110.0K of compressible context
   // inside a 76.0K prompt. Display must never print a part larger than its whole.
-  const session = Session.create('cl2b')
+  const session = createTestSession('cl2b')
   recordRequestPair(session, 6900, 10000)
   assert.equal(billedRatioOf(session), MIN_TOKENIZER_INFLATION, 'the safety gate still refuses to believe the provider is cheaper')
   assert.equal(displayInflation(session), 0.69, 'display reports the measured ratio verbatim')
-  assert.equal(displayInflation(Session.create('cl2b-empty')), undefined, 'no pair → no ratio to report')
+  assert.equal(displayInflation(createTestSession('cl2b-empty')), undefined, 'no pair → no ratio to report')
 })
 
 test('CL-2c: the display ratio is still capped so a degenerate pair cannot inflate rows unbounded', () => {
-  const session = Session.create('cl2c')
+  const session = createTestSession('cl2c')
   recordRequestPair(session, 90000, 1000)
   assert.equal(displayInflation(session), MAX_TOKENIZER_INFLATION)
 })

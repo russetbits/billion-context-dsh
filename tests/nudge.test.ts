@@ -15,8 +15,7 @@ import { rebuildBlockLedger, runCompactionTransaction } from '../src/region.ts'
 import { allLogMessages, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from '../src/messages.ts'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
-import { Session } from '@deepseek-ai/dsh-session'
-import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 import { billPredatesLatestRewrite, calibrateRequestPair, foldAwaitingBill, lastRequestBreakdown, lastRequestUsage, recordFoldOutcome, recordPendingFoldQuote, setCalibrationAnchor } from '../src/usage.ts'
 
 function fakeAgent(session: import('@deepseek-ai/dsh-session').Session): Agent {
@@ -387,7 +386,7 @@ test('M4: resolveTokenCount prefers projectedTokens over surfaceTokens over char
 // after the provider had billed past the point where a fold is worth doing. The billed
 // request header is the only number measured in the provider's own vocabulary, so it wins.
 test('M4b: a billed provider request outranks the host estimator and the meter', () => {
-  const session = Session.create('nudge-provider-anchored')
+  const session = createTestSession('nudge-provider-anchored')
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append('assistant/message', {
@@ -418,7 +417,7 @@ test('M4b: a billed provider request outranks the host estimator and the meter',
 // negative pressure.
 test('M4c: once a bill exists the figure IS the bill — the anchor never bends it', async () => {
   const { calibrateRequestPair } = await import('../src/usage.ts')
-  const session = Session.create('nudge-provider-drift')
+  const session = createTestSession('nudge-provider-drift')
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append('assistant/message', {
@@ -449,7 +448,7 @@ test('M4: nudge contextBreakdown reflects the SURFACE, not the compressed-away h
   // only the LIVE surface tool messages (the surviving pair B), matching what
   // acp_status shows.
   const env: ToolEnvironment = { kernel: testCore() as CompressionCore, store: new AcpStateStore(), modelContextLimit: 128000 }
-  const session = Session.create('breakdown')
+  const session = createTestSession('breakdown')
   appendTurn(session, 1)
   appendToolCall(session, 'plan a', 'c1')          // seq 2
   appendToolResult(session, longText('resA', 0), 'c1') // seq 3
@@ -502,7 +501,7 @@ test('M4: summaries counts the carriers ON THE SURFACE, not state.blocks (218K v
   // of 106K — the breakdown's own sections (253K) exceeded the `total` it was printed next to.
   // Kernel state keeps a block `active` after a later fold folds away that block's OWN
   // carrier; only the log-derived registry notices. So the bucket must read the surface.
-  const session = Session.create('breakdown-carrier')
+  const session = createTestSession('breakdown-carrier')
   appendTurn(session, 1)
   appendToolCall(session, 'task one', 'c1')
   appendToolResult(session, longText('r1', 0), 'c1')
@@ -685,7 +684,7 @@ test('M4/P0-2: range table rows are ordered by rewrite-point cost ascending (= l
   // One DISTINCT scope per wall so every row stays the NEWEST copy of its scope —
   // stale rows are now opt-in foldable and would not split; newest copies remain
   // walls on every path, which is the geometry this ordering test needs.
-  const session = Session.create('range-table-order')
+  const session = createTestSession('range-table-order')
   const wall = (digest: string): void => {
     session.append('user/message', {
       turn: 1, step: 1,
@@ -722,7 +721,7 @@ test('CL-2e: the "exact Nch" column counts the tool-call ARGUMENTS the provider 
   // 20%-48% of a tool-heavy span's projected characters — and tool spans are the
   // rows a model most wants to fold. Counting text only understated exactly the
   // numbers this column calls MEASURED.
-  const session = Session.create('chars-tool-args')
+  const session = createTestSession('chars-tool-args')
   session.append('turn/start', { turn: 1 })
   for (let i = 0; i < 12; i++) appendUser(session, longText('padding' + i, 1))
   const bigArgs = 'y'.repeat(20000)
@@ -754,7 +753,7 @@ test('CL-2d: the range table prices rows by the MEASURED ratio, not the safety f
   //
   // Fixture: the provider billed 0.69x our counter — a Chinese-session ratio. The
   // safety floor lifts it to 1.05; display must print 0.69.
-  const session = Session.create('range-table-display-ratio')
+  const session = createTestSession('range-table-display-ratio')
   session.append('turn/start', { turn: 1 })
   for (let i = 0; i < 12; i++) appendUser(session, longText('big' + i, 1))
   appendToolCall(session, longText('call', 2), 'call-big', 1)
@@ -783,7 +782,7 @@ test('M4: range table drops rows below MIN_CONDENSE_SPAN_TOKENS (never electable
   // half requires folded >= MIN_CONDENSE_SPAN_TOKENS (src/region.ts, ~1143t), so a
   // below-threshold row is pure line noise that can steer the model at a span the
   // tool will refuse. One large span plus one tiny span: only the large one is shown.
-  const session = Session.create('range-table-dead-row')
+  const session = createTestSession('range-table-dead-row')
   session.append('turn/start', { turn: 1 })
   appendUser(session, longText('big', 1))
   appendToolCall(session, longText('call', 2), 'call-big', 1)
@@ -806,7 +805,7 @@ test('M4: a range table whose every row is below MIN_CONDENSE_SPAN_TOKENS lists 
   // All-tiny surface: kernel ranges exist but every one is under the election
   // floor, so the table must collapse to '' — the same early return as a
   // zero-range surface — instead of printing a dead-row list.
-  const session = Session.create('range-table-all-tiny')
+  const session = createTestSession('range-table-all-tiny')
   session.append('turn/start', { turn: 1 })
   const tiny = 'tiny ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(2)
   for (let i = 0; i < 30; i++) {
@@ -1209,7 +1208,7 @@ test('F6-hostcompact: a checkpoint the newest bill postdates does NOT silence a 
 })
 
 test('M4-drift: a fold leaves the bill verbatim until the next bill takes over', () => {
-  const session = Session.create('drift-signed')
+  const session = createTestSession('drift-signed')
   for (let i = 1; i <= 6; i++) {
     appendUser(session, longText(`consumed research pass ${i}`, i))
   }

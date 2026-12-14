@@ -21,10 +21,10 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { buildCompressibleSeqRanges, staleInstructionRowsOf } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { appendTurn, appendUser, appendAssistant, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendTurn, appendUser, appendAssistant, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
 
 /** The exact source shape the host stamps on injected AGENTS.md rows. */
@@ -53,7 +53,7 @@ function sessionEvents(session: Session) {
  * under test are the only walls.
  */
 function buildSession(id: string): { session: Session; staleSeq: number; newestSeq: number } {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   // Each work segment must clear MIN_CONDENSE_SPAN_TOKENS (2572 since 2026-11-27,
   // 900/0.35) to survive the range-table row filter the assertions read.

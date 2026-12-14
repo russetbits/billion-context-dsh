@@ -48,14 +48,21 @@ const hostVersion = (name: string): string | undefined => {
 
 test('HC-1: a cordis waterfall listener can only mutate the payload IN PLACE', async () => {
   // The whole `nativeCompactLanguage` interception is an in-place element swap, because
-  // cordis re-invokes the following listener from the SAME argument slots: 4.0.6 builds
+  // cordis hands every listener the SAME payload reference: 4.0.6 builds
   // `next = () => (cbs.shift() ?? inner)(...args)` on one shared `args` array
-  // (`@deepseek-ai/cordis/lib/index.js:317`), and 4.2.0 does
-  // `Reflect.apply(callback, thisArg, [...args, next])` from the same `args`
-  // (`:933`). Neither hands a listener a slot it can overwrite. Verified here against the
-  // devDependency line; the installed host on the newer cordis is covered by NC-9.
+  // (`@deepseek-ai/cordis/lib/index.js:317`), and 4.2.0's `waterfall()` does
+  // `Reflect.apply(hook.callback, thisArg, [...args, next])` from that same `args`.
+  // Neither hands a listener a slot it can overwrite.
+  //
+  // The FINAL callback is a different contract, and 4.2.0 changed it: `dispatch()`
+  // calls `inner()` with NO arguments once the listener chain is exhausted. That is
+  // harmless for this engine because the host passes a closure that already captured
+  // `options` — `ctx.waterfall(this, "llm/stream", options, () => this.adapterStream(
+  // options, prepared))` in `dsh-llm` — and it is why the assertions below read the
+  // payload object instead of a parameter of the last callback.
   const ctx = new Context()
   const payload = { messages: ['host'], swappedBy: '' as string }
+  let downstream: { sameObject: boolean; messages: string[]; swappedBy: string } | undefined
   // Same registration channel the engine uses (`ctx.on('llm/stream', …)`, src/index.ts:1139).
   ;(ctx as never as { on(name: string, listener: (...args: never[]) => unknown): void }).on('llm/stream', (p: unknown, next: () => unknown) => {
     const target = p as typeof payload
@@ -66,13 +73,22 @@ test('HC-1: a cordis waterfall listener can only mutate the payload IN PLACE', a
     target.swappedBy = 'this listener'
     return next()
   })
-  let seen: typeof payload | undefined
-  await ctx.events.waterfall('llm/stream', payload, (p: typeof payload) => {
-    seen = p
+  ;(ctx as never as { on(name: string, listener: (...args: never[]) => unknown): void }).on('llm/stream', (p: unknown, next: () => unknown) => {
+    const target = p as typeof payload
+    downstream = { sameObject: target === payload, messages: [...target.messages], swappedBy: target.swappedBy }
+    return next()
+  })
+  let finalReceivedArgs = -1
+  await ctx.events.waterfall('llm/stream', payload, (...args: unknown[]) => {
+    finalReceivedArgs = args.length
     return undefined
   })
-  assert.equal(seen?.swappedBy, 'this listener', 'the inner sees the in-place mutation')
-  assert.deepEqual(seen?.messages, ['host'], 'a listener that re-assigns its payload parameter changes nothing')
+  assert.deepEqual(
+    downstream,
+    { sameObject: true, messages: ['host'], swappedBy: 'this listener' },
+    'the next listener sees the in-place mutation, and sees the messages the reassigned copy never replaced',
+  )
+  assert.equal(finalReceivedArgs, 0, 'cordis 4.2.0 calls the final callback with no arguments')
 })
 
 test('HC-2: the host still routes the stream through the llm/stream waterfall', async (t) => {
@@ -88,11 +104,11 @@ test('HC-2: the host still routes the stream through the llm/stream waterfall', 
 test('HC-3: the host backend still appends a marker-bearing instruction', async (t) => {
   const basic = hostSource('dsh-compaction-basic')
   if (basic === undefined) return t.skip(HOST_MODULES ? `no dsh-compaction-basic under ${HOST_MODULES}` : 'DSH_HOST_MODULES is not set — the installed host is not probed')
-  assert.ok(basic.includes('You are now acting as a compaction engine'),
+  assert.ok(basic.includes('You are performing a CONTEXT CHECKPOINT COMPACTION'),
     'the instruction we rewrite has lost its marker sentence — the rewrite silently restores English summaries with every unit test green')
   assert.ok(/deepFreeze\(/.test(basic), 'the backend no longer freezes the appended instruction carrier — re-check that replacing the array element is still the right interception')
   const llm = hostSource('dsh-llm')
-  assert.ok(llm === undefined || !llm.includes('You are now acting as a compaction engine'),
+  assert.ok(llm === undefined || !llm.includes('You are performing a CONTEXT CHECKPOINT COMPACTION'),
     'the instruction moved out of compaction-basic — the rewrite targets the wrong module')
 })
 

@@ -43,10 +43,10 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCore, createInitialState, defaultCountTokens } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { allLogMessages } from '../src/messages.ts'
 import { kernelConfigFor } from '../src/config.ts'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, testCore } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, testCore } from './helpers.ts'
 
 // A realistic CJK work paragraph (the project's own subject matter); repeated
 // to size each message. Deliberately dense in \u4e00-\u9fff characters so the
@@ -64,7 +64,7 @@ function cjkText(seed: string, totalChars: number): string {
 
 /** Six CJK-heavy work turns (user / assistant / tool call / tool result each). */
 function buildCjkSession(): Session {
-  const session = Session.create('cjk-count-tokens')
+  const session = createTestSession('cjk-count-tokens')
   const sizes = { u: 600, a: 900, c: 300, r: 1500 }
   for (let turn = 1; turn <= 6; turn += 1) {
     appendTurn(session, turn)

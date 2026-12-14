@@ -2,12 +2,12 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import AcpCompactionEngine, { AcpCompactionEngine as Named, resolveAcpConfig } from '../src/index.ts'
 import { rebuildBlockLedger } from '../src/region.ts'
 import { SUMMARY_FRAME_PREFIX, eventsToCoreMessages, surfaceEventsOf } from '../src/messages.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { buildTextSession, appendUser, appendAssistant, appendTurn, longText } from './helpers.ts'
+import { buildTextSession, appendUser, appendAssistant, appendTurn, createTestSession, longText } from './helpers.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { recordRequestPair } from '../src/usage.ts'
 
@@ -312,7 +312,7 @@ function appendWork(session: Session, label: string, count: number, base: number
 test('M5: an insufficient fold keeps folding disjoint spans inside the SAME retry', async () => {
   const ctx = new Context()
   const engine = new Named(ctx, { modelContextLimit: 100000 })
-  const session = Session.create('overflow-multi-span')
+  const session = createTestSession('overflow-multi-span')
   appendTurn(session, 1)
   appendWork(session, 'segA', 6, 0)
   appendInstruction(session, 'v1', './A\u0000AGENTS.md')
@@ -348,7 +348,7 @@ test('M5: an insufficient fold keeps folding disjoint spans inside the SAME retr
 test('M5: a fixed head that alone beats the window folds once, not three times', async () => {
   const ctx = new Context()
   const engine = new Named(ctx, { modelContextLimit: 100000 })
-  const session = Session.create('overflow-head-alone')
+  const session = createTestSession('overflow-head-alone')
   appendTurn(session, 1)
   appendWork(session, 'segA', 6, 0)
   appendInstruction(session, 'v1', './A\u0000AGENTS.md')
@@ -374,7 +374,7 @@ test('M5: a fixed head that alone beats the window folds once, not three times',
 test('M5: when the un-foldable remainder alone beats the window, folding stops after one pass', async () => {
   const ctx = new Context()
   const engine = new Named(ctx, { modelContextLimit: 100000 })
-  const session = Session.create('overflow-remainder-unreachable')
+  const session = createTestSession('overflow-remainder-unreachable')
   appendTurn(session, 1)
   appendWork(session, 'segA', 6, 0)
   appendInstruction(session, 'v1', './A\u0000AGENTS.md')
@@ -402,7 +402,7 @@ test('M5: when the un-foldable remainder alone beats the window, folding stops a
 test('M5: a below-floor row the next pass will expose still counts as reclaimable', async () => {
   const ctx = new Context()
   const engine = new Named(ctx, { modelContextLimit: 100000 })
-  const session = Session.create('overflow-pool-blindness')
+  const session = createTestSession('overflow-pool-blindness')
   appendTurn(session, 1)
   appendWork(session, 'segA', 4, 0)     // ~10K: folds and still leaves the 15K floor
   appendInstruction(session, 'v1', './A\u0000AGENTS.md')

@@ -78,11 +78,12 @@ const persistenceSkipReason = persistencePlugin === undefined
       + 'store class, so a unit round-trip cannot mount it without a live Context graph. '
       + 'scripts/e2e mounts the real backend and re-reads every row the engine wrote '
       + '(e2e PASS), so the admission net still runs.'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { hideCompressToolPair, runCompactionTransaction } from '../src/region.ts'
 import { SUMMARY_FRAME_PREFIX } from '../src/messages.ts'
+import { createTestSession } from './helpers.ts'
 
 const PROVIDER = 'test-provider'
 const MODEL = 'test-model'
@@ -207,7 +208,7 @@ function appendToolResult(session: Session, text: string, callId: string): void 
  *  14 nudge echo user/message (mirrors src/nudge.ts, producer kind only)
  */
 function buildEngineLog(): Session {
-  const session = Session.create('durable-admission')
+  const session = createTestSession('durable-admission')
   appendTurnStart(session)            // 0
   appendStepStart(session)            // 1
   appendUser(session, 'q0 warm-up content') // 2

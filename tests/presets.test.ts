@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, defaultConfig, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { kernelConfigFor } from '../src/config.ts'
 import { buildNudge } from '../src/nudge.ts'
@@ -10,7 +10,7 @@ import { AcpStateStore } from '../src/state.ts'
 import { AcpCompactionEngine, resolveAcpConfig } from '../src/index.ts'
 import { acpCommand } from '../src/commands.ts'
 import { PRESETS, PRESET_NAMES, isPresetName, resolvePreset, type PresetName } from '../src/presets.ts'
-import { appendTurn, appendUser, testCore } from './helpers.ts'
+import { appendTurn, appendUser, createTestSession, testCore } from './helpers.ts'
 
 // --- Table integrity -------------------------------------------------------
 
@@ -274,7 +274,7 @@ function fakeAgent(session: Session): Agent {
 
 /** ~61% usage against a 300K window — sits between the balanced (0.70) and efficient (0.60) over-limit lines. */
 function midSession(): Session {
-  const session = Session.create('mid-session')
+  const session = createTestSession('mid-session')
   appendTurn(session, 1)
   const text = 'JWT access tokens with fifteen minute expiry and refresh tokens stored in Redis with thirty day TTL. '.repeat(600)
   for (let index = 0; index < 12; index += 1) appendUser(session, `${text} [msg ${index}]`)

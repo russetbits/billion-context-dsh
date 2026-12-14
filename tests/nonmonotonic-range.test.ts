@@ -21,7 +21,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import {
   isExactSurfaceSpan,
@@ -30,7 +30,7 @@ import {
   shadowedSeqsOf,
 } from '../src/region.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 const SUMMARY = '## Task\nPinned regression: a value-inverted positional span must not read as a reversed call.\n'
   + '## Now\nAsserting positional-order semantics; done when the span resolves and lands.\n'
@@ -56,7 +56,7 @@ function big(label: string, seed: number): string {
  * 旧 seq 的残留节点——真实会话  的表面形状（相邻值倒挂对）。
  */
 function foldedFixture(): { session: Session; checkpointSeq: number; residual: number[] } {
-  const session = Session.create('test-nonmonotonic')
+  const session = createTestSession('test-nonmonotonic')
   appendTurn(session, 1)
   appendUser(session, big('q0', 0))
   for (let index = 0; index < 8; index += 1) {
@@ -147,7 +147,7 @@ test('non-monotonic: a genuinely reversed call (position-inverted edges) still t
 
 test('non-monotonic: handleCompress lands blocks on a value-inverted surface (live end-to-end)', async () => {
   const env = makeEnv()
-  const session = Session.create('test-nonmonotonic-e2e')
+  const session = createTestSession('test-nonmonotonic-e2e')
   appendTurn(session, 1)
   appendUser(session, big('q0', 0))
   for (let index = 0; index < 8; index += 1) {

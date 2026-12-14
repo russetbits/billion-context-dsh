@@ -82,10 +82,10 @@ test('every in-repo path a current-behavior doc names exists', () => {
 /**
  * Host line numbers rot in the same way, but they rot against a package we do
  * not control: the `llm/stream` waterfall call lives at a different line on
- * every host line (2402 on 0.2.2, 2442 on 0.2.3), and README pointed at 274 for
- * a sentence that is not on line 274 on either. Current-behavior docs must name
- * the host's own stable anchors instead — the marker sentence
- * `You are now acting as a compaction engine`, the constant
+ * every host line, and README once pointed at 274 for a sentence that is not on
+ * line 274 on any of them. Current-behavior docs must name the host's own stable
+ * anchors instead — the marker sentence
+ * `You are performing a CONTEXT CHECKPOINT COMPACTION`, the constant
  * `COMPACTION_INSTRUCTION`, the method `streamWithRegistration`.
  */
 const HOST_LINE_ANCHOR = /@deepseek-ai\/[a-z-]+\/[A-Za-z0-9_./-]+\.js:\d/g

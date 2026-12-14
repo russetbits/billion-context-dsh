@@ -41,16 +41,18 @@ const carrierText = (message: { content?: unknown }): string =>
 
 /** Mirrors the host carrier exactly: final user message, ONE text block, frozen. */
 const HOST_INSTRUCTION = [
-  `${NATIVE_COMPACTION_MARKER} for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint.`,
+  `${NATIVE_COMPACTION_MARKER}. Create a handoff summary for another LLM that will resume the task.`,
   '',
-  '## Primary Request and Intent',
-  '- [the user\'s original and evolving goal; quote verbatim where wording matters]',
+  'Include:',
+  '- Current progress and key decisions made',
+  '- Important context, constraints, or user preferences',
+  '- What remains to be done (clear next steps)',
+  '- Any critical data, examples, or references needed to continue',
   '',
-  '## Next Step',
+  'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
   '',
-  'Rules:',
-  '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
-  '- Output only the checkpoint text: do not call any tool or take any other action.',
+  '- Output only the checkpoint text: do not call any tool.',
+  '- If the conversation contains an earlier summary block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.',
 ].join('\n')
 
 type WireMessage = { role: string; content: unknown }
@@ -102,8 +104,8 @@ test('NC-1: the marker still marks the host instruction in the installed backend
   }
   assert.ok(source.includes(NATIVE_COMPACTION_MARKER),
     `host compaction instruction no longer carries "${NATIVE_COMPACTION_MARKER}" — the rewrite would silently restore English summaries`)
-  assert.ok(source.includes('Write concise English engineering prose'),
-    'the English prose rule the rewrite exists to replace has moved — re-check NATIVE_COMPACTION_INSTRUCTION_ZH against the host template')
+  assert.ok(source.includes('Be concise, structured, and focused'),
+    'the English template the rewrite exists to replace has moved — re-check NATIVE_COMPACTION_INSTRUCTION_ZH against the host template')
 })
 
 test('NC-2: detection matches the final user carrier and nothing else', () => {
@@ -175,15 +177,17 @@ test('NC-6: a string carrier stays a string carrier', () => {
 })
 
 test('NC-7: the rewrite keeps the English headings and the structural contract', () => {
-  // The host's prior-checkpoint rule keys on these headings, and a host-written
-  // checkpoint must stay readable to a model that was told nothing about a switch.
+  // The headings are OURS, not the host's: host 0.3.0 asks for free-form "Include:" items
+  // and keys its prior-checkpoint merge rule on the summary BLOCK, not on section titles.
+  // They stay verbatim English so a host-written checkpoint remains readable to a model
+  // that was told nothing about a language switch.
   for (const heading of [
     '## Primary Request and Intent', '## Key Technical Concepts', '## Files and Code',
     '## Errors and Fixes', '## Pending Jobs', '## Current Work', '## Next Step', '## Critical Context',
   ]) {
     assert.ok(NATIVE_COMPACTION_INSTRUCTION_ZH.includes(heading), `heading ${heading} must stay verbatim English`)
   }
-  assert.ok(NATIVE_COMPACTION_INSTRUCTION_ZH.includes('你现在充当'), 'the prose itself is Chinese')
+  assert.ok(NATIVE_COMPACTION_INSTRUCTION_ZH.includes('你正在生成'), 'the prose itself is Chinese')
   assert.ok(!/Write concise English engineering prose|terse bullets, not prose paragraphs/i.test(NATIVE_COMPACTION_INSTRUCTION_ZH),
     'the English prose rule must not survive the rewrite')
   assert.ok(NATIVE_COMPACTION_INSTRUCTION_ZH.includes('文件路径、函数名、标识符、报错原文、数值与命令保留英文逐字'),

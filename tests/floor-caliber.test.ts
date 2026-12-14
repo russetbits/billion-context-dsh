@@ -19,16 +19,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { belowSurfaceFloorFor, belowSurfaceFloor, buildCompressibleSeqRanges, foldSpanPricing, surfaceTokens, type SeqCompressibleRange } from '../src/region.ts'
 import { foldPlanOf } from '../src/nudge.ts'
 import { condenseNoCandidateReason } from '../src/condense-note.ts'
 import { recordRequestPair, billedRatioOf } from '../src/usage.ts'
-import { buildTextSession, wholeSurfaceRangeView } from './helpers.ts'
+import { buildTextSession, createTestSession, wholeSurfaceRangeView } from './helpers.ts'
 
 /** A session whose paired sample says the provider bills `ratio` × our estimate. */
 function sessionWithRatio(ratio: number, id = 'fc'): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   recordRequestPair(session, 1000 * ratio, 1000)
   return session
 }
@@ -57,7 +57,7 @@ test('FC-1b: with NO paired sample the ratio is exactly 1 and the boundary is un
   // `billedRatioOf` returns 1 when the session has no paired sample — that is the
   // calibration-free path every fresh session takes, and it is NOT the same as
   // `sessionWithRatio(1)`, which the MIN clamp lifts to 1.05.
-  const bare = Session.create('fc-uncalibrated')
+  const bare = createTestSession('fc-uncalibrated')
   assert.equal(belowSurfaceFloorFor(bare, 20000, FLOOR - 1, FLOOR), true, 'one under the floor still refuses')
   assert.equal(belowSurfaceFloorFor(bare, 20000, FLOOR, FLOOR), false, 'exactly at the floor clears it')
   assert.equal(belowSurfaceFloorFor(bare, FLOOR, FLOOR - 1, FLOOR), false, 'a surface at the floor cannot be guarded')

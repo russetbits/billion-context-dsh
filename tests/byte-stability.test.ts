@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { eventsToCoreMessages, surfaceEventsOf } from '../src/messages.ts'
-import { appendTurn, appendUser, appendAssistant, buildTextSession, longText } from './helpers.ts'
+import { appendTurn, appendUser, appendAssistant, buildTextSession, createTestSession, longText } from './helpers.ts'
 
 // issue #111: pin provider prompt-cache safety at the unit level.
 //
@@ -35,7 +35,7 @@ test('byte-stability: deriving an unchanged session is deterministic (issue #111
 })
 
 test('byte-stability: an append-only turn preserves every previously-sent byte (issue #111)', () => {
-  const session = Session.create('cache-session')
+  const session = createTestSession('cache-session')
   appendTurn(session, 1)
   for (let index = 0; index < 4; index += 1) {
     if (index % 2 === 0) appendUser(session, longText('u', index))

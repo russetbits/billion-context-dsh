@@ -15,8 +15,8 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn } from './helpers.ts'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, createTestSession } from './helpers.ts'
 import { PRUNE_MARKER } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { TRUNCATE_MARKER, truncateToolResults } from '../src/tool-result-truncate.ts'
 import { eventAtOf } from '../src/session-events.ts'
@@ -54,7 +54,7 @@ function appendRichToolResult(session: Session, callId: string, blocks: Readonly
 }
 
 test('over-budget text is pruned into the host shape: head + one marker + tail', () => {
-  const session = Session.create('detached')
+  const session = createTestSession('detached')
   appendTurn(session, 1)
   appendAssistant(session, 'go', 1, 1)
   appendToolCall(session, '', 'call-1', 1, 1)
@@ -71,7 +71,7 @@ test('over-budget text is pruned into the host shape: head + one marker + tail',
 })
 
 test('code-point slicing never splits a surrogate pair', () => {
-  const session = Session.create('detached')
+  const session = createTestSession('detached')
   appendTurn(session, 1)
   appendAssistant(session, 'go', 1, 1)
   appendToolCall(session, '', 'call-1', 1, 1)
@@ -97,7 +97,7 @@ test('code-point slicing never splits a surrogate pair', () => {
 })
 
 test('spilled rows are skipped — their bytes are already in a file', () => {
-  const session = Session.create('detached')
+  const session = createTestSession('detached')
   appendTurn(session, 1)
   appendAssistant(session, 'go', 1, 1)
   appendToolCall(session, '', 'call-1', 1, 1)
@@ -113,7 +113,7 @@ test('spilled rows are skipped — their bytes are already in a file', () => {
 })
 
 test('media blocks (image/file) are kept verbatim', () => {
-  const session = Session.create('detached')
+  const session = createTestSession('detached')
   appendTurn(session, 1)
   appendAssistant(session, 'go', 1, 1)
   appendToolCall(session, '', 'call-1', 1, 1)
@@ -132,7 +132,7 @@ test('media blocks (image/file) are kept verbatim', () => {
 })
 
 test('a processed seq is never re-truncated (dedup)', () => {
-  const session = Session.create('detached')
+  const session = createTestSession('detached')
   appendTurn(session, 1)
   appendAssistant(session, 'go', 1, 1)
   appendToolCall(session, '', 'call-1', 1, 1)
@@ -150,7 +150,7 @@ test('a processed seq is never re-truncated (dedup)', () => {
 })
 
 test('toolResultPruneChars: 0 disables the pass entirely', () => {
-  const session = Session.create('detached')
+  const session = createTestSession('detached')
   appendTurn(session, 1)
   appendAssistant(session, 'go', 1, 1)
   appendToolCall(session, '', 'call-1', 1, 1)
@@ -162,7 +162,7 @@ test('toolResultPruneChars: 0 disables the pass entirely', () => {
 })
 
 test('the replacement is a 1:1 replace — slot count unchanged, the processed set carries the live seq', () => {
-  const session = Session.create('detached')
+  const session = createTestSession('detached')
   appendTurn(session, 1)
   appendAssistant(session, 'go', 1, 1)
   appendToolCall(session, '', 'call-1', 1, 1)

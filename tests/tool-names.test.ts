@@ -8,11 +8,11 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { buildCompressibleSeqRanges, TOOL_NAME_LIMIT } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 
 /** An assistant node whose content is a tool call with an arbitrary name. */
 function appendNamedCall(session: Session, text: string, callId: string, name: string): void {
@@ -32,7 +32,7 @@ function appendNamedCall(session: Session, text: string, callId: string, name: s
 
 /** One foldable stretch carrying three different tools, two of them twice. */
 function toolFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, longText('task', 3))
   appendToolCall(session, longText('w1', 3), 'c1')
@@ -62,7 +62,7 @@ test('A-3: 区间行收集工具名并按次数降序（多工具去重）', () 
 })
 
 test('A-3: 没有工具调用的区间 tools 为空数组（渲染不出噪音）', () => {
-  const session = Session.create('a3-empty')
+  const session = createTestSession('a3-empty')
   appendTurn(session, 1)
   appendUser(session, longText('task', 3))
   appendAssistant(session, longText('prose', 3))
@@ -74,7 +74,7 @@ test('A-3: 没有工具调用的区间 tools 为空数组（渲染不出噪音�
 })
 
 test('A-3: 名称清单封顶 TOOL_NAME_LIMIT（每个名字都随每条请求计费）', () => {
-  const session = Session.create('a3-cap')
+  const session = createTestSession('a3-cap')
   appendTurn(session, 1)
   appendUser(session, longText('task', 3))
   for (let index = 0; index < TOOL_NAME_LIMIT + 2; index += 1) {
@@ -96,7 +96,7 @@ test('A-3: 工具名渲染进区间行（空则整段消失）', () => {
   const withTools = rangeTable(session, wholeSurfaceRangeView(session) as never)
   assert.match(withTools, /tools: bash×2, read×2/, 'the row carries the fingerprint')
 
-  const plain = Session.create('a3-render-plain')
+  const plain = createTestSession('a3-render-plain')
   appendTurn(plain, 1)
   appendUser(plain, longText('task', 3))
   appendAssistant(plain, longText('prose', 3))

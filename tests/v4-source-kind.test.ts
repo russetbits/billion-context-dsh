@@ -31,14 +31,14 @@ import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { classifySurfaceEvent, isAgentInstructionsRow, isRealUserTurn, sourcePluginOf } from '../src/messages.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { buildNudge } from '../src/nudge.ts'
 import { PRUNE_NOTE, stripOrphanedSurfaceToolMessages } from '../src/region.ts'
-import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, testCore } from './helpers.ts'
+import { appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, createTestSession, longText, testCore } from './helpers.ts'
 
 /** Append a user/message row with an arbitrary source payload; return its event. */
 function appendWithSource(session: Session, source: Record<string, unknown>): number {
@@ -68,7 +68,7 @@ test('sourcePluginOf parses both durable source shapes, conservatively', () => {
 })
 
 test('classifySurfaceEvent: engine metadata rows bucket identically in both shapes', () => {
-  const session = Session.create('v4-meta')
+  const session = createTestSession('v4-meta')
   const seqs = [
     appendWithSource(session, { kind: 'plugin', plugin: 'acp-nudge' }),
     appendWithSource(session, { kind: 'plugin:acp-nudge' }),
@@ -82,7 +82,7 @@ test('classifySurfaceEvent: engine metadata rows bucket identically in both shap
 })
 
 test('classifySurfaceEvent: host real-content rows bucket identically in both shapes', () => {
-  const session = Session.create('v4-real')
+  const session = createTestSession('v4-real')
   const names = ['@deepseek-ai/dsh-system-prompt', 'user-approval', 'tools-ptc']
   const seqs = names.flatMap((plugin) => [
     appendWithSource(session, { kind: 'plugin', plugin }),
@@ -96,7 +96,7 @@ test('classifySurfaceEvent: host real-content rows bucket identically in both sh
 })
 
 test('classifySurfaceEvent: unknown plugin names stay instruction barriers in both shapes', () => {
-  const session = Session.create('v4-unknown')
+  const session = createTestSession('v4-unknown')
   const seqs = [
     appendWithSource(session, { kind: 'plugin', plugin: 'future-injection' }),
     appendWithSource(session, { kind: 'plugin:future-injection' }),
@@ -110,7 +110,7 @@ test('classifySurfaceEvent: unknown plugin names stay instruction barriers in bo
 })
 
 test('isAgentInstructionsRow recognizes all three AGENTS.md shapes', () => {
-  const session = Session.create('v4-agents')
+  const session = createTestSession('v4-agents')
   const hook = appendWithSource(session, { kind: 'agent-instructions', form: 'instructions', changes: [{ action: 'set', scope: '/w', path: 'AGENTS.md', digest: 'd1' }] })
   const legacy = appendWithSource(session, { kind: 'plugin', plugin: 'agent-instructions' })
   const v4 = appendWithSource(session, { kind: 'plugin:agent-instructions' })
@@ -127,7 +127,7 @@ test('isAgentInstructionsRow recognizes all three AGENTS.md shapes', () => {
 })
 
 test('isRealUserTurn: plain user turns keep winning protection, engine rows do not', () => {
-  const session = Session.create('v4-turn')
+  const session = createTestSession('v4-turn')
   const userSeq = appendWithSource(session, { kind: 'user' })
   const nudgeSeq = appendWithSource(session, { kind: 'plugin:acp-nudge' })
   const events = sessionEventsOf(session)
@@ -167,7 +167,7 @@ test('buildNudge writes the V4 producer kind on its durable nudge row', () => {
 })
 
 test('the prune tombstone persists with the V4 producer kind', () => {
-  const session = Session.create('v4-prune')
+  const session = createTestSession('v4-prune')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   appendToolResult(session, 'orphan result', 'result-orphan') // orphan → pruned

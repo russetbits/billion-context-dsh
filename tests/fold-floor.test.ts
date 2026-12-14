@@ -14,7 +14,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { condenseFloorRefusal, makeTools, type ToolEnvironment } from '../src/tools.ts'
 import {
@@ -24,7 +24,7 @@ import {
 } from '../src/config.ts'
 import { buildCompressibleSeqRanges, DEFAULT_FOLD_FLOOR_PCT } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const NOTE = ['## Task', 'Guard the fold floor against a stranded working set.', '## Goal', 'Finish the fold-floor guard.', '## Next', 'Run the suite; 0 fail is the completion condition.'].join('\n')
 
@@ -50,7 +50,7 @@ function execStub(session: Session): never {
 
 /** A surface big enough to clear the character gate but small in tokens. */
 function workFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
 // condense protects the recent tail (5) and the last real user turn, so the
 // foldable stretch needs its own nodes AHEAD of that window, each big enough
 // that the run clears the 5000-CHARACTER kernel gate.

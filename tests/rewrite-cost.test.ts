@@ -22,9 +22,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { defaultCountTokens } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { appendAssistant, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 import { buildCompressibleSeqRanges } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
 import { eventAtOf } from '../src/session-events.ts'
@@ -46,7 +46,7 @@ function appendInstruction(session: Session, version: string): void {
 
 /** Three offered rows: two instruction barriers and the protected newest turn. */
 function threeSegmentSession(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   // Each segment must clear MIN_CONDENSE_SPAN_TOKENS (2572 since 2026-11-27,
   // 900/0.35) to survive the range-table row filter the assertions read.
@@ -134,7 +134,7 @@ test('the fold price is the suffix only — the fixed request head is not added'
 })
 
 test('a fold ending at the last node costs nothing to re-prefill', () => {
-  const session = Session.create('fold-tail')
+  const session = createTestSession('fold-tail')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   appendAssistant(session, longText('a1', 1), 1, 1)

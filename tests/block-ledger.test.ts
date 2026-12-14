@@ -21,7 +21,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { assertReleasedEventPayload } from '@deepseek-ai/dsh-session-format-v0-to-v1'
 import { runCompactionTransaction, rebuildBlockLedger, readCompactionSummary } from '../src/region.ts'
 import {
@@ -30,7 +30,7 @@ import {
   decodeAcpBlockLedger,
   type AcpBlockLedgerPayload,
 } from '../src/block-ledger.ts'
-import { appendToolCall, appendToolResult, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText } from './helpers.ts'
 
 /** What the read path sees on a `compaction/summary`: host members plus the six ledger fields. */
 type SummaryData = ReturnType<typeof readCompactionSummary>
@@ -123,7 +123,7 @@ test('decode degrades to {} (never throws) on every kind of garbage', () => {
 // --- the actual #141 brick, reproduced against the real frozen reader --------
 
 test('issue #141: a real compaction/summary carries no top-level ledger fields and survives the v0 reader', () => {
-  const session = Session.create('block-ledger-141')
+  const session = createTestSession('block-ledger-141')
   appendTurn(session, 1)
   appendUser(session, longText('q1', 1)) // seq 1
   appendToolCall(session, 'checking the docs', 'call_1') // seq 2
@@ -186,7 +186,7 @@ test('issue #141: a real compaction/summary carries no top-level ledger fields a
 // --- the upgrade path: pre-fix logs (top-level fields, no rawOutput) --------
 
 test('issue #141: a pre-fix log with top-level ledger fields still rebuilds tier and lineage', () => {
-  const session = Session.create('block-ledger-141-legacy')
+  const session = createTestSession('block-ledger-141-legacy')
   appendTurn(session, 1)
   appendUser(session, longText('q1', 1))
   appendToolCall(session, 'checking the docs', 'call_1')

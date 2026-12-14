@@ -22,7 +22,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
@@ -31,7 +31,7 @@ import { allLogMessages } from '../src/messages.ts'
 import { blockRegistry } from '../src/region.ts'
 import { makeTools, pickCondenseSpan, type CondensePick, type ToolEnvironment } from '../src/tools.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(label + 'b', seed + 100)
 const NOTE = '## Task\nFold the consumed stretch.\n## Now\nNext step is to verify the table alignment.\n'
@@ -138,7 +138,7 @@ function activeCarriers(session: Session) {
  * into a block, then a NEW tail segment the table offers as its own row.
  */
 async function blocksPlusTail(id: string, blocks: number, tailRows = 3, tailScale = 2): Promise<{ session: Session; env: ToolEnvironment; tail: { start: number; end: number } }> {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   const env = makeEnv()
   appendTurn(session, 1)
   // Append EVERYTHING first, then fold (tests/prefix-fold.test.ts fixture rule:
@@ -220,7 +220,7 @@ test('A-5 (2026-11-29): the distill line never prints a null startSeq when the o
   // unguarded, so the table shipped `startSeq: 'null'` — an unexecutable token
   // pointing at a span the model never named. The distill line must skip such
   // carriers and name only blocks that can actually resolve their edges.
-  const session = Session.create('align-null')
+  const session = createTestSession('align-null')
   const env = makeEnv()
   appendTurn(session, 1)
   // Append EVERYTHING first, then fold (same rule as blocksPlusTail): folding
@@ -249,7 +249,7 @@ test('A-6 (2026-11-29): the distill endpoints are positional and the checkpoint 
   // range. A model reading that will "fix" the inversion by swapping the two ids, and a
   // positionally reversed span is a throw. The endpoints stay positional; the seq pair
   // prints ascending and the copy forbids the swap.
-  const session = Session.create('align-pos')
+  const session = createTestSession('align-pos')
   const env = makeEnv()
   appendTurn(session, 1)
   const front = segment(session, 'front', 100, 2)

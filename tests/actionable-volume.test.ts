@@ -23,11 +23,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { actionableFoldVolume, surfaceTokens, workingSetSuffixTokens } from '../src/region.ts'
 import { MIN_CONDENSE_SPAN_TOKENS } from '../src/region.ts'
-import { appendAssistant, appendTurn, appendUser } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession } from './helpers.ts'
 
 /** ~4 chars/token plain prose (same recipe as condense-election.test.ts). */
 const prose = (label: string, chars: number): string => {
@@ -67,7 +67,7 @@ function appendCheckpoint(session: Session, compactionId: string): number {
  * one run re-injects nothing and the run's volume is its net saving.
  */
 function walledFixture(id: string, runChars: number): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let run = 0; run < 3; run += 1) {
     for (let i = 0; i < 3; i += 1) {
@@ -96,7 +96,7 @@ test('AV-1: a barrier-rich surface reports far less actionable volume than the s
 })
 
 test('AV-2: a clean unguarded run reports its own volume as one candidate', () => {
-  const session = Session.create('av2')
+  const session = createTestSession('av2')
   appendTurn(session, 1)
   for (let i = 0; i < 6; i += 1) {
     appendUser(session, prose('u' + i, 4000))
@@ -112,7 +112,7 @@ test('AV-2: a clean unguarded run reports its own volume as one candidate', () =
 })
 
 test('AV-3: a checkpoint carrier splits a run rather than being folded into it', () => {
-  const session = Session.create('av3')
+  const session = createTestSession('av3')
   appendTurn(session, 1)
   for (let i = 0; i < 3; i += 1) {
     appendUser(session, prose('u' + i, 4000))
@@ -150,7 +150,7 @@ test('AV-5: injected rows neither prop the floor up nor hold it down (a review p
   // the surviving real rows refused every run here — which is how a barrier-rich session
   // ended up with nothing available but the cross-barrier distillation, the most
   // expensive rewrite point on the surface (live session, 2026-11-29).
-  const session = Session.create('av5')
+  const session = createTestSession('av5')
   appendTurn(session, 1)
   const inject = (kind: 'skill-catalog' | 'agent-instructions', label: string): void => {
     session.append('user/message', createUserMessage({

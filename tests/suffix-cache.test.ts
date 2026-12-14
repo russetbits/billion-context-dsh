@@ -1,10 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { surfaceSuffixTokens, workingSetSuffixTokens } from '../src/region.ts'
-import { appendTurn, appendUser, longText } from './helpers.ts'
+import { appendTurn, appendUser, createTestSession, longText } from './helpers.ts'
 
 // Rule 5: the real DSH image block shape — nodePriceOf only consults the media
 // callback for nodes that actually carry media, so a text-only fixture proves
@@ -25,7 +24,7 @@ const IMAGE = {
 // the emergency path each pass their own). A cache key that only records that A
 // callback was used serves the first callback's numbers to the second.
 test('the suffix cache is keyed on the media price callback, not just its presence', () => {
-  const session = Session.create('suffix-cache-identity')
+  const session = createTestSession('suffix-cache-identity')
   appendTurn(session, 1)
   appendUser(session, longText('text row', 0))
   session.append('user/message', createUserMessage({ content: [IMAGE], source: { kind: 'user' } }), { surfaceOp: 'append' })
@@ -48,7 +47,7 @@ test('the suffix cache is keyed on the media price callback, not just its presen
 // clean hit there and hands back stale suffix numbers, which is exactly what the payback
 // gate and the floor guard price.
 test('an in-place replace that keeps length and last seq still invalidates the suffix cache', () => {
-  const session = Session.create('suffix-replace')
+  const session = createTestSession('suffix-replace')
   appendTurn(session, 1)
   appendUser(session, longText('middle', 1))
   const middle = session.surface.nodes[session.surface.nodes.length - 1]!
@@ -72,7 +71,7 @@ test('an in-place replace that keeps length and last seq still invalidates the s
 // helper with the walk above, so the two key invariants must hold there too:
 // an un-copied predicate was exactly how the second path could drift.
 test('the working-set suffix cache is keyed on the media price callback as well', () => {
-  const session = Session.create('workingset-cache-identity')
+  const session = createTestSession('workingset-cache-identity')
   appendTurn(session, 1)
   appendUser(session, longText('text row', 0))
   session.append('user/message', createUserMessage({ content: [IMAGE], source: { kind: 'user' } }), { surfaceOp: 'append' })
@@ -87,7 +86,7 @@ test('the working-set suffix cache is keyed on the media price callback as well'
 })
 
 test('the working-set suffix cache invalidates on an in-place replace that keeps length and last seq', () => {
-  const session = Session.create('workingset-replace')
+  const session = createTestSession('workingset-replace')
   appendTurn(session, 1)
   appendUser(session, longText('middle', 1))
   const middle = session.surface.nodes[session.surface.nodes.length - 1]!

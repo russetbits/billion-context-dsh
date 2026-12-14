@@ -5,11 +5,11 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { pruneStaleNudgeRows, staleNudgeRowsOf, stripOrphanedSurfaceToolMessages } from '../src/region.ts'
 import { eventAtOf } from '../src/session-events.ts'
 import { isAcpNudgeRow } from '../src/messages.ts'
-import { appendAssistant, appendNudge, appendToolCall, appendToolResult, appendTurn, appendUser, buildShortTextSession, longText } from './helpers.ts'
+import { appendAssistant, appendNudge, appendToolCall, appendToolResult, appendTurn, appendUser, buildShortTextSession, createTestSession, longText } from './helpers.ts'
 import { hostPriceEvent } from '../src/host-tokens.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
 
@@ -113,7 +113,7 @@ test('a foreign result between a call and its result is still detected', () => {
   // over the node after a nudge stopped the scan at the nudge, so a foreign result in the
   // middle went unchecked, the pair read as adjacent, and the unserialisable shape
   // stayed on the surface (a review pass, Gemini finding 1).
-  const session = Session.create('nudge-foreign-result')
+  const session = createTestSession('nudge-foreign-result')
   const last = (): number => session.surface.nodes[session.surface.nodes.length - 1]!
   appendTurn(session, 1)
   appendToolCall(session, longText('call A', 0), 'call-a', 1, 1)

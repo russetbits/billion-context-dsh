@@ -28,7 +28,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { classifySurfaceEvent, isRealUserTurn, isSkillCatalogRow } from '../src/messages.ts'
 import { acpCommand } from '../src/commands.ts'
@@ -36,7 +36,7 @@ import { buildCompressibleSeqRanges, newestSkillCatalogSeqOf } from '../src/regi
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 /** The durable text the harness stamps into the catalog row. */
 const CATALOG_TEXT = '<system-reminder>The available skills are listed below.\n<available_skills>\n- pdf-to-md: convert PDF files to markdown\n- ework-translate: translate between Chinese and English\n</available_skills>\n</system-reminder>'
@@ -111,12 +111,12 @@ test('#185: classifySurfaceEvent keeps catalog rows barred on every real-return 
 })
 
 test('#185: newestSkillCatalogSeqOf pins ONE group — the newest visible catalog supersedes all earlier ones', () => {
-  const none = Session.create('no-catalog')
+  const none = createTestSession('no-catalog')
   appendTurn(none, 1)
   appendUser(none, longText('q0', 0))
   assert.equal(newestSkillCatalogSeqOf(none), null, 'no catalog ever carried → null')
 
-  const session = Session.create('catalog-group')
+  const session = createTestSession('catalog-group')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   const first = appendCatalogRow(session, { kind: 'skill-catalog' })
@@ -127,7 +127,7 @@ test('#185: newestSkillCatalogSeqOf pins ONE group — the newest visible catalo
 })
 
 test('#185: the range table splits at a source-less catalog row and the REAL last user turn keeps its protection', () => {
-  const session = Session.create('catalog-range-table')
+  const session = createTestSession('catalog-range-table')
   appendTurn(session, 1)                       // seq 0
   appendUser(session, longText('q0', 0))       // seq 1 — before the barrier
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -146,7 +146,7 @@ test('#185: the range table splits at a source-less catalog row and the REAL las
 
 test('#185: handleCompress rejects a span covering the current catalog; a superseded catalog still compresses', async () => {
   const env = makeEnv()
-  const session = Session.create('catalog-compress')
+  const session = createTestSession('catalog-compress')
   appendTurn(session, 1)                          // seq 0
   appendUser(session, longText('q0', 0))          // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -193,7 +193,7 @@ test('#185: handleCompress rejects a span covering the current catalog; a supers
 
 test('#185: /acp-prune compress hard-rejects the same span on the human path', async () => {
   const env = makeEnv()
-  const session = Session.create('catalog-command')
+  const session = createTestSession('catalog-command')
   appendTurn(session, 1)                          // seq 0
   appendUser(session, longText('q0', 0))          // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2

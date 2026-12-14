@@ -14,13 +14,13 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import type { Session } from '@deepseek-ai/dsh-session'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 import { buildCompressibleSeqRanges, openToolCallIds } from '../src/region.ts'
 
 /** A worked-over surface, then the live compress call with its result still open. */
 const inflightFixture = (id: string): Session => {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendAssistant(session, longText('a2', 2))
@@ -56,7 +56,7 @@ test('a condense sees an eligible run while its own call is open', () => {
 })
 
 test('a result with no call at all is still pruned (only OPEN calls gain protection)', () => {
-  const session = Session.create('inflight-prune')
+  const session = createTestSession('inflight-prune')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendToolResult(session, longText('orphan', 2), 'never-called')
@@ -70,7 +70,7 @@ test('a result with no call at all is still pruned (only OPEN calls gain protect
 // Measured here: the pairing resolver already excludes it (rows 1..2 and 4..4 with
 // preserveRecent 0, the open node never covered), so this pins behaviour, not a new guard.
 test('an open call is never an offered fold candidate, even with no recent protection', () => {
-  const session = Session.create('inflight-not-a-row')
+  const session = createTestSession('inflight-not-a-row')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendAssistant(session, longText('a2', 2))

@@ -12,13 +12,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { runCompactionTransaction } from '../src/region.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 function makeEnv(): ToolEnvironment {
   return {
@@ -47,7 +47,7 @@ async function recall(args: Record<string, unknown>, session: Session): Promise<
 }
 
 function fixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, 'read me by seq: needle-in-visible-row')
   appendAssistant(session, longText('work', 3))
@@ -65,7 +65,7 @@ test('C-2: 按 seq 读到可见消息原文，并标注它仍可见', async () =
 })
 
 test('C-2: 折叠之后同一 seq 仍可读（日志保留原文）', async () => {
-  const session = Session.create('c2-folded')
+  const session = createTestSession('c2-folded')
   appendTurn(session, 1)
   appendUser(session, 'soak-target-alpha ' + longText('a', 3))
   appendAssistant(session, longText('b', 3))
@@ -125,7 +125,7 @@ test('recall: 两种形态都不给时列出可用写法', async () => {
 })
 
 test('recall: query 形态命中后给出的读法在同一个工具里成立', async () => {
-  const session = Session.create('recall-roundtrip')
+  const session = createTestSession('recall-roundtrip')
   appendTurn(session, 1)
   appendUser(session, 'needle-token-xyz appears in the visible row')
   appendAssistant(session, longText('work', 9))

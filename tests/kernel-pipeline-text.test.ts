@@ -21,11 +21,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readdirSync, existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { eventsToCoreMessages, surfaceEventsOf } from '../src/messages.ts'
 import { createCore, defaultConfig, defaultCountTokens } from '../src/kernel/index.ts'
 import { createInitialState } from '../src/kernel/state.ts'
-import { appendAssistant, appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendMultiToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 /** The pipeline as it stands after an earlier pass, in order. A node added or removed here
  *  must be an intentional edit — a new text-rewriting node would otherwise slip in under
@@ -33,7 +33,7 @@ import { appendAssistant, appendMultiToolCall, appendToolResult, appendTurn, app
 const PIPELINE = ['assign-refs', 'sync-blocks', 'prune', 'hide-compress-calls', 'recommend', 'nudge-inject', 'emergency-truncate']
 
 function projectedFixture(): Session {
-  const session = Session.create('pipeline-text-fixture')
+  const session = createTestSession('pipeline-text-fixture')
   appendTurn(session, 1)
   appendUser(session, longText('user', 1))
   appendAssistant(session, longText('assistant', 2))

@@ -13,14 +13,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { searchBlocks } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { buildSearchDocs } from '../src/tools.ts'
-import { appendAssistant, appendNudge, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendNudge, appendTurn, appendUser, createTestSession, longText } from './helpers.ts'
 
 const NEEDLE = 'kangaroo-anomaly-42'
 
 function fixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, `visible needle: ${NEEDLE} lives only here`)
   // 宿主元数据行：带同一个 needle，但它是 nudge 回显，不该成为检索结果

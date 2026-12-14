@@ -9,13 +9,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { rebuildBlockLedger } from '../src/region.ts'
-import { appendAssistant, appendTurn, appendUser, buildTextSession, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, buildTextSession, createTestSession, longText, testCore } from './helpers.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
   return {
@@ -168,7 +168,7 @@ test('M2: a topic derived from the summary skips skeleton headings and stays abs
 })
 
 function buildNamedTextSession(id: string, count: number): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let index = 0; index < count; index += 1) {
     if (index % 2 === 0) appendUser(session, longText('msg', index))

@@ -31,10 +31,10 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { foldSpanPricing, reinjectAllowanceOf, reinjectForSpans, reinjectWithin, surfaceSuffixTokens } from '../src/region.ts'
-import { appendTurn, longText } from './helpers.ts'
+import { appendTurn, createTestSession, longText } from './helpers.ts'
 
 /** The helpers append and return nothing, so the seqs come from the append result. */
 function appendUserSeq(session: Session, text: string): number {
@@ -73,7 +73,7 @@ function appendCatalog(session: Session): number {
 }
 
 function fixture(id: string): { session: Session; instr: number[]; catalog: number[]; plain: number[] } {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   const instr: number[] = []
   const catalog: number[] = []
@@ -176,7 +176,7 @@ function indexAt(session: Session, seq: number): number {
 }
 
 function scopedFixture(id: string) {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUserSeq(session, longText('work 0', 0))
   const copyA = appendScopedInstruction(session, 'scope-A', 4000) // SUPERSEDED copy, larger

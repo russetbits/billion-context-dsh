@@ -11,10 +11,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, defaultCountTokens, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { condenseNoteGaps, makeTools, MAX_NOTE_WEIGHT_RATIO, noteWeightRatio, type ToolEnvironment, MAX_HANDOFF_NOTE_TOKENS } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 const MINIMAL = ['## Task', 'Add a note-shape advisory to the condense path.', '## Goal', 'Ship the note-shape advisory.', '## Next', 'Run the suite; 0 fail is the completion condition.'].join('\n')
 
@@ -48,7 +48,7 @@ function execStub(session: Session): never {
 }
 
 function fixture(id: string, bulky = false): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   // `bulky` widens the CONSUMABLE PREFIX (longText's 2nd arg is a seed, not a
   // length), so the weight ratio cannot fire before the absolute ceiling does.

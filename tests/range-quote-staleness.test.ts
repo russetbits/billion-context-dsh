@@ -19,7 +19,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Session } from '@deepseek-ai/dsh-session'
 import {
   quoteForFold,
   quoteStalenessNote,
@@ -28,13 +27,13 @@ import {
   STALENESS_MIN_RATIO,
 } from '../src/range-quote.ts'
 import { rangeTable } from '../src/nudge.ts'
-import { buildTextSession, wholeSurfaceRangeView } from './helpers.ts'
+import { buildTextSession, createTestSession, wholeSurfaceRangeView } from './helpers.ts'
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), 'utf8')
 const billed = (n: number) => n
 
 test('RANGE-QUOTE-1: an exact row match is what the model acted on', () => {
-  const session = Session.create('rq-1')
+  const session = createTestSession('rq-1')
   rememberRangeQuotes(session, [
     { start: 100, end: 140, foldCostTokens: 6608 },
     { start: 200, end: 240, foldCostTokens: 36868 },
@@ -42,14 +41,14 @@ test('RANGE-QUOTE-1: an exact row match is what the model acted on', () => {
   assert.deepEqual(quoteForFold(session, 100, 140), { start: 100, end: 140, foldCostTokens: 6608 })
   assert.equal(quoteForFold(session, 50, 60), undefined, 'a span outside every row borrows nothing')
   assert.equal(quoteForFold(session, 141, 199), undefined, 'a span sitting in the GAP between two rows borrows neither')
-  assert.equal(quoteForFold(Session.create('never-rendered'), 1, 2), undefined, 'no table rendered → no quote, never a guess')
+  assert.equal(quoteForFold(createTestSession('never-rendered'), 1, 2), undefined, 'no table rendered → no quote, never a guess')
 })
 
 test('RANGE-QUOTE-2: a span the rows did not name still matches the row that contains it', () => {
   // `content` boundaries are written by the model (it rounds seqs) and a `condense`
   // election folds a prefix that spans several rows. Falling back to the containing row
   // prices the drift against the rewrite point the model actually read.
-  const session = Session.create('rq-2')
+  const session = createTestSession('rq-2')
   rememberRangeQuotes(session, [{ start: 100, end: 200, foldCostTokens: 5000 }], 400)
   assert.deepEqual(quoteForFold(session, 120, 180), { start: 100, end: 200, foldCostTokens: 5000 })
 })
@@ -57,7 +56,7 @@ test('RANGE-QUOTE-2: a span the rows did not name still matches the row that con
 test('RANGE-QUOTE-3: re-rendering replaces the quotes; an empty render clears them', () => {
   // The failure this guards: a stamp that survives into the next turn would let a fold
   // "match" a row the model never saw this turn — a confidently wrong staleness number.
-  const session = Session.create('rq-3')
+  const session = createTestSession('rq-3')
   rememberRangeQuotes(session, [{ start: 10, end: 20, foldCostTokens: 900 }], 50)
   assert.ok(quoteForFold(session, 10, 20))
   rememberRangeQuotes(session, [{ start: 90, end: 99, foldCostTokens: 100 }], 80)

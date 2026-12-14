@@ -2,9 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import AcpCompactionEngine from '../src/index.ts'
 import { DEFAULT_CONTEXT_WINDOW, detectContextWindow, liveRoute, probeModelWindow, projectedContextWindow } from '../src/window.ts'
+import { createTestSession, stateContext } from './helpers.ts'
 
 /**
  * `/acp-prune status` shows a one-sentence diag naming whatever the
@@ -29,7 +30,7 @@ interface FakeProjections {
 function fakeAgent(ctx: Context, provider = 'test-provider', model = 'test-model'): Agent {
   return {
     id: 'test-session',
-    session: Session.create('test-session'),
+    session: createTestSession('test-session'),
     options: { provider, model },
     ctx,
   } as unknown as Agent
@@ -379,7 +380,10 @@ test('window: 切模型后 output cap 跟随实时路由（而非 stale 的 agen
   const engine = new AcpCompactionEngine(new Context())
   // A REAL Session carrying a real `request/context` event (rule 5): the
   // fixture mirrors the host's own append shape instead of stubbing the reader.
-  const session = Session.create('test-session')
+  // DSH 0.3.0's `requestContext()` reads REGISTERED Session state through the
+  // `sessionData` service, so the detached fixture must be bound to one.
+  const hostCtx = await stateContext()
+  const session = createTestSession('test-session', hostCtx)
   session.append('request/context', { provider: 'new-p', model: 'new-m', contextWindow: 1000000 })
   const agent = {
     id: 'test-session',
@@ -410,7 +414,7 @@ test('window: session 未记录路由时 liveRoute 回退 agent.options', async 
   const engine = new AcpCompactionEngine(new Context())
   // A REAL Session with NO `request/context` event: requestContext() returns
   // undefined on its own, so the fallback path under test is the genuine one.
-  const session = Session.create('test-session')
+  const session = createTestSession('test-session')
   const agent = {
     id: 'test-session',
     session,

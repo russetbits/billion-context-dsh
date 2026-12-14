@@ -17,7 +17,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   PRUNE_NOTE,
@@ -27,11 +27,11 @@ import {
   runCompactionTransaction,
   stripOrphanedSurfaceToolMessages,
 } from '../src/region.ts'
-import { appendTurn, appendToolCall, appendToolResult, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendTurn, appendToolCall, appendToolResult, appendUser, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 
 /** turn + user + tool-call + tool/result + user → surface [1 user, 2 call, 3 result, 4 user]. */
 function buildPairSession(): Session {
-  const session = Session.create('surfaceop-dialect')
+  const session = createTestSession('surfaceop-dialect')
   appendTurn(session, 1)
   appendUser(session, longText('q1', 1))
   appendToolCall(session, 'checking the docs', 'call_1')
@@ -71,7 +71,7 @@ test('issue #136: compress lands on a real 0.1.5 session with the startSeq/endSe
 })
 
 test('issue #136: orphan stripping emits the same dialect and leaves a visible prune note', () => {
-  const session = Session.create('surfaceop-prune')
+  const session = createTestSession('surfaceop-prune')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                       // seq 1
   appendToolResult(session, 'orphan result', 'result-orphan')  // seq 2 — no call anywhere
@@ -98,7 +98,7 @@ test('issue #136: orphan stripping emits the same dialect and leaves a visible p
 test('issue #136: the host-owned system prompt node is never offered as compressible', () => {
   // Host loop shape on 0.1.5: the system prompt is appended FIRST, so it is
   // surface node 0 ahead of every conversation message.
-  const session = Session.create('surfaceop-system')
+  const session = createTestSession('surfaceop-system')
   // Like every surface-eligible event, the system node marks its append.
   session.append('system/message', { message: createSystemMessage('You are a test agent.') }, { surfaceOp: 'append' })
   const systemSeq = session.surface.nodes[0]!
@@ -131,7 +131,7 @@ test('issue #136: a system prompt NOT at seq 0 stays out of the surface (mid-ses
   // The host can inject a system node mid-session (e.g. a runtime prompt
   // refresh). The engine's table skip is seq-agnostic — the system node must
   // never appear in a compressible range regardless of where it sits.
-  const session = Session.create('surfaceop-system-mid')
+  const session = createTestSession('surfaceop-system-mid')
   appendTurn(session, 1)                                     // seq 0
   appendUser(session, longText('q1', 1))                  // seq 1
   appendToolCall(session, 'checking the docs', 'call_1')  // seq 2
@@ -158,7 +158,7 @@ test('issue #136: live-path resolution has an explicit system-node guard (defens
   // system nodes only INCIDENTALLY (anchorsRangeEdge returns false for them).
   // The explicit guard is now part of cleanBefore/cleanAfter, so a range whose
   // edge falls on a system node snaps past it.
-  const session = Session.create('surfaceop-live-guard')
+  const session = createTestSession('surfaceop-live-guard')
   appendTurn(session, 1)                                     // seq 0
   appendUser(session, longText('q1', 1))                  // seq 1
   session.append('system/message', { message: createSystemMessage('Mid.') }, { surfaceOp: 'append' })
@@ -179,7 +179,7 @@ test('issue #136: stale-range recovery skips system nodes in the live remainder'
   // explicitly (region.ts recoverStaleRange), but no test pinned it — a stale
   // span whose live remainder includes a system node must snap to the
   // remaining conversation, never return the system node as an edge.
-  const session = Session.create('surfaceop-stale-system')
+  const session = createTestSession('surfaceop-stale-system')
   appendTurn(session, 1)                                     // seq 0
   appendUser(session, longText('q1', 1))                  // seq 1
   appendToolCall(session, 'checking the docs', 'call_1')  // seq 2

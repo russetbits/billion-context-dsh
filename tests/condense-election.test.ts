@@ -23,7 +23,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor, foldPricingFor } from '../src/config.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -45,7 +45,7 @@ import {
 } from '../src/tools.ts'
 import { rangeTable } from '../src/nudge.ts'
 import { testCore, wholeSurfaceRangeView } from './helpers.ts'
-import { appendAssistant, appendTurn, appendUser, longText } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText } from './helpers.ts'
 
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(label + 'b', seed + 100)
 
@@ -80,7 +80,7 @@ const liveOf = (session: Session): number => surfaceSuffixTokens(session)[0] ?? 
  * measured on the fixture helpers.
  */
 function bodyFixture(id: string, head: number, tail: number): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let index = 1; index <= head + tail; index += 1) {
     const label = index <= head ? 'h' + index : 't' + index
@@ -135,7 +135,7 @@ function appendInstruction(session: Session, digest: string): void {
  * that made the cheapest-first order fold a stretch behind the prefix.
  */
 function walledFixture(id: string, head: number, body: number, tail = 5): { session: Session; starts: number[] } {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let index = 1; index <= head; index += 1) {
     if (index % 2 === 1) appendUser(session, bigText('a' + index, index))
@@ -458,7 +458,7 @@ const activeBlocks = (session: Session) => blockRegistry(session).filter((entry)
  * minimum (the capacity gate).
  */
 async function fragmentedFixture(id: string, blocks: number, tailChars = 48000): Promise<Session> {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   const env = makeEnv()
   appendTurn(session, 1)
   for (let index = 0; index < blocks; index += 1) await foldOneGap(session, env, index)
@@ -515,7 +515,7 @@ test('E-14 (M-3): ONE carrier with one plain gap elects a PLAIN fold, not a dist
 
 test('E-15: when a plain geometry qualifies, the cross-barrier fallback never appears', async () => {
   const env = makeEnv()
-  const session = Session.create('election-cross-skip')
+  const session = createTestSession('election-cross-skip')
   appendTurn(session, 1)
   await foldOneGap(session, env, 0)
   await foldOneGap(session, env, 1)
@@ -530,7 +530,7 @@ test('E-15: when a plain geometry qualifies, the cross-barrier fallback never ap
   // fixture (two carriers) may now elect a distillation — the contract that survives
   // is the REPORTING one (E-14), verified on a carrier-free surface here: a surface
   // with NO carrier keeps the plain fold and distilledBlocks 0.
-  const carrierFree = Session.create('election-cross-skip-plain')
+  const carrierFree = createTestSession('election-cross-skip-plain')
   appendTurn(carrierFree, 1)
   appendUser(carrierFree, prose('open-gap-a', 6000))
   appendAssistant(carrierFree, prose('open-gap-b', 6000))
@@ -584,7 +584,7 @@ test('E-20 (2026-11-29): the cross-barrier distill starts on a CARRIER, never on
 /** ONE foldable gap above the minimum, behind a 40K protected tail: the only batch
  *  the nudge can offer pays back 40000/15000 = 2.67 requests. */
 function batchFixture(): Session {
-  const session = Session.create('batch-gates')
+  const session = createTestSession('batch-gates')
   appendTurn(session, 1)
   appendUser(session, prose('ledger', 60000))
   for (let index = 0; index < 5; index += 1) {
@@ -711,7 +711,7 @@ test('M1-2: the note denominator is the batch Σ — the weight gate weighs the 
 test('M1-3: a single-run surface keeps the ONE-span shape (backward compatibility)', async () => {
   // No wall, no second run: the batch degenerates to the old single-span prefix.
   const env = makeEnv()
-  const session = Session.create('m1-single')
+  const session = createTestSession('m1-single')
   appendTurn(session, 1)
   for (let index = 1; index <= 6; index += 1) {
     if (index % 2 === 1) appendUser(session, bigText('s' + index, index))
@@ -741,7 +741,7 @@ test('M1-4 (M-3): a batch that covers an active carrier is REPORTED as a distill
   // distillation, so the loop body never ran) — a test that can always pass without
   // running its assertions.
   const env = makeEnv()
-  const session = Session.create('m1-carrier-barrier')
+  const session = createTestSession('m1-carrier-barrier')
   appendTurn(session, 1)
   await foldOneGap(session, env, 0)
   await foldOneGap(session, env, 1)

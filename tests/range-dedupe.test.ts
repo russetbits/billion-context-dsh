@@ -9,7 +9,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { buildCompressibleSeqRanges } from '../src/region.ts'
 import {
   appendAssistant,
@@ -19,10 +19,11 @@ import {
   appendUser,
   longText,
   wholeSurfaceRangeView,
+  createTestSession,
 } from './helpers.ts'
 
 function workSession(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1) + longText('u1b', 2))
   appendMultiToolCall(session, longText('a2', 3), ['c1', 'c2'])

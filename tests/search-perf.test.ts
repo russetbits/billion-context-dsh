@@ -10,12 +10,12 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { rebuildBlockLedger, runCompactionTransaction } from '../src/region.ts'
 import { buildSearchDocs } from '../src/tools.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { appendUser, buildTextSession } from './helpers.ts'
+import { appendUser, buildTextSession, createTestSession } from './helpers.ts'
 
 test('M5: rebuildBlockLedger is memoized per snapshot (issues #109/#133)', () => {
   const session = buildTextSession(8)
@@ -72,7 +72,7 @@ test('M5: ledger summarySeq keeps the first checkpoint per compactionId', () => 
 
 /** A session of `events` short messages (3 per mini-turn) with `blocks` contiguous compactions. */
 function buildPerfSession(events: number, blocks: number): Session {
-  const session = Session.create('perf-133')
+  const session = createTestSession('perf-133')
   session.append('turn/start', { turn: 1 })
   const per = 3
   const turns = Math.floor((events - 1) / per)

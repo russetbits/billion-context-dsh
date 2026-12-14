@@ -17,7 +17,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor } from '../src/config.ts'
@@ -25,7 +25,7 @@ import { allLogMessages } from '../src/messages.ts'
 import { surfaceSuffixTokens } from '../src/region.ts'
 import { recordRequestPair } from '../src/usage.ts'
 import { MAX_NOTE_WEIGHT_RATIO, MIN_CONDENSE_SPAN_TOKENS, makeTools, missingCondenseHeadings, pickCondenseSpan, type ToolEnvironment } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 /** Two stacked longText copies — one message alone clears the kernel 5000-char floor. */
 const bigText = (label: string, seed: number): string => longText(label, seed) + longText(label + 'b', seed + 100)
@@ -88,7 +88,7 @@ function appendInstruction(session: Session, digest: string, scope = './\u0000AG
  * a fold of the first stretch leaves a second eligible stretch behind.
  */
 function twoWallFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   // Big first stretch (net saving positive: 8 big nodes against a 4-node suffix).
   for (let index = 1; index <= 8; index += 1) {
@@ -110,7 +110,7 @@ function twoWallFixture(id: string): Session {
 
 /** Work nodes with two injections of the SAME scope in the middle. */
 function workFixture(id: string): { session: Session; staleSeq: number; newestSeq: number } {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, bigText('u1', 1))
   appendAssistant(session, bigText('a2', 2))
@@ -184,7 +184,7 @@ test('A-2: nothing left to fold adds no noise line', async () => {
   // "Still foldable" line about it is the honest answer, not noise. This fixture folds
   // the whole big stretch and leaves only a guarded instruction wall plus a protected
   // short tail — nothing a condense could take — so silence is the expected output.
-  const session = Session.create('condense-no-remaining')
+  const session = createTestSession('condense-no-remaining')
   appendTurn(session, 1)
   appendUser(session, bigText('u1', 1))
   appendAssistant(session, bigText('a2', 2))
@@ -241,7 +241,7 @@ test('condense and content are mutually exclusive', async () => {
 
 test('a surface with nothing contiguous enough reports a miss with its reason', async () => {
   const env = makeEnv()
-  const session = Session.create('condense-miss')
+  const session = createTestSession('condense-miss')
   appendTurn(session, 1)
   appendUser(session, 'short question')
   appendAssistant(session, 'short answer')
@@ -307,7 +307,7 @@ test('a slow-payback shape elects after M-3 — payback is REPORTED, never gated
  */
 test('a span too small to carry a handoff note is never elected', () => {
   const env = makeEnv()
-  const session = Session.create('condense-span-floor')
+  const session = createTestSession('condense-span-floor')
   appendTurn(session, 1)
   // The candidate run: ~3400 chars ≈ 850 tokens — under MIN_CONDENSE_SPAN_TOKENS
   // (1143 since 2026-11-25: TYPICAL_HANDOFF_NOTE_TOKENS re-measured at 400 after the

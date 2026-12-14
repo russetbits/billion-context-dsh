@@ -4,12 +4,12 @@ import { Context } from '@deepseek-ai/cordis'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { hideSurfaceSeqs, rebuildBlockLedger, runCompactionTransaction, shadowedSeqsOf } from '../src/region.ts'
-import { appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendMultiToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
   return {
@@ -45,7 +45,7 @@ function toolOf(env: ToolEnvironment, name: string) {
 
 /** User question + one multi-tool-call round with two long results. Surface seqs: 1 user, 2 assistant (calls c1, c2), 3 result c1, 4 result c2. */
 function buildToolPairSession(): Session {
-  const session = Session.create('test-session')
+  const session = createTestSession('test-session')
   appendTurn(session, 1)
   appendUser(session, longText('question', 0))
   appendMultiToolCall(session, longText('plan', 1), ['c1', 'c2'])

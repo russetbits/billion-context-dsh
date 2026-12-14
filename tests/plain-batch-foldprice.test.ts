@@ -28,7 +28,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
@@ -40,7 +40,7 @@ import {
   surfaceSuffixTokens,
 } from '../src/region.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const prose = (label: string, chars: number): string => {
   const unit = 'alpha beta gamma delta epsilon zeta eta theta '
@@ -97,7 +97,7 @@ function appendInstruction(session: Session, digest: string): number {
  * pricing was double-charged.
  */
 function twoRangeFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   for (let i = 0; i < 3; i += 1) {
     appendUser(session, prose('a' + i, 20000))

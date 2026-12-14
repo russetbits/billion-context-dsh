@@ -20,7 +20,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { defaultCountTokens } from '../src/kernel/index.ts'
@@ -28,7 +28,7 @@ import { withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from '../src/messages.ts
 import { readCompactionSummary, blockRegistry } from '../src/region.ts'
 import { truncateNoteToCeiling } from '../src/condense-note.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 const NOTE = '## Task\nFold the consumed prefix and keep the ledger honest — the consumed tool rows, the decisions taken and the state left behind.\n'
   + '## Now\nRe-measure the election against the shorter surface; done when every gate is named in the compress result and the remaining candidates are re-priced.\n'
@@ -119,7 +119,7 @@ async function tierOneBlocks(session: Session, env: ToolEnvironment, blocks: num
 // ---------------------------------------------------------------- DB-1
 test('DB-1: a T2 distill whose note exceeds 0.75× the absorbed tier-1 summary base is truncated with an advisory', async () => {
   const env = makeEnv()
-  const session = Session.create('db1-t2-truncate')
+  const session = createTestSession('db1-t2-truncate')
   appendTurn(session, 1)
   await tierOneBlocks(session, env, 2)
   // 吸收两个 tier1 checkpoint：edges 都钉在 checkpoint seq 上。
@@ -161,7 +161,7 @@ test('DB-1: a T2 distill whose note exceeds 0.75× the absorbed tier-1 summary b
 // ---------------------------------------------------------------- DB-2
 test('DB-2: a T3 distill absorbing a tier-2 block is capped at 0.6× the base', async () => {
   const env = makeEnv()
-  const session = Session.create('db2-t3-truncate')
+  const session = createTestSession('db2-t3-truncate')
   appendTurn(session, 1)
   await tierOneBlocks(session, env, 3, NOTE_BIG + ' ' + Array.from({ length: 120 }, (_, i) => `Detail line ${i}: the decisions, file paths and open objectives this block carries forward into the next turn, with the verification readings already green.`).join(' '))
   // t1 摘要必须够大：t3 预算 = 0.6×(0.75×t1Σ)，要容 ≥200t 截断 → t1Σ ≥ ~1250t。
@@ -202,7 +202,7 @@ test('DB-2: a T3 distill absorbing a tier-2 block is capped at 0.6× the base', 
 // ---------------------------------------------------------------- DB-3
 test('DB-3: a span with no absorbed active checkpoint is fail-open (no truncation)', async () => {
   const env = makeEnv()
-  const session = Session.create('db3-failopen')
+  const session = createTestSession('db3-failopen')
   appendTurn(session, 1)
   await tierOneBlocks(session, env, 1)
   // 一段普通长 prose（不覆盖任何 checkpoint seq）：无基准 → 不截断。
@@ -229,7 +229,7 @@ test('DB-3: a span with no absorbed active checkpoint is fail-open (no truncatio
 // DB-4 改为验证新语义：同一小源场景走 300t 下限截断成功。
 test('DB-4: a tiny source hits the 300t absolute floor and truncates to a viable briefing', async () => {
   const env = makeEnv()
-  const session = Session.create('db4-floor')
+  const session = createTestSession('db4-floor')
   appendTurn(session, 1)
   await tierOneBlocks(session, env, 1)
   const checkpoint = checkpointSeqOf(session, 0)
@@ -251,7 +251,7 @@ test('DB-4: a tiny source hits the 300t absolute floor and truncates to a viable
 // ---------------------------------------------------------------- DB-5
 test('DB-5: an ordinary content range is unaffected by the budget', async () => {
   const env = makeEnv()
-  const session = Session.create('db5-plain')
+  const session = createTestSession('db5-plain')
   appendTurn(session, 1)
   // 无任何已折叠块：普通 content 折叠，即使 note 很长也原样落账。
   const before = session.surface.nodes.length
@@ -273,7 +273,7 @@ test('DB-5: an ordinary content range is unaffected by the budget', async () => 
 // ---------------------------------------------------------------- DB-6
 test('DB-6: the head-of-file skeleton headings survive the tail cut', async () => {
   const env = makeEnv()
-  const session = Session.create('db6-headings')
+  const session = createTestSession('db6-headings')
   appendTurn(session, 1)
   await tierOneBlocks(session, env, 1)
   const checkpoint = checkpointSeqOf(session, 0)
@@ -298,7 +298,7 @@ test('DB-6: the head-of-file skeleton headings survive the tail cut', async () =
 // 「放行原 note」语义废止；同一场景改走 300t 下限截断成功。
 test('DB-7: a small source lands on the 300t absolute floor (the band-2 pass-through is retired)', async () => {
   const env = makeEnv()
-  const session = Session.create('db7-floor')
+  const session = createTestSession('db7-floor')
   appendTurn(session, 1)
   // 源摘要 ~260t（0.75× → ~195t < 300t → 绝对下限接管）；note 超 ceiling，
   // 截断到 ~300t stored 落账（不再原样放行）。
@@ -330,7 +330,7 @@ test('DB-7: a small source lands on the 300t absolute floor (the band-2 pass-thr
 
 test('DB-8: a thin source also lands on the 300t floor (the band-3 reject is retired)', async () => {
   const env = makeEnv()
-  const session = Session.create('db8-floor')
+  const session = createTestSession('db8-floor')
   appendTurn(session, 1)
   await tierOneBlocks(session, env, 1)
   const checkpoint = checkpointSeqOf(session, 0)
@@ -367,7 +367,7 @@ test('DB-9: truncateNoteToCeiling fills the remaining budget after a heading-onl
 
 test('DB-10: a heading + one long CJK paragraph distill lands truncated, never rejected', async () => {
   const env = makeEnv()
-  const session = Session.create('db10-cjk-paragraph')
+  const session = createTestSession('db10-cjk-paragraph')
   appendTurn(session, 1)
   await tierOneBlocks(session, env, 2, NOTE)
   const first = checkpointSeqOf(session, 0)

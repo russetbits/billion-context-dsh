@@ -1,11 +1,109 @@
 /**
  * Test helpers — build detached sessions with realistic message logs.
- * Uses the public `Session.create` API (no DSH runtime needed).
+ * Uses `Session.fromData` over an array-backed Session data (no DSH runtime needed).
  */
 
-import { Session } from '@deepseek-ai/dsh-session'
+import { Context } from '@deepseek-ai/cordis'
+import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
+import type {
+  ReadonlySessionData, SessionData, SessionDataCreateOptions, SessionDataReadOptions, SessionDataWriteOptions,
+} from '@deepseek-ai/dsh-session-data'
+import { Session as DetachedSession, SessionStore } from '@deepseek-ai/dsh-session-store'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
+
+/**
+ * A detached Session with an empty log — the 0.3.0 replacement for the
+ * `Session.create(id)` static factory that DSH removed.
+ *
+ * DSH 0.3.0 constructs Sessions from writable Session data (`Session.fromData`)
+ * and hands creation to the `sessionData` service. A unit test does not mount
+ * that service: `ArraySessionData` only ever calls it for registered Session
+ * state (`getState`/`getStates`), which this engine keeps in its own
+ * `AcpStateStore`, so an empty stand-in is enough and keeps the fixture free of
+ * a Cordis realm. If a future test reads registered Session state, it must mount
+ * `@deepseek-ai/dsh-session-data-persisted` instead.
+ *
+ * `mode: 'create'` is what `Session.create` used to mean: a fresh Session that
+ * replays its seed and appends the marker creation requires.
+ *
+ * Pass a `ctx` from {@link hostedContext} when the test reads REGISTERED Session
+ * state (`session.requestContext()`): DSH 0.3.0 resolves that state through the
+ * `sessionData` service, so the data must be bound to a real service instance
+ * instead of the empty stand-in.
+ */
+export function createTestSession(id = 'test-session', ctx?: Context): Session {
+  const sessionId = SessionId(id)
+  const header = buildSessionHeader(sessionId)
+  const log = checkSessionLog(sessionId, header, undefined, SessionLogOffset(0), 'create')
+  const data = new ArraySessionData(log, ctx === undefined ? {} as never : ctx.sessionData)
+  return DetachedSession.fromData(data, { mode: 'create' })
+}
+
+/**
+ * In-memory `sessionData` service for fixtures that need registered Session
+ * state. It owns the state registry (the fold `requestContext()` and every
+ * projection cell read) and serves no stored Session: `open` refuses, so a
+ * fixture never touches a persistence backend it does not have.
+ */
+class FixtureSessionDataService extends SessionDataService {
+  protected async createData(header: SessionHeader, options: SessionDataCreateOptions): Promise<SessionData> {
+    const log = checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot')
+    return new ArraySessionData(log, this)
+  }
+
+  open(_id: SessionId, _options: SessionDataWriteOptions | SessionDataReadOptions): Promise<never> {
+    return Promise.reject(new Error('the test fixture serves no stored Session'))
+  }
+}
+
+/** The host services a fixture reads through, mounted on one fresh {@link Context}. */
+export interface HostedFixture {
+  ctx: Context
+  registry: SessionProjectionRegistry
+  meter: TokenMeter
+}
+
+/**
+ * Mount the real host services a fixture needs, in dependency order:
+ * `sessionData` (state registry) → `sessionProjections` (injects `sessionData`)
+ * → `tokenMeter` (injects `sessionProjections`, registers `tokenUsage` /
+ * `contextBreakdown`) → `sessions` (registers `requestContext` / `requestHeader`
+ * / `toolHistory` state definitions).
+ *
+ * DSH 0.3.0 made all of these `Service`s with declared injections, so mounting
+ * the consumer alone leaves `ctx.<service>` undefined: the projection registry
+ * silently does not install without `sessionData` under it.
+ */
+export async function hostedContext(): Promise<HostedFixture> {
+  const ctx = new Context()
+  await ctx.plugin(FixtureSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(SessionStore)
+  return { ctx, registry: ctx.sessionProjections, meter: ctx.get('tokenMeter') as TokenMeter }
+}
+
+/**
+ * The narrower fixture for tests that only read `requestContext()`: mount
+ * `sessionData` (state registry) and `sessions` (which registers the
+ * `requestContext` / `requestHeader` / `toolHistory` state definitions).
+ *
+ * Deliberately no `tokenMeter`: its `measure()` insists on a `step/start` event
+ * before every `assistant/message`, and the compact fixtures here append
+ * assistant messages without step boundaries. A test that prices claims mounts
+ * {@link hostedContext} instead.
+ */
+export async function stateContext(): Promise<Context> {
+  const ctx = new Context()
+  await ctx.plugin(FixtureSessionDataService)
+  await ctx.plugin(SessionStore)
+  return ctx
+}
 
 /**
  * A kernel for tests that are NOT about the benefit floor.
@@ -131,8 +229,8 @@ export function appendEmptyToolResult(session: Session, callId: string, turn = 1
 }
 
 /** A session with `count` alternating user/assistant text messages inside one open turn. */
-export function buildTextSession(count: number, id: string = 'test-session'): Session {
-  const session = Session.create(id)
+export function buildTextSession(count: number, id: string = 'test-session', ctx?: Context): Session {
+  const session = createTestSession(id, ctx)
   appendTurn(session, 1)
   for (let index = 0; index < count; index += 1) {
     if (index % 2 === 0) appendUser(session, longText('msg', index))
@@ -143,7 +241,7 @@ export function buildTextSession(count: number, id: string = 'test-session'): Se
 
 /** Short (~87-char, fixed-length) counterpart to buildTextSession: small enough that several messages fit under one decompress page's char budget, so paging/limit assertions are stable (issue #112). Callers must size the session AND compressed range to clear the kernel's compress gates — see the tools.test.ts decompress-limit test. */
 export function buildShortTextSession(count: number): Session {
-  const session = Session.create('test-session')
+  const session = createTestSession('test-session')
   appendTurn(session, 1)
   for (let index = 0; index < count; index += 1) {
     const line = `short line ${String(index).padStart(3, '0')} ${'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(2)}`

@@ -5,6 +5,7 @@ import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import AcpCompactionEngine, { AcpCompactionEngine as Named } from '../src/index.ts'
 import { ACP_SYSTEM_PROMPT } from '../src/system-prompt.ts'
 import { eventsToCoreMessages, projectEvent } from '../src/messages.ts'
+import { hostedContext } from './helpers.ts'
 
 test('M0: AcpCompactionEngine mounts on a bare Cordis context', async () => {
   const ctx = new Context()
@@ -154,7 +155,11 @@ test('M1: tool/result preceding its assistant tool-call still resolves the name 
 // Verifies the `internal/service` retry listener registers the section once
 // the service appears later.
 test('M4: ACP system prompt section registers when systemPrompt service appears after engine', async () => {
-  const ctx = new Context()
+  // A ctx with the projection seam mounted but NO systemPrompt: on 0.3.0 the
+  // SystemPrompt service declares `inject = ['sessionProjections']`, so mounting
+  // it on a bare context installs nothing and `ctx.get('systemPrompt')` stays
+  // undefined forever.
+  const { ctx } = await hostedContext()
   // Mount the engine FIRST — systemPrompt is not yet available, so the retry
   // listener is registered in the else branch.
   ctx.plugin(AcpCompactionEngine as never)

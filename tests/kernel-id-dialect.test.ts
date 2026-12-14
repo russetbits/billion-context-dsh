@@ -20,12 +20,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { eventsToCoreMessages, surfaceEventsOf } from '../src/messages.ts'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import { createInitialState } from '../src/kernel/state.ts'
 import { defaultConfig, defaultCountTokens } from '../src/kernel/index.ts'
-import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolResult, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendEmptyToolResult, appendMultiToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
 
 /** The seq dialect the engine's projection is allowed to produce. */
 const SEQ_ID = /^\d+(#.*)?$/
@@ -33,7 +33,7 @@ const SEQ_ID = /^\d+(#.*)?$/
 const CONTENT_HASH_ID = /^h_[0-9a-f]{16}/
 
 function idDialectFixture(): Session {
-  const session = Session.create('id-dialect-fixture')
+  const session = createTestSession('id-dialect-fixture')
   appendTurn(session, 1)
   appendUser(session, longText('user', 1))
   appendAssistant(session, longText('assistant', 2))

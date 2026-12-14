@@ -11,7 +11,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   SUMMARY_FRAME_PREFIX,
@@ -23,7 +23,7 @@ import {
 } from '../src/messages.ts'
 import { readCompactionSummary, runCompactionTransaction } from '../src/region.ts'
 import { eventAtOf, sessionEventsOf } from '../src/session-events.ts'
-import { appendUser, buildTextSession } from './helpers.ts'
+import { appendUser, buildTextSession, createTestSession } from './helpers.ts'
 
 const ACP_EXTENSION_FIELDS = [
   'tier',
@@ -98,7 +98,7 @@ test('B1-2 creation-time framing: event and checkpoint node carry the SAME frame
 
 test('B1-3 projection-time framing covers legacy checkpoints (unprefixed nodes)', () => {
   // A legacy block written before the feature: plain-text checkpoint node, no frame.
-  const session: Session = Session.create('legacy-session')
+  const session: Session = createTestSession('legacy-session')
   session.append('turn/start', { turn: 1 })
   const event = session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'Legacy summary without prefix.' }],

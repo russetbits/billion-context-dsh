@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
 import { hideCompressToolPair } from '../src/region.ts'
-import { appendTurn, appendToolCall, appendToolResult, appendUser, longText } from './helpers.ts'
+import { appendTurn, appendToolCall, appendToolResult, appendUser, createTestSession, longText } from './helpers.ts'
 
 // A call id is not an identity. PTC / code mode (hard-won rule 21) reaches the ACP
 // tools through `await tools.compress({…})` inside ONE `run_code` call, and the
@@ -37,7 +37,7 @@ function visibleSeqs(session: Session): number[] {
 }
 
 test('PTC-HIDE-1: a run_code row that embeds tools.compress must never be hidden', () => {
-  const session = Session.create('ptc-pair')
+  const session = createTestSession('ptc-pair')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendCallNode(session, 'call-rc', 'run_code', 'const a = await tools.bash({ command: "ls" });\nreturn await tools.compress({ content: [{ startSeq: 2, endSeq: 4, summary: "the whole earlier exchange" }] })')
@@ -56,7 +56,7 @@ test('PTC-HIDE-1: a run_code row that embeds tools.compress must never be hidden
 })
 
 test('PTC-HIDE-2: an empty-name call row still hides (the shape the projection writes when the host omits a name)', () => {
-  const session = Session.create('empty-name-pair')
+  const session = createTestSession('empty-name-pair')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendCallNode(session, 'call-x', '', 'await tools.compress({ content: [] })')
@@ -71,7 +71,7 @@ test('PTC-HIDE-2: an empty-name call row still hides (the shape the projection w
 })
 
 test('PTC-HIDE-4: a row naming some other tool is never ours, even when its id matches', () => {
-  const session = Session.create('other-tool-pair')
+  const session = createTestSession('other-tool-pair')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendCallNode(session, 'call-b', 'bash', 'await tools.compress({ content: [] })')
@@ -86,7 +86,7 @@ test('PTC-HIDE-4: a row naming some other tool is never ours, even when its id m
 })
 
 test('PTC-HIDE-3: a row naming compress keeps hiding — the control that keeps the fix honest', () => {
-  const session = Session.create('native-pair')
+  const session = createTestSession('native-pair')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendToolCall(session, 'compressing history', 'call-c', 1, 1, 'compress')
@@ -123,7 +123,7 @@ function appendRunCode(session: Session, callId: string, args: unknown): { callS
 }
 
 test('PTC-HIDE-5: a run_code program holding only compress is hidden with its result', () => {
-  const session = Session.create('ptc-exclusive')
+  const session = createTestSession('ptc-exclusive')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   const { callSeq, resultSeq } = appendRunCode(session, 'call-e', {
@@ -139,7 +139,7 @@ test('PTC-HIDE-5: a run_code program holding only compress is hidden with its re
 })
 
 test('PTC-HIDE-6: the same program with any other tool call is mixed and stays verbatim', () => {
-  const session = Session.create('ptc-mixed')
+  const session = createTestSession('ptc-mixed')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   const { callSeq, resultSeq } = appendRunCode(session, 'call-m', {
@@ -157,13 +157,13 @@ test('PTC-HIDE-6: the same program with any other tool call is mixed and stays v
 })
 
 test('PTC-HIDE-7: call arguments arrive as an object as well as a JSON string', () => {
-  const session = Session.create('ptc-args-shapes')
+  const session = createTestSession('ptc-args-shapes')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   const asObject = appendRunCode(session, 'call-o', { code: 'await tools.compress({ content: [] })', description: 'x' })
   assert.equal(hideCompressToolPair(session, 'call-o', asObject.resultSeq), true, 'object arguments are readable')
 
-  const session2 = Session.create('ptc-args-string')
+  const session2 = createTestSession('ptc-args-string')
   appendTurn(session2, 1)
   appendUser(session2, longText('q', 0))
   const asString = appendRunCode(session2, 'call-s', JSON.stringify({ code: 'await tools.compress({ content: [] })', description: 'x' }))
@@ -177,7 +177,7 @@ test('PTC-HIDE-8: an unreadable, empty or decoy-marked program is mixed, never h
     ['no-tool-call', { code: 'return 1 + 1' }],
     ['comment-decoy', { code: '// tools.bash({ command: "ls" })\nawait tools.compress({ content: [] })' }],
   ] as const) {
-    const session = Session.create(`ptc-decoy-${name}`)
+    const session = createTestSession(`ptc-decoy-${name}`)
     appendTurn(session, 1)
     appendUser(session, longText('q', 0))
     const { callSeq, resultSeq } = appendRunCode(session, `call-${name}`, args)

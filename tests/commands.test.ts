@@ -11,12 +11,12 @@ import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { acpCommand } from '../src/commands.ts'
 import type { ToolEnvironment } from '../src/tools.ts'
 import { DEFAULT_CONTEXT_WINDOW, type AcpWindow } from '../src/window.ts'
-import { appendAssistant, appendTurn, appendUser, longText, testCore } from './helpers.ts'
+import { appendAssistant, appendTurn, appendUser, createTestSession, longText, stateContext, testCore } from './helpers.ts'
 
 function makeEnv(limit = 128000, windowFor?: (agent: Agent) => Promise<AcpWindow>): ToolEnvironment {
   return {
@@ -36,8 +36,8 @@ function makeEnv(limit = 128000, windowFor?: (agent: Agent) => Promise<AcpWindow
 }
 
 /** A session with `count` alternating user/assistant text messages inside one open turn. */
-function buildSession(count: number): Session {
-  const session = Session.create('test-session')
+function buildSession(count: number, ctx?: Context): Session {
+  const session = createTestSession('test-session', ctx)
   appendTurn(session, 1)
   for (let index = 0; index < count; index += 1) {
     if (index % 2 === 0) appendUser(session, longText('msg', index))
@@ -46,12 +46,12 @@ function buildSession(count: number): Session {
   return session
 }
 
-function fakeAgent(session: Session): Agent {
+function fakeAgent(session: Session, ctx: Context = new Context()): Agent {
   return {
     id: session.id,
     session,
     options: { provider: 'test-provider', model: 'test-model' },
-    ctx: new Context(),
+    ctx,
   } as unknown as Agent
 }
 
@@ -264,9 +264,12 @@ test('M4: /acp-prune compress stamps the summary with the LIVE route, not stale 
   // summary's provenance off agent.options, which points at the route the
   // session just left after a mid-session model switch.
   const env = makeEnv(128000)
-  const session = buildSession(12)
+  // A hosted ctx: `requestContext()` reads REGISTERED Session state on 0.3.0,
+  // so the detached fixture needs the real `sessionData` service behind it.
+  const ctx = await stateContext()
+  const session = buildSession(12, ctx)
   session.append('request/context', { provider: 'live-provider', model: 'live-model' })
-  await runAcp(env, fakeAgent(session), 'compress 1 5 Authentication system: JWT access tokens with 15 minute expiry, refresh tokens in Redis with 30 day TTL.')
+  await runAcp(env, fakeAgent(session, ctx), 'compress 1 5 Authentication system: JWT access tokens with 15 minute expiry, refresh tokens in Redis with 30 day TTL.')
 
   const summaryEvent = session.snapshotEvents().find((event) => event.type === 'compaction/summary')
   assert.ok(summaryEvent, 'compaction/summary landed')

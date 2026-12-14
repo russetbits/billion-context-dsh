@@ -34,7 +34,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { classifySurfaceEvent, isRealUserTurn } from '../src/messages.ts'
 import { acpCommand } from '../src/commands.ts'
@@ -42,7 +42,7 @@ import { buildCompressibleSeqRanges, guardedSurfaceSeqsOf, newestInstructionSeqs
 import { guardedRowsInSpan, makeTools, protectedRowRejectionNote, type ToolEnvironment } from '../src/tools.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { sessionEventsOf } from '../src/session-events.ts'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, buildTextSession, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 /** The exact source shape the host stamps on injected AGENTS.md rows. */
 function instructionSource(scope: string, version: string): Record<string, unknown> {
@@ -129,7 +129,7 @@ test('PR1: classifySurfaceEvent buckets host policy rows; real content stays rea
 })
 
 test('PR1: the range table splits at instruction rows — no offered range contains one', () => {
-  const session = Session.create('barrier')
+  const session = createTestSession('barrier')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1 — before the barrier
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -150,7 +150,7 @@ test('PR1: the range table splits at instruction rows — no offered range conta
 })
 
 test('PR1: the barrier (not the newest-row pin) excludes NON-newest instruction rows', () => {
-  const session = Session.create('barrier-nonnewest')
+  const session = createTestSession('barrier-nonnewest')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -183,7 +183,7 @@ test('PR1: the barrier (not the newest-row pin) excludes NON-newest instruction 
 })
 
 test('PR1: engine-authored metadata rows stay foldable — a nudge echo never splits a segment', () => {
-  const session = Session.create('metadata-fold')
+  const session = createTestSession('metadata-fold')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -208,7 +208,7 @@ test('PR1: engine-authored metadata rows stay foldable — a nudge echo never sp
 })
 
 test('PR1: tail-scan regression — the REAL last user message is protected, not the injected row', () => {
-  const session = Session.create('tail-scan')
+  const session = createTestSession('tail-scan')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1 — real, first
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -230,7 +230,7 @@ test('PR1: tail-scan regression — the REAL last user message is protected, not
 })
 
 test('PR1: newestInstructionSeqsOf groups per scope — one newest per file, worktrees tracked separately', () => {
-  const session = Session.create('scopes')
+  const session = createTestSession('scopes')
   appendTurn(session, 1)
   const rootV1 = appendInstruction(session, '.\u0000AGENTS.md', 'v1')
   const wtV1 = appendInstruction(session, 'worktrees/feat-x\u0000AGENTS.md', 'v1')
@@ -247,7 +247,7 @@ test('PR1: newestInstructionSeqsOf groups per scope — one newest per file, wor
 })
 
 test('PR1+#185: guardedSurfaceSeqsOf keeps CURRENT agent-instructions rows AND the newest visible skill catalog', () => {
-  const session = Session.create('guarded')
+  const session = createTestSession('guarded')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   const stale = appendInstruction(session, '.\u0000AGENTS.md', 'v1')
@@ -274,7 +274,7 @@ test('PR1: current-instruction-row gate — pure helpers pin the rejection', () 
 
   // The note reads each hit off the log to name the per-channel WHY (issue
   // #185): seq 5 = current AGENTS.md row, seq 6 = the newest skill catalog.
-  const noteSession = Session.create('note-fixture')
+  const noteSession = createTestSession('note-fixture')
   appendTurn(noteSession, 1)                             // seq 0
   appendUser(noteSession, longText('q0', 0))             // seq 1
   appendAssistant(noteSession, longText('a0', 1), 1, 1)  // seq 2
@@ -301,7 +301,7 @@ test('PR1: current-instruction-row gate — pure helpers pin the rejection', () 
 
 test('PR1: handleCompress REJECTS a manual range covering a current instruction row; stale copies still compress', async () => {
   const env = makeEnv()
-  const session = Session.create('wiring')
+  const session = createTestSession('wiring')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -352,7 +352,7 @@ test('PR1: handleCompress REJECTS a manual range covering a current instruction 
 
   // Negative: a plain session without any instruction rows — the gate never
   // fires (guards against false positives from the gate itself).
-  const plain = Session.create('wiring-plain')
+  const plain = createTestSession('wiring-plain')
   appendTurn(plain, 1)
   for (let index = 0; index < 12; index += 1) {
     if (index % 2 === 0) appendUser(plain, longText('msg', index))
@@ -382,7 +382,7 @@ test('PR1: handleCompress REJECTS a manual range covering a current instruction 
 
 test('PR1: /acp-prune compress rejects a current instruction row exactly like the tool; stale copies still compress', async () => {
   const env = makeEnv()
-  const session = Session.create('command-gate')
+  const session = createTestSession('command-gate')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -427,7 +427,7 @@ test('PR1: /acp-prune compress rejects a current instruction row exactly like th
 })
 
 test('PR1: the guard probes the POSITIONAL span, not the numeric interval (issue #71 review B1)', () => {
-  const session = Session.create('nonmonotonic-guard')
+  const session = createTestSession('nonmonotonic-guard')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -466,7 +466,7 @@ test('PR1: the guard probes the POSITIONAL span, not the numeric interval (issue
 })
 
 test('PR1: host CONTENT plugin rows fold like main — neither policy nor the user speaking', () => {
-  const session = Session.create('real-plugin-rows')
+  const session = createTestSession('real-plugin-rows')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   appendAssistant(session, longText('a0', 1), 1, 1)
@@ -504,7 +504,7 @@ test('an earlier pass: a per-step time-context notice is foldable, so it no long
     sections: [{ name: 'time-context', text: `Time sampled while preparing turn ${i + 1}, step 1: 2026-11-28T13:43:50+08:00[Asia/Shanghai]` }],
   })
   const build = (noticeCount: number): { session: Session; notices: number[] } => {
-    const session = Session.create(`time-context-folds-${noticeCount}`)
+    const session = createTestSession(`time-context-folds-${noticeCount}`)
     appendTurn(session, 1)
     appendUser(session, longText('q0', 0))
     appendAssistant(session, longText('a0', 1), 1, 1)
@@ -534,7 +534,7 @@ test('an earlier pass: a per-step time-context notice is foldable, so it no long
 })
 
 test('PR1: an identity-less instruction row is never guarded (issue #71 review S3)', () => {
-  const session = Session.create('legacy-instruction-row')
+  const session = createTestSession('legacy-instruction-row')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   appendAssistant(session, longText('a0', 1), 1, 1)
@@ -556,7 +556,7 @@ test('PR1: an identity-less instruction row is never guarded (issue #71 review S
 test('PR1: the rejection names the compressible slices so the model can re-cut instead of retrying', () => {
   // Hits beyond this small fixture's log exercise the generic-reason fallback:
   // eventAtOf returns undefined for unknown seqs, so neither channel is named.
-  const session = Session.create('note-slices')
+  const session = createTestSession('note-slices')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   const note = protectedRowRejectionNote(10, 40, [20], [10, 11, 12, 20, 30, 31], session)
@@ -569,7 +569,7 @@ test('PR1: the rejection names the compressible slices so the model can re-cut i
 })
 
 test('PR: guardedSurfaceSeqsOf guards the newest real user turn', () => {
-  const session = Session.create('user-guard')
+  const session = createTestSession('user-guard')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))            // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1) // seq 2
@@ -582,7 +582,7 @@ test('PR: guardedSurfaceSeqsOf guards the newest real user turn', () => {
 })
 
 test('PR #196: the rejection note distinguishes user-turn hits from instruction-row hits', () => {
-  const session = Session.create('note-variants')
+  const session = createTestSession('note-variants')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                 // seq 1
   appendInstruction(session, '.\u0000AGENTS.md', 'v1')   // seq 2 — current copy
@@ -606,7 +606,7 @@ test('PR #196: the rejection note distinguishes user-turn hits from instruction-
 
 test('PR #196: handleCompress hard-rejects a span covering the newest real user turn; the re-cut lands', async () => {
   const env = makeEnv()
-  const session = Session.create('user-turn-gate')
+  const session = createTestSession('user-turn-gate')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                // seq 1
   appendAssistant(session, longText('a0', 1), 1, 1)     // seq 2
@@ -711,7 +711,7 @@ function appendHostRow(session: Session, source: Record<string, unknown>, text =
 }
 
 test('an earlier pass: goal rounds and scheduled deliveries are protected real turns; host notices are foldable metadata', () => {
-  const session = Session.create('deliveries')
+  const session = createTestSession('deliveries')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))
   const q0 = sessionEventsOf(session).length - 1 // the first appended row after turn/start
@@ -750,7 +750,7 @@ test('an earlier pass: goal rounds and scheduled deliveries are protected real t
 
   // The protection consequence: a goal round that IS the newest real user turn
   // anchors the tail, so it is guarded and never offered for folding.
-  const live = Session.create('goal-is-last')
+  const live = createTestSession('goal-is-last')
   appendTurn(live, 1)
   appendUser(live, longText('q', 0))
   const human = sessionEventsOf(live).length - 1

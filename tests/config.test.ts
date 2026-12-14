@@ -2,14 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createCore, defaultConfig, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { kernelConfigFor, type KernelConfigInput } from '../src/config.ts'
 import { defaultCountTokens } from '../src/kernel/index.ts'
 import { buildNudge } from '../src/nudge.ts'
 import { AcpStateStore } from '../src/state.ts'
 import { resolveAcpConfig } from '../src/index.ts'
-import { appendTurn, appendUser, buildTextSession, testCore } from './helpers.ts'
+import { appendTurn, appendUser, buildTextSession, createTestSession, testCore } from './helpers.ts'
 
 test('config: defaults equal the kernel defaults', () => {
   const config = kernelConfigFor({ modelContextLimit: 128000 } as KernelConfigInput)
@@ -66,7 +66,7 @@ function envOf(extra: Partial<KernelConfigInput>) {
 
 /** 12 large messages ≈ 60K estimated tokens, compressible content well over the kernel threshold. */
 function bigSession(): Session {
-  const session = Session.create('big-session')
+  const session = createTestSession('big-session')
   appendTurn(session, 1)
   const text = 'JWT access tokens with fifteen minute expiry and refresh tokens stored in Redis with thirty day TTL. '.repeat(600)
   for (let index = 0; index < 12; index += 1) {

@@ -10,8 +10,8 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
-import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, longText, wholeSurfaceRangeView } from './helpers.ts'
+import type { Session } from '@deepseek-ai/dsh-session'
+import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 import { buildCompressibleSeqRanges } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
 import { spillPathsOfEvent } from '../src/messages.ts'
@@ -31,7 +31,7 @@ const TRUNCATED_SPILL = '{ "kind": "foreground", "stdout": { "truncated": true, 
 const PLAIN = JSON.stringify({ kind: 'foreground', stdout: { text: longText('plain', 6), truncated: false } })
 
 function spillFixture(id: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1) + longText('u1b', 2))
   appendToolCall(session, longText('a2', 3), 'c1')
@@ -54,7 +54,7 @@ function spillFixture(id: string): Session {
 }
 
 test('a result that only DOCUMENTS the field is not counted as spilled', () => {
-  const session = Session.create('spill-prose')
+  const session = createTestSession('spill-prose')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendToolCall(session, longText('a2', 3), 'p1')
@@ -64,7 +64,7 @@ test('a result that only DOCUMENTS the field is not counted as spilled', () => {
 })
 
 test('a path carrying escaped quotes survives the structural parse', () => {
-  const session = Session.create('spill-escaped')
+  const session = createTestSession('spill-escaped')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendToolCall(session, longText('a2', 3), 'e1')
@@ -84,7 +84,7 @@ test('spill file names are read out of the tool result JSON', () => {
 })
 
 test('the spill gate is keyed on the JSON shape, not on where the key sits', () => {
-  const session = Session.create('spill-shapes')
+  const session = createTestSession('spill-shapes')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   // Nested one level down and pretty-printed with other keys first: both are
@@ -123,7 +123,7 @@ test('the range table marks spilled rows and says they are re-readable', () => {
 // delimited slice used to stop at that inner `}`, so the parse failed AND the fallback
 // searched a substring that no longer held the key. Both read as "no spill" on a real spill.
 test('a decorated wrapper yields its spill path despite the uppercase key and inner braces', () => {
-  const session = Session.create('spill-inner-brace')
+  const session = createTestSession('spill-inner-brace')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendToolCall(session, longText('a2', 3), 'b1')
@@ -138,7 +138,7 @@ test('a decorated wrapper yields its spill path despite the uppercase key and in
 })
 
 test('an undelimited wrapper and a decorated header quoting the key claim nothing', () => {
-  const session = Session.create('spill-conservative')
+  const session = createTestSession('spill-conservative')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendToolCall(session, longText('a2', 3), 'c1')
@@ -165,7 +165,7 @@ const PROSE_TAIL =
   '(Omitted 48373 bytes. Full formatted result stored at: /tmp/dsh-spill-T8N2R/session-SPILLTEST/6a1f8d3c0b47-bash.txt. Use read with offset/limit, or grep this path to search within it.)'
 
 function oneResult(id: string, text: string): Session {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendToolCall(session, longText('a2', 2), 'c1')
@@ -220,7 +220,7 @@ test('prose that only QUOTES the notice, or names no spill directory, is not a s
 })
 
 test('the prose scan is limited to tool results', () => {
-  const session = Session.create('spill-user-row')
+  const session = createTestSession('spill-user-row')
   appendTurn(session, 1)
   appendUser(session, 'Here is what the host printed: ' + PROSE_TAIL)
   const userRows = session.snapshotEvents().filter((event) => event.type === 'user/message')
@@ -228,7 +228,7 @@ test('the prose scan is limited to tool results', () => {
 })
 
 test('the plural spillPaths array is read structurally and from truncated JSON', () => {
-  const session = Session.create('spill-plural')
+  const session = createTestSession('spill-plural')
   appendTurn(session, 1)
   appendUser(session, longText('u1', 1))
   appendToolCall(session, longText('a2', 2), 'j1')

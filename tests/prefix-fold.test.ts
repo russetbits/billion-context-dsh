@@ -26,9 +26,9 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { testCore } from './helpers.ts'
+import { createTestSession, testCore } from './helpers.ts'
 import { createCore, type CompressionCore } from '../src/kernel/index.ts'
-import { Session } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import { kernelConfigFor } from '../src/config.ts'
 import { allLogMessages } from '../src/messages.ts'
@@ -113,7 +113,7 @@ function activeCarriers(session: Session) {
 
 /** gap(2) | work -> b1 | tail(5 = exactly the protected window). */
 async function oneBlockFixture(id: string): Promise<{ session: Session; env: ToolEnvironment; gap: { start: number; end: number } }> {
-  const session = Session.create(id)
+  const session = createTestSession(id)
   const env = makeEnv()
   appendTurn(session, 1)
   const gap = segment(session, 'gap', 10, 2)
@@ -139,7 +139,7 @@ test('P-1: one block plus the gap in front of it is one span that ends on the bl
 
 // ---------------------------------------------------------------- P-2
 test('P-2: three blocks and the gaps between them are all in ONE range', async () => {
-  const session = Session.create('prefix-three')
+  const session = createTestSession('prefix-three')
   const env = makeEnv()
   appendTurn(session, 1)
   const works: Array<{ start: number; end: number }> = []
@@ -180,7 +180,7 @@ test('P-3: exactly one rewrite point — one compaction start for the whole pref
 
 // ---------------------------------------------------------------- P-4
 test('P-4: a block that is no longer active is not elected again', async () => {
-  const session = Session.create('prefix-distilled')
+  const session = createTestSession('prefix-distilled')
   const env = makeEnv()
   appendTurn(session, 1)
   const work1 = segment(session, 'w1', 10, 2)
@@ -217,7 +217,7 @@ test('P-5: the protected tail never enters the prefix', async () => {
 
 // ---------------------------------------------------------------- P-6
 test('P-6: below the floor the fold is refused with an executable next step', async () => {
-  const session = Session.create('prefix-floor')
+  const session = createTestSession('prefix-floor')
   // The fixture folds its own block with the floor OFF; the SAME store then answers
   // a condense under a floor of min(16K, max(8K, 0.9 × 16000)) = 14400, on a surface
   // the fold would sink well below — so the only thing that can refuse it is the floor.
@@ -256,7 +256,7 @@ test('P-6: below the floor the fold is refused with an executable next step', as
 
 // ---------------------------------------------------------------- P-7
 test('P-7: an empty prefix is a miss, not an empty fold', () => {
-  const session = Session.create('prefix-empty')
+  const session = createTestSession('prefix-empty')
   const env = makeEnv()
   appendTurn(session, 1)
   appendUser(session, 'short question')
@@ -268,7 +268,7 @@ test('P-7: an empty prefix is a miss, not an empty fold', () => {
 
 // ---------------------------------------------------------------- P-8 (regression anchor)
 test('P-8: 50 carriers + 45 gaps land as ONE range, ONE block, ONE note (shape anchor, not a 50-to-1 promise)', async () => {
-  const session = Session.create('prefix-50')
+  const session = createTestSession('prefix-50')
   const env = makeEnv()
   appendTurn(session, 1)
   const CARRIERS = 50
@@ -304,7 +304,7 @@ test('P-8: 50 carriers + 45 gaps land as ONE range, ONE block, ONE note (shape a
 
 // ---------------------------------------------------------------- P-9
 test('P-9: a gap AFTER the last carrier becomes its own gap-only range and also lands', async () => {
-  const session = Session.create('prefix-tail-gap')
+  const session = createTestSession('prefix-tail-gap')
   const env = makeEnv()
   appendTurn(session, 1)
   const gap = segment(session, 'gap', 10, 2)

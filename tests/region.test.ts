@@ -1,6 +1,5 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { checkpointCompactionIdOf, isCheckpointNode } from '../src/messages.ts'
@@ -21,21 +20,21 @@ import {
   shadowedSeqsOf,
   stripOrphanedSurfaceToolMessages,
 } from '../src/region.ts'
-import { appendTurn, appendToolCall, appendToolResult, appendEmptyToolResult, appendMultiToolCall, appendUser, appendAssistant, buildTextSession, longText, wholeSurfaceRangeView } from './helpers.ts'
+import { appendTurn, appendToolCall, appendToolResult, appendEmptyToolResult, appendMultiToolCall, appendUser, appendAssistant, buildTextSession, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 
 test('M2: AcpStateStore initialises one state per session', () => {
   const store = new AcpStateStore()
-  const session = Session.create('s1')
+  const session = createTestSession('s1')
   const first = store.stateFor(session)
   assert.equal(store.stateFor(session), first, 'same session returns the cached state')
-  const other = Session.create('s2')
+  const other = createTestSession('s2')
   assert.notEqual(store.stateFor(other), first, 'different session gets its own state')
   store.delete(session)
   assert.notEqual(store.stateFor(session), first, 'delete drops the cache')
 })
 
 test('M5: findOpenTurn / assertNoActiveCompaction track the durable lock', () => {
-  const session = Session.create('s')
+  const session = createTestSession('s')
   assert.equal(findOpenTurn(session.snapshotEvents()), null)
   appendTurn(session, 1)
   assert.equal(findOpenTurn(session.snapshotEvents()), 1)
@@ -364,7 +363,16 @@ test('M5: a failure after compaction/start still writes a compensating compactio
   const originalAppend = session.append.bind(session)
   const patched = session as unknown as { append: (...args: unknown[]) => unknown }
   patched.append = (...args: unknown[]) => {
-    if (args[0] === 'user/message') throw new Error('simulated: surface replace rejected by host')
+    // Two host append shapes: the single form `append(type, data, options)` and
+    // the batch form `append([[type, data, options], ...])` that
+    // src/region.ts uses for its transaction writes. Recognise both, or the
+    // injection silently never fires and the test asserts on a transaction
+    // that was never rejected.
+    const first = args[0]
+    const single = first === 'user/message'
+    const batched = Array.isArray(first)
+      && first.some((entry) => Array.isArray(entry) && entry[0] === 'user/message')
+    if (single || batched) throw new Error('simulated: surface replace rejected by host')
     return originalAppend(...(args as Parameters<typeof originalAppend>))
   }
   try {
@@ -386,7 +394,7 @@ test('M5: a failure after compaction/start still writes a compensating compactio
 })
 
 test('M5: tool-call ranges are auto-adjusted to balanced edges', () => {
-  const session = Session.create('pair')
+  const session = createTestSession('pair')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendToolCall(session, 'calling', 'call_1')
@@ -407,7 +415,7 @@ test('M5: tool-call ranges are auto-adjusted to balanced edges', () => {
 })
 
 test('M5: multi-tool-call messages anchor compress ranges directly (issue #155)', () => {
-  const session = Session.create('multi')
+  const session = createTestSession('multi')
   appendTurn(session, 1)
   appendUser(session, longText('msg', 0))                     // seq 1
   appendMultiToolCall(session, 'plan', ['c1', 'c2'], 1, 1)   // seq 2 (sub-ids 2#c1/2#c2)
@@ -430,7 +438,7 @@ test('M5: multi-tool-call messages anchor compress ranges directly (issue #155)'
 })
 
 test('M5: consumed parallel clusters with empty results resolve (issue #155)', () => {
-  const session = Session.create('deadzone')
+  const session = createTestSession('deadzone')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                            // seq 1
   appendMultiToolCall(session, 'plan', ['a', 'b'], 1, 1)            // seq 2
@@ -455,7 +463,7 @@ test('M5: consumed parallel clusters with empty results resolve (issue #155)', (
 })
 
 test('M5: a dead zone behind a spliced checkpoint resolves (issue #155)', () => {
-  const session = Session.create('cp-deadzone')
+  const session = createTestSession('cp-deadzone')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                            // seq 1
   appendMultiToolCall(session, 'plan', ['c1', 'c2'], 1, 1)          // seq 2
@@ -479,7 +487,7 @@ test('M5: a dead zone behind a spliced checkpoint resolves (issue #155)', () => 
 })
 
 test('M5: pass-2 expansion must not cross a checkpoint into value-reversed seqs', () => {
-  const session = Session.create('nonmono')
+  const session = createTestSession('nonmono')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                           // seq 1
   appendMultiToolCall(session, 'plan', ['c1', 'c2', 'c3', 'c4'])   // seq 2 (4 calls: no bare ref)
@@ -510,7 +518,7 @@ test('M5: pass-2 expansion must not cross a checkpoint into value-reversed seqs'
 })
 
 test('M5: range rows bounded by multi-call sub-ids survive ref translation (issue #155)', () => {
-  const session = Session.create('subid-row')
+  const session = createTestSession('subid-row')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                     // seq 1
   appendMultiToolCall(session, 'plan', ['c1', 'c2'], 1, 1)   // seq 2 (sub-ids 2#c1/2#c2)
@@ -556,7 +564,7 @@ test('M5: ledger backfills shadowedTokenCount for legacy blocks written as 0', (
 })
 
 test('M5: stripOrphanedSurfaceToolMessages removes orphan results and orphan calls', () => {
-  const session = Session.create('orphans')
+  const session = createTestSession('orphans')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                // seq 1
   appendToolResult(session, 'orphan result', 'result-orphan') // seq 2 (no call anywhere before it)
@@ -588,7 +596,7 @@ test('M5: buildCompressibleSeqRanges carries kernel-parity toolPct and oldest-fi
   // breaking the segment), then an assistant reply + tool pair. The range
   // table must report the tool share per range (kernel `toolPct` parity) and
   // order ranges oldest-first (stable across turns, kernel `oldest first`).
-  const session = Session.create('toolpct')
+  const session = createTestSession('toolpct')
   appendTurn(session, 1)
   appendUser(session, longText('q0', 0))                  // seq 1 — text segment
   appendAssistant(session, longText('a0', 1), 1, 1)       // seq 2 — text segment
@@ -608,7 +616,7 @@ test('M5: buildCompressibleSeqRanges carries kernel-parity toolPct and oldest-fi
 })
 
 test('M5: stripOrphanedSurfaceToolMessages preserves an in-flight tool call', () => {
-  const session = Session.create('in-flight')
+  const session = createTestSession('in-flight')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendToolCall(session, 'running compress', 'call-acp') // result not appended yet
@@ -620,7 +628,7 @@ test('M5: stripOrphanedSurfaceToolMessages preserves an in-flight tool call', ()
 })
 
 test('M5: hideCompressToolPair removes the compress call/result from the invalid surface', () => {
-  const session = Session.create('compress-pair')
+  const session = createTestSession('compress-pair')
   appendTurn(session, 1)
   appendUser(session, longText('old', 0))                       // seq 1
   appendToolCall(session, 'compressing history', 'call-acp', 1, 1, 'compress') // seq 2 (the compress tool call)
@@ -658,7 +666,7 @@ test('M5: hideCompressToolPair removes the compress call/result from the invalid
 })
 
 test('M5: stripOrphanedSurfaceToolMessages prunes legacy broken pairs (call → summary → result)', () => {
-  const session = Session.create('broken-pair')
+  const session = createTestSession('broken-pair')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))                                   // seq 1
   appendToolCall(session, 'compress call', 'call-broken')                 // seq 2
@@ -677,7 +685,7 @@ test('M5: stripOrphanedSurfaceToolMessages prunes legacy broken pairs (call → 
 })
 
 test('M5: stripOrphanedSurfaceToolMessages keeps healthy multi-call pairs', () => {
-  const session = Session.create('multi-call')
+  const session = createTestSession('multi-call')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendMultiToolCall(session, 'compress + other', ['call-a', 'call-b'])
@@ -689,7 +697,7 @@ test('M5: stripOrphanedSurfaceToolMessages keeps healthy multi-call pairs', () =
 })
 
 test('M5: openToolCallIds reports exactly the in-flight calls', () => {
-  const session = Session.create('open-calls')
+  const session = createTestSession('open-calls')
   appendTurn(session, 1)
   appendUser(session, longText('q', 0))
   appendToolCall(session, 'compress', 'call-acp')
@@ -700,7 +708,7 @@ test('M5: openToolCallIds reports exactly the in-flight calls', () => {
 })
 
 test('M5: hideCompressToolPair refuses a multi-call node (hiding would orphan siblings)', () => {
-  const session = Session.create('multi-call-hide')
+  const session = createTestSession('multi-call-hide')
   appendTurn(session, 1)
   appendUser(session, longText('old', 0))
   appendMultiToolCall(session, 'compress + other', ['call-acp', 'call-other'])
@@ -712,7 +720,7 @@ test('M5: hideCompressToolPair refuses a multi-call node (hiding would orphan si
 })
 
 test('M5: deferCompressPairHide lands the hide on the microtask queue', async () => {
-  const session = Session.create('deferred-hide')
+  const session = createTestSession('deferred-hide')
   appendTurn(session, 1)
   appendUser(session, longText('old', 0))                    // seq 1
   appendToolCall(session, 'compressing history', 'call-acp', 1, 1, 'compress') // seq 2

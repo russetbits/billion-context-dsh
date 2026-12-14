@@ -3,7 +3,11 @@ import { decodeSessionLog } from '../lib/zstd-frames.mjs'
 import { readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { assertReleasedEventPayload, assertReleasedV1Header } from '@deepseek-ai/dsh-session-format-v0-to-v1'
-import { foldSurface, decodeSeqRanges } from '@deepseek-ai/dsh-session'
+// DSH 0.3.0 split the session package: `foldSurface` now lives in the Session
+// store package (which also owns the `Session` class), while the pure event and
+// seq-range helpers stayed in `@deepseek-ai/dsh-session`.
+import { foldSurface } from '@deepseek-ai/dsh-session-store'
+import { decodeSeqRanges } from '@deepseek-ai/dsh-session'
 const scenarioNames = ['basic-compress', 'condense-handoff', 'nudge-rhythm', 'growth-floor-small-window', 'compress-then-decompress', 'acp-status', 'overflow-recovery', 'jsonl-compress']
 const countsOf = (events) => {
   const starts = events.filter((event) => event.type === 'compaction/start').length
