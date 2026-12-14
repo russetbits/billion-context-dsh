@@ -17,6 +17,7 @@ import { truncateLargeToolOutputs } from "./truncate-tools.ts";
 import { hideConsumedCompressCalls } from "./hide-consumed.ts";
 import { activeBlockSpans, resolveBlockSpan } from "./block-map.ts";
 import {
+  ALWAYS_PROTECTED_TOOLS,
   collectLatestProtected,
   hasMediaPayload,
   isMessageLatestProtected,
@@ -105,6 +106,8 @@ export interface ApplyCompressionInput {
   state: CompressionState;
   config: Config;
   protectedMessageIds?: Set<string>;
+  /** Host tokenizer for the summary-length check (falls back to the default heuristic). */
+  countTokens?: (text: string) => number;
 }
 
 /**
@@ -203,11 +206,11 @@ function tierActionHint(config: Config, state: CompressionState): string {
   if (!config.tiers.enabled) return "";
   const t2 = activeBlocks(state).filter((b) => b.tier === 2);
   if (t2.length >= config.tiers.tier3Trigger) {
-    return ` Tier condensation is actionable now: compress({ content: [{ startId: "${t2[0]!.blockId}", endId: "${t2[t2.length - 1]!.blockId}", summary: "...", topic: "..." }] }) merges those tier-2 blocks into one tier-3 block.`;
+    return ` Tier condensation is actionable now: compress({ content: [{ startSeq: "${t2[0]!.blockId}", endSeq: "${t2[t2.length - 1]!.blockId}", summary: "...", topic: "..." }] }) merges those tier-2 blocks into one tier-3 block.`;
   }
   const t1 = activeBlocks(state).filter((b) => b.tier === 1);
   if (t1.length >= config.tiers.tier2Trigger) {
-    return ` Tier distillation is actionable now: compress({ content: [{ startId: "${t1[0]!.blockId}", endId: "${t1[t1.length - 1]!.blockId}", summary: "...", topic: "..." }] }) merges those tier-1 blocks into one tier-2 block.`;
+    return ` Tier distillation is actionable now: compress({ content: [{ startSeq: "${t1[0]!.blockId}", endSeq: "${t1[t1.length - 1]!.blockId}", summary: "...", topic: "..." }] }) merges those tier-1 blocks into one tier-2 block.`;
   }
   return "";
 }
@@ -302,8 +305,12 @@ function applyRefolds(input: {
   runId: string;
   config: Config;
   blockIds: string[];
+  countTokens?: (text: string) => number;
 }): void {
-  validateSummaryLength(input.spec, input.config.compress);
+  // Carry the host tokenizer so the refold path measures the summary the SAME way
+  // the create path does (`SingleRangeInput.countTokens`): one text must not pass
+  // one entry point and fail the other (audit 2026-12-15).
+  validateSummaryLength(input.spec, input.config.compress, input.countTokens);
   const targets = new Set(input.blockIds);
   input.state.blocks = input.state.blocks.map((block) =>
     targets.has(block.blockId)
@@ -599,6 +606,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
               runId,
               config: input.config,
               blockIds: decision.blocks.map((block) => block.blockId),
+              countTokens: input.countTokens,
             });
             blocksCreated += decision.blocks.length;
           } catch (error) {
@@ -1078,6 +1086,18 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     (id) => !input.preExistingCoverage.has(id),
   );
 
+  // The compress tool's own call/result rows are protected by DESIGN
+  // (ALWAYS_PROTECTED_TOOLS), not by a block and not by the protected zone.
+  // Counting them here lets validateCompressionRange name that situation
+  // instead of blaming checkpoint/block coverage (audit 2026-12-15, round 3).
+  const alwaysProtectedCount = directMessageIds.filter((id) => {
+    const message = input.messages.find((entry) => entry.id === id);
+    return (
+      message !== undefined &&
+      (ALWAYS_PROTECTED_TOOLS as readonly string[]).includes(message.toolName ?? "")
+    );
+  }).length;
+
   let filteredIds = filterProtectedToolMessages(
     directMessageIds,
     input.messages,
@@ -1134,10 +1154,25 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 
     if (filteredIds.length === 0 && consumedBlockIds.length === 0) {
       const recentN = input.config.preserveRecentMessages;
+      // The tool-pairing adjuster EXPANDS the requested span, so a ref the model
+      // never typed can appear in the list — read those as "pulled in", never as
+      // "you asked for it" (audit B2, 2026-12-14, callSeq 9812 asked for m02456
+      // and was refused over m02457). The sibling "already covered by a block"
+      // case CANNOT reach this throw: with `directMessageIds.length === 0` there
+      // is nothing to carve, so this block's outer `hitProtectedRaw.length > 0`
+      // guard never opens — `validateCompressionRange` owns that message.
+      const requestedRefs = new Set(
+        resolved.messageIds
+          .map((id) => input.state.messageRefs.byRaw[id])
+          .filter((v): v is string => typeof v === "string"),
+      );
+      const expandedRefs = hitRefs.filter((ref) => !requestedRefs.has(ref));
       throw new Error(
         `Range is entirely within the protected zone (the last ${recentN} messages and/or the most recent user message): ${hitRefs.join(
           ", ",
-        )}. Adjust startId/endId to older messages.`,
+        )}.${expandedRefs.length > 0
+          ? ` Note: ${expandedRefs.length} of them (${expandedRefs.join(", ")}) were pulled in by the tool-pairing adjuster, not requested by you.`
+          : ""} Adjust startSeq/endSeq to older messages.`,
       );
     }
     warnings.push(
@@ -1225,6 +1260,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
         runId: input.runId,
         config: input.config,
         blockIds: decision.blocks.map((block) => block.blockId),
+        countTokens: input.countTokens,
       });
       return {
         tokens: 0,
@@ -1241,7 +1277,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     );
   }
 
-  validateCompressionRange(input, filteredIds, consumedBlockIds.length);
+  validateCompressionRange(input, filteredIds, consumedBlockIds.length, alwaysProtectedCount, directMessageIds.length);
 
   let compressedTokens = 0;
   for (const id of filteredIds) {
@@ -1337,13 +1373,34 @@ function validateCompressionRange(
   input: SingleRangeInput,
   directMessageIds: string[],
   consumedBlockCount: number,
+  alwaysProtectedCount = 0,
+  preFilterMessageCount = 0,
 ): void {
   const cfg = input.config.compress;
-  validateSummaryLength(input.spec, cfg);
+  validateSummaryLength(input.spec, cfg, input.countTokens);
 
   if (directMessageIds.length === 0 && consumedBlockCount === 0) {
+    // Name the ACTUAL cause. The compress tool's own call/result pair is
+    // protected by design (ALWAYS_PROTECTED_TOOLS): a range holding only those
+    // rows is neither block-covered nor inside the protected zone, and the
+    // generic message sent the model looking for a block that does not exist
+    // (audit 2026-12-15, round 3).
+    //
+    // "Only" needs the whole range to be those rows (round-4 audit 2026-12-15):
+    // `alwaysProtectedCount` is counted BEFORE the protected-tool filter, so any
+    // range that also carries media / configured-protected rows would otherwise
+    // claim to hold nothing but the tool pair. The list this function receives
+    // is the FILTERED one (the pair is removed before this point), so the
+    // before-filter length must be passed in separately — comparing the count
+    // against the filtered length made the branch permanently unreachable
+    // (round-5, found by the test that could not reach it).
+    if (alwaysProtectedCount > 0 && alwaysProtectedCount === preFilterMessageCount) {
+      throw new Error(
+        `Range contains only the compress tool's own call/result (${alwaysProtectedCount} message(s)). The compress tool's own rows are never compressible by design, so this range has nothing to fold. Pick a range of ordinary conversation instead.`,
+      );
+    }
     throw new Error(
-      "Range contains no compressible messages — all are already covered by active blocks or protected.",
+      "Range contains no compressible messages — every seq in it is a checkpoint/block node, already covered by an active block, or excluded by a protection rule (a configured protected tool, a media row, or the protected zone). Consult acp_status for the current foldable ranges: a covered span needs the block-id form (startSeq/endSeq as bN), or pick a newer range that is still visible.",
     );
   }
 }
@@ -1351,6 +1408,7 @@ function validateCompressionRange(
 function validateSummaryLength(
   spec: { summary: string; summaryMaxChars?: number },
   cfg: Config["compress"],
+  countTokens: (text: string) => number = defaultCountTokens,
 ): void {
   const summary = spec.summary?.trim() ?? "";
 
@@ -1360,9 +1418,23 @@ function validateSummaryLength(
     );
   }
 
-  if (cfg.minSummaryLength > 0 && summary.length < cfg.minSummaryLength) {
+  // The floor is written in CHARS (`minSummaryLength: 50`), and a raw `.length` count
+  // reads one CJK character as one latin one — a 33-character Chinese summary carrying
+  // ~100 English characters' worth of information failed the 50-char floor, and the
+  // refusal the model then reads is about a "too short" summary it has no way to fix
+  // without deleting content (live 2026-12-14 audit). Measure with the injected
+  // tokenizer and convert back to the char unit the config speaks (4 latin chars ≈
+  // 1 token), so both scripts face the same bar.
+  // `Math.max` keeps the OLD char bar as a hard floor: with the default heuristic a
+  // latin string's token count is `cjk + ceil(rest/4)`, so `tokens*4` can round UP
+  // past the string's own length (49 chars → 52 latin-equivalent). Discarding the raw
+  // length would let a host-injected BPE (`ports.countTokens`) round the other way and
+  // reject a summary the old rule accepted — the fix may only ever LIFT the bar.
+  const latinEquivalent = Math.round(countTokens(summary) * 4);
+  const measured = Math.max(summary.length, latinEquivalent);
+  if (cfg.minSummaryLength > 0 && measured < cfg.minSummaryLength) {
     throw new Error(
-      `Summary too short (${summary.length} chars, min ${cfg.minSummaryLength}). The summary must capture the compressed range's key information.`,
+      `Summary too short (${summary.length} chars ≈ ${latinEquivalent} chars at 4 latin chars/token, min ${cfg.minSummaryLength}). The summary must capture the compressed range's key information.`,
     );
   }
 
@@ -1644,7 +1716,23 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     const t2Ready =
       config.tiers.enabled &&
       (t2Count >= config.tiers.tier2Trigger || (t2Pen > 0 && t2Pen > t1Eff));
-    injectedTier = t3Ready && t3Pen >= t2Pen ? 3 : t2Ready ? 2 : 1;
+    // A ready gate with NOTHING to fold is not a nudge. Tier 1 used to be the
+    // unconditional fallback, so a surface whose every gap fell under the
+    // compressible minimum still injected an empty range table (audit 2026-12-15;
+    // probe: four shapes — empty surface, lost record, post-fold — all returned
+    // inject:true with ranges:0; the common live shape is a long-session tail
+    // where barriers chop the surface into sub-minCompressRange pieces).
+    // "Nothing to fold" is a fact about the surface, not a cadence throttle: the
+    // change gate and the emergency band keep deciding when to SPEAK, and the
+    // next arrival that opens a foldable gap fires normally.
+    if (t3Ready && t3Pen >= t2Pen) injectedTier = 3;
+    else if (t2Ready) injectedTier = 2;
+    // The EMERGENCY band keeps its old unconditional tier-1 fallback: near the
+    // ceiling the speaking itself is the point (CL-BF contract — "silence near
+    // the ceiling is the failure"), even when the surface currently offers no
+    // foldable range. The empty-table gate below only silences the non-emergency
+    // bands, whose message is worth nothing without ranges to name.
+    else if (t1Eff > 0 || emergency) injectedTier = 1;
   }
 
   const shouldInject = injectedTier !== null;
@@ -1658,18 +1746,38 @@ function decideNudge(input: NudgeInput): NudgeDecision {
         : injectedTier === 3
           ? ` (T3: ${t3Count} tier-2 blocks)`
           : "";
-    reason =
-      record > 0 && emergency
+    // `record === 0` means there is no reference to measure against (first nudge, or
+    // the record was lost across a restart): `signedChange` is the whole prompt, so it
+    // must NOT be printed as a delta (live audit 2026-12-14: 161 first/after-restart
+    // nudges read "+222.4K since last nudge" on a session that merely IS 222K).
+    reason = record === 0
+      ? `${label}: no nudge shown yet (floor ${floor}), usage ${pct}%${distill}`
+      : emergency
         ? `${label}: usage ${pct}%${distill}`
-        : `${label}: ${changeSince}t since the last nudge (floor ${floor})${record > 0 ? "" : ", no nudge shown yet"}, usage ${pct}%${distill}`;
+        : `${label}: ${changeSince}t since the last nudge (floor ${floor}), usage ${pct}%${distill}`;
+  } else if (ready) {
+    // The gate opened but no tier has anything to fold (the tier note above):
+    // report that fact instead of the change-gate message, which would read as
+    // "the gate did not fire" while `changeSince` may well be past the floor.
+    reason = `idle: nothing foldable right now, usage ${pct}%`;
   } else {
-    reason = `idle: ${changeSince}t since the last nudge < floor ${floor}, usage ${pct}%, max pending ${maxPending}`;
+    // No reference, no delta: with `record === 0` the kernel's `signedChange` IS the
+    // whole prompt (the gate has to fire on the first nudge regardless of movement),
+    // so printing it as "N t since the last nudge" told the model a 222K context had
+    // just GROWN by 222K. Measured 161 times across live sessions (2026-12-14 audit).
+    reason = record === 0
+      ? `idle: no nudge shown yet (floor ${floor}), usage ${pct}%, max pending ${maxPending}`
+      : `idle: ${changeSince}t since the last nudge < floor ${floor}, usage ${pct}%, max pending ${maxPending}`;
   }
 
   const ctxBreakdown = computeContextBreakdown(
     input.messages,
     tokenCount,
-    signedChange,
+    // Same rule as the reason lines: no reference, no delta. The rendered breakdown
+    // prints `+N since last nudge` only for a non-zero change, so this is what keeps
+    // a first nudge (or one whose record was lost across a restart) from claiming a
+    // full-context jump.
+    record === 0 ? 0 : signedChange,
     countTokens,
   );
 
@@ -1684,7 +1792,10 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     tier: injectedTier,
     breakdown: {
       usage,
-      change: signedChange,
+      // Same rule as `contextBreakdown.change`: with no reference, `signedChange`
+      // IS the whole prompt, and any reader that treats it as a delta re-derives
+      // the 2026-12-14 false-delta bug (audit 2026-12-15).
+      change: record === 0 ? 0 : signedChange,
       changeReference: record,
       changeFloor: floor,
       overLimit: overLimit ? 1 : 0,

@@ -707,3 +707,16 @@ test('M4/prompts 17: 覆盖值经模板进 nudge 时照样被 B6 剥掉', () => 
   assert.ok(!tierText.includes('CUSTOM T3'), '覆盖 tier-3 规则不贴回 nudge')
   assert.ok(!tierText.includes('TIER 2 COMPRESSION — DISTILLATION'), '默认 tier-2 规则不贴回 nudge')
 })
+
+test('M4/prompts 3b: emergency nudge on a ZERO-row table names condense, never a table row', () => {
+  const session = buildTextSession(4)
+  const text = buildNudgeText(fakeDecision(96, true), true, session, wholeSurfaceRangeView(session))
+  // Three sentences used to blame each other on an empty table: the kernel's
+  // "[No specific ranges detected …]", the seq example's "use the seqs from the
+  // range table above", and the rider's "Fold a row … in the table" (round-3
+  // audit 2026-12-15). On a zero-row surface all three now agree there is no row.
+  assert.ok(!text.includes('use the seqs from the range table above'), 'no reference to a table that does not exist')
+  assert.ok(text.includes('compress({ condense: { summary } })'), 'the empty-table form names condense')
+  assert.ok(!text.includes('Fold a row that STILL LEAVES the floor'), 'the table-row rider is not shipped on a zero-row surface')
+  assert.ok(text.includes('no foldable row exists right now'), 'the example says why it switched form')
+})

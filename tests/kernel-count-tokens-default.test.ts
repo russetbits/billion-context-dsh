@@ -174,9 +174,12 @@ test('the CJK-aware counter buys an effective range; flat chars/4 cannot', () =>
     `flat chars/4 must price the same content below the floor (${flatFour.pendingT1} vs ${flatFour.minCompressRange})`,
   )
   assert.equal(flatFour.rangeTokens.length, 0, 'nothing survives the floor → no range table for a flat counter')
-  // The injection itself is counter-independent by design: a session the provider has
-  // billed to 78% of its window is told regardless of how the estimator prices it.
-  assert.equal(flatFour.shouldInject, true, 'the change gate fires on a flat counter too — pricing is not a need signal')
+  // Pricing never decides WHEN to speak (the change gate does), but an EMPTY range
+  // table used to inject anyway — the model was handed `Compressible ranges (0,
+  // oldest first):` and asked to act on nothing (audit 2026-12-15, P2). A ready
+  // gate with nothing to fold now stays silent; a flat counter reaches that state
+  // here, and the CJK-aware one does not.
+  assert.equal(flatFour.shouldInject, false, 'an empty range table does not inject')
 })
 /**
  * K-CAL-2: the flat chars/4 ledger. Rule 1 says token estimation must go through

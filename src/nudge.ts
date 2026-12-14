@@ -791,6 +791,37 @@ export function computeSurfaceBreakdown(
 export const EMERGENCY_NUDGE_MAX_PER_TURN = 3
 
 /**
+ * The user-turn number in which this session's per-turn emergency budget was
+ * last spent, keyed by the SESSION OBJECT and held weakly so an ended session's
+ * entry is reclaimed with it (same shape as `pendingFoldQuote` in usage.ts).
+ * Keying by object also fixes the false positive a session-id key had: a
+ * resumed session with the same id but a NEW object inherited the previous
+ * object's "budget spent" state and the panel promised a hold that was not
+ * there (round-2 audit 2026-12-15). A turn-scoped entry makes a stale one
+ * harmless: a new user turn changes the number and the disclosure disappears
+ * by itself.
+ */
+const emergencyCapTurn = new WeakMap<Session, number>()
+
+/** TRUE when this session's emergency budget for its current user turn is spent. */
+export function emergencyCapSpent(session: Session): boolean {
+  const turn = emergencyCapTurn.get(session)
+  if (turn === undefined) return false
+  return turn === (findOpenTurn(sessionEventsOf(session)) ?? 0)
+}
+
+/**
+ * Test/diagnostic hook: record that this session's emergency budget for `turn`
+ * is spent. The write path already stamps this from the per-turn cap branch of
+ * `buildNudge`; exposing it lets a status fixture reach the disclosure state
+ * without replaying four emergency injections (round-3 audit 2026-12-15: the
+ * `ACTIVE (engine will skip: …)` text had no test at all).
+ */
+export function markEmergencyCapSpent(session: Session, turn: number): void {
+  emergencyCapTurn.set(session, turn)
+}
+
+/**
  * 方案 D layer 1 — the HARD emergency nudge rider. The kernel's own emergency
  * copy ("compress now") is still phrased as a recommendation; once the host's
  * compaction-basic passive fallback is disabled, this line is the only thing
@@ -802,6 +833,17 @@ export const EMERGENCY_NUDGE_MAX_PER_TURN = 3
  */
 export const EMERGENCY_ACTION_RIDER_NATIVE =
   'ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. Fold a row that STILL LEAVES the floor (a non-below-floor row in the table; if every row is below floor, pick the one the table says does not strand the working set).'
+
+/**
+ * The same rider for an emergency whose range table has NO rows at all. The
+ * normal rider closes by pointing at "a row in the table", and the kernel's
+ * zero-row notice says there is no row to point at — three sentences arguing
+ * with one another. This copy names the tool that works on a choppy surface
+ * (condense picks the oldest eligible prefix itself) instead of a table row
+ * that does not exist (audit 2026-12-15, round 3).
+ */
+export const EMERGENCY_ACTION_RIDER_NO_ROWS =
+  'ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. The range table has no foldable row right now (the surface is chopped into sub-minimum gaps); condense folds the oldest eligible prefix without naming one.'
 
 // 这里刻意没有一份手写的 PTC 孪生句。真实渲染（`buildNudgeText`）把原生文案过一遍
 // `ptcText(…, style)`，按会话约定改写调用形状；在这里再写一份字面量就是一份没人读的
@@ -1066,6 +1108,7 @@ export function buildNudge(
     const record = emergencyNudges.get(session.id)
     if (record !== undefined && record.turn === turnNumber) {
       if (record.count >= EMERGENCY_NUDGE_MAX_PER_TURN) {
+        emergencyCapTurn.set(session, turnNumber)
         onEmergencyCapHit?.()
         unwindRecord()
         return null
@@ -1200,7 +1243,13 @@ export function buildNudgeText(
   // action instruction (the passive fallback the host's compaction-basic
   // provided is gone). Rendered through ptcText so the call shape matches the
   // session's convention without a second rewrite path.
-  const body = emergency ? `${out}\n\n${ptcText(EMERGENCY_ACTION_RIDER_NATIVE, style)}` : out
+  //
+  // Zero-row surfaces take the sibling copy: the normal rider points at "a row in
+  // the table", and the kernel's own notice says there is no row — the two would
+  // contradict each other in the same injection (audit 2026-12-15, round 3).
+  const emergencyRider =
+    (nudge.compressibleRanges?.length ?? 0) === 0 ? EMERGENCY_ACTION_RIDER_NO_ROWS : EMERGENCY_ACTION_RIDER_NATIVE
+  const body = emergency ? `${out}\n\n${ptcText(emergencyRider, style)}` : out
   // Official machine-notice convention (dsh-time-context / dsh-tool-todo): the
   // whole nudge is wrapped in a <system-reminder> frame so the model reads it as
   // injected context, not user input. Body occurrences of the closing tag are
@@ -1244,9 +1293,14 @@ function adaptKernelNudgeToSeq(
   // parameters instead.
   if ((nudge.tier === 2 || nudge.tier === 3) && (nudge.tierTargetBlocks?.length ?? 0) > 0) {
     out = replaceTierTrigger(out, nudge, session, prompts)
-  } else if (out.includes('"startId"')) {
-    // Emergency nudges: replace the ref-ID JSON example with a seq example.
-    out = replaceEmergencyExample(out, style)
+  } else if (out.includes('{ "topic":')) {
+    // Emergency nudges: replace the kernel JSON example with the bare seq shape.
+    // Detected by the example's own opening (`{ "topic":`), NOT by the retired
+    // `"startId"` field name: the kernel learned to spell `startSeq`/`endSeq`
+    // (audit B4, 2026-12-14), and keying off the old spelling silently disabled
+    // this adapter — the emergency nudge then shipped the kernel's
+    // `{ "topic": … }` example instead of the shape the host accepts.
+    out = replaceEmergencyExample(out, style, (nudge.compressibleRanges?.length ?? 0) > 0)
   }
   // Replace the ref-ID range table (mNNNNN) with the surface-seq table.
   // A zero-range table leaves the kernel's own "[No specific ranges detected]"
@@ -1358,15 +1412,24 @@ function replaceTierTrigger(
 }
 
 /** Replace the kernel emergency JSON example (startId/endId) with a seq example. */
-function replaceEmergencyExample(text: string, style: ResolvedCallStyle = 'native'): string {
+function replaceEmergencyExample(text: string, style: ResolvedCallStyle = 'native', hasRanges = true): string {
   const start = text.search(/\n\n\{ "topic":/)
   if (start === -1) return text
   const rest = text.slice(start + 2)
   const next = rest.match(/\n\nCompressible ranges |\n\n\[No specific/)
   const end = next !== null ? start + 2 + next.index! : text.length
-  const example = style === 'ptc'
-    ? '\n\nawait tools.compress({ content: [{ startSeq, endSeq, summary }] }) from inside `run_code` — use the seqs from the range table above.'
-    : '\n\ncompress({ content: [{ startSeq, endSeq, summary }] }) — use the seqs from the range table above.'
+  // A zero-row surface must not be told to "use the seqs from the range table
+  // above": the kernel prints its own no-ranges notice, so the example would
+  // point at a table that does not exist (audit 2026-12-15, round 3). That
+  // surface gets the form that needs no row — condense elects the prefix itself.
+  const call = style === 'ptc'
+    ? 'await tools.compress({ content: [{ startSeq, endSeq, summary }] }) from inside `run_code`'
+    : 'compress({ content: [{ startSeq, endSeq, summary }] })'
+  const example = hasRanges
+    ? `\n\n${call} — use the seqs from the range table above.`
+    : style === 'ptc'
+      ? '\n\nawait tools.compress({ condense: { summary } }) from inside `run_code` — no foldable row exists right now; condense picks the oldest eligible prefix itself.'
+      : '\n\ncompress({ condense: { summary } }) — no foldable row exists right now; condense picks the oldest eligible prefix itself.'
   return text.slice(0, start) + example + text.slice(end)
 }
 

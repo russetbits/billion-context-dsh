@@ -521,7 +521,7 @@ test('M3: acp_status renders the upstream kernel breakdown without window rows',
   // Upstream-aligned: kernel buildStatusReport overview, percentages of visible total.
   assert.match(text, /CONTEXT BREAKDOWN\n  0 tool \(0%\) \| \d+(\.\d+)?K text \(100%\) \| 0 summaries \(0%\)/, 'kernel breakdown with visible-total percentages')
   assert.match(text, /No compressed blocks\./, 'kernel block ledger section')
-  assert.match(text, /Nudge: idle — /, 'kernel nudge decision line')
+  assert.match(text, /Nudge: idle: /, 'kernel nudge decision line')
   assert.match(text, /Surface: 12 nodes, seqs 1\.\.12/, 'the surface summary lets the model locate seqs without a nudge')
   // The model tool must NOT surface the context window (upstream has no window rows).
   assert.ok(!/estimated context/.test(text), 'no window-occupancy row in the model tool')
@@ -602,7 +602,7 @@ test('M3: acp_status pressure follows the probed window, not the fallback (issue
   const session = buildTextSession(12)
   const status = await toolOf(env, 'acp_status').execute({}, fakeExec(session))
   const text = (status as { text: string }).text
-  assert.match(text, /Nudge: idle — /, 'probed window defuses the 128K-fallback false alarm')
+  assert.match(text, /Nudge: idle: /, 'probed window defuses the 128K-fallback false alarm')
 })
 
 test('M3: acp_status breakdown does not double-count the checkpoint summary (P1-3)', async () => {

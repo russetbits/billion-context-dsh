@@ -22,11 +22,11 @@ export const statusParameters = {
 import { buildStatusReport, defaultCountTokens } from './kernel/index.ts'
 
 import { kernelConfigFor, foldPricingFor } from './config.ts'
-import { resolveTokenCount } from './nudge.ts'
+import { emergencyCapSpent, resolveTokenCount } from './nudge.ts'
 
 import { attachmentsOfEvent } from './messages.ts'
 import { allLogMessages, buildToolCallIndex, eventsToCoreMessages, isCheckpointNode, surfaceEventsOf } from './messages.ts'
-import { caliberNameOf, displayInflation, lastFoldBillOf, lastRequestInput, peakRequestInput, providerUsage, totalRequestInput } from './usage.ts'
+import { caliberNameOf, displayInflation, lastFoldBillOf, lastRequestInput, peakRequestInput, providerUsage, totalRequestInput, foldAwaitingBill, billPredatesLatestRewrite } from './usage.ts'
 import { buildCompressibleSeqRanges, rebuildBlockLedger, MIN_CONDENSE_SPAN_TOKENS, actionableFoldVolume, surfaceCarrierEntries, surfaceSummary } from './region.ts'
 import { sessionEventsOf } from './session-events.ts'
 import { DEFAULT_TOOL_PARAM_TEXTS } from './prompts.ts'
@@ -160,8 +160,26 @@ export async function handleStatus(env: ToolEnvironment, rawArgs: StatusArgs, ex
       // hedging existed only because the benefit floor could veto a gate that had already
       // decided to fire — a status line arguing with the injection it described. That
       // floor is gone (2026-12-14), so the panel and the model's nudge cannot disagree.
-      const verdict = nudge.shouldInject ? 'ACTIVE' : 'idle'
-      lines.push('', `Nudge: ${verdict} — ${nudge.reason}`)
+      //
+      // One engine-side silence is NOT a veto and must be disclosed (audit B5,
+      // 2026-12-14, session-38a22620 seq 26189): `buildNudge` returns null while a fold
+      // awaits its bill (or the newest bill predates the latest rewrite), and the matrix
+      // above does not know that. Printing "ACTIVE" there promised an injection that
+      // could not come; name the hold instead of hiding it.
+      const hold = !nudge.shouldInject
+        ? undefined
+        : foldAwaitingBill(session)
+          ? 'waiting for the post-fold bill'
+          : billPredatesLatestRewrite(session)
+            ? 'the newest bill predates the latest rewrite'
+            : emergencyCapSpent(session)
+              ? 'the per-turn emergency budget is spent'
+              : undefined
+      const verdict = nudge.shouldInject ? (hold === undefined ? 'ACTIVE' : `ACTIVE (engine will skip: ${hold})`) : 'idle'
+      // The idle reason already starts with `idle:` — printing the verdict too read
+      // `Nudge: idle — idle: …` (round-2 audit 2026-12-15). ACTIVE still needs both:
+      // the verdict carries the hold, the reason carries the numbers.
+      lines.push('', nudge.shouldInject ? `Nudge: ${verdict} — ${nudge.reason}` : `Nudge: ${nudge.reason}`)
     }
     // Issue #60 P2: the model's only route to T2/T3 distillation is a LIVE
     // checkpoint seq — but acp_status (kernel buildStatusReport) is blind to

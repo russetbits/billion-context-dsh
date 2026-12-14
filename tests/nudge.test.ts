@@ -831,7 +831,10 @@ test('CL-BF: a small foldable volume no longer silences the change gate (the ben
   // compacting). The floor is REMOVED: the change gate alone decides cadence, and the
   // range table prints what a fold can reclaim for the model to judge.
   const env = makeEnv(400000)
-  const session = buildTextSession(2) // deliberately tiny: a fold here reclaims almost nothing
+  // Small but NON-EMPTY: since the P2 gate (2026-12-15) a surface with no foldable
+  // range at all stays silent, so this fixture must clear `minCompressRange` while
+  // still reclaiming far less than the old 49,152 floor.
+  const session = buildTextSession(12)
   const base = kernelConfigFor(env)
   const state = env.store.stateFor(session)
   // Δ is large (a whole session appeared), so the CHANGE gate agrees to speak.
@@ -1603,4 +1606,57 @@ test('CL-BF2: the engine no longer re-gates the nudge on a fold-volume floor', (
   const env = makeEnv(15000)
   const nudge = buildNudge(fakeAgent(session), env, new Map(), new Map())
   assert.notEqual(nudge, null, 'the engine no longer vetoes a nudge on fold volume')
+})
+
+test('F6: no reference, no delta — the first nudge never claims a full-context jump', () => {
+  // 2026-12-14 live audit: with `record === 0` the kernel's `signedChange` IS the whole
+  // prompt (the gate has to fire on the first nudge regardless of movement), and the
+  // reason printed it as "N since the last nudge" — 161 live nudges read
+  // "+222.4K since last nudge" on sessions that merely WERE 222K. The gate still fires;
+  // only the copy stops inventing a delta.
+  const env = makeEnv(15000)
+  const session = buildTextSession(12)
+  const state = env.store.stateFor(session)
+  assert.equal(state.nudge.lastNudgeShownTokens, 0, 'a fresh session has no pacing record')
+  const turn = env.kernel.processTurn({
+    messages: allLogMessages(session),
+    state,
+    config: kernelConfigFor(env),
+    tokenCount: 12_000,
+  })
+  assert.equal(turn.nudge?.shouldInject, true, 'the first nudge still fires')
+  assert.match(turn.nudge?.reason ?? '', /no nudge shown yet/, 'the reason says there is no record yet')
+  assert.doesNotMatch(turn.nudge?.reason ?? '', /since the last nudge/, 'and never prints the whole prompt as a delta')
+  assert.equal(turn.nudge?.contextBreakdown?.change, 0, 'the breakdown carries no delta either')
+
+  // The rendered nudge text follows the same rule (its breakdown line prints only for a
+  // non-zero change).
+  const outcome = buildNudge(fakeAgent(buildTextSession(12)), env, new Map(), new Map())
+  assert.ok(outcome !== null, 'the first nudge reaches the model')
+  const text = outcome!.message.content.map((block) => (block as { text?: string }).text ?? '').join('')
+  assert.doesNotMatch(text, /since last nudge/, 'the nudge body carries no delta line without a record')
+})
+
+test('F7: a CJK summary is measured by information, not by UTF-16 units', async () => {
+  // 2026-12-14 audit: `summary.length` counts one Chinese character as one latin one, so
+  // a 33-character Chinese summary (~100 English characters of information) failed the
+  // 50-char floor — and the refusal asked the model to write MORE into a range whose
+  // content it had already captured. The floor now measures through the tokenizer and
+  // converts back to the char unit the config is written in, so CJK and latin face the
+  // same bar while latin behaviour is unchanged.
+  const env = makeEnv(128000)
+  const session = buildTextSession(12)
+  const compress = toolOf(env, 'compress')
+  const cjkSummary = 'SH-32688 早期时间戳行与时间上下文（已消费）。无未决事项。'
+  assert.ok(cjkSummary.length < 50, 'fixture: below the raw 50-char floor')
+  await compress.execute({ content: [{ startSeq: 1, endSeq: 5, summary: cjkSummary }] } as never, fakeExec(session))
+  assert.equal(env.store.stateFor(session).blocks.length, 1, 'the CJK summary passes the floor')
+
+  // A short LATIN summary still fails — the floor did not move for latin text.
+  // The tool reports a refusal as TEXT (not a throw), so assert on the rendered result.
+  // A DIFFERENT session id: buildTextSession defaults to 'test-session', and the state
+  // store is keyed by session id, so reusing it would hand this session the first one's b1.
+  const other = buildTextSession(12, 'other-session')
+  const failed = await compress.execute({ content: [{ startSeq: 1, endSeq: 5, summary: 'too short' }] } as never, fakeExec(other))
+  assert.match((failed as { text: string }).text, /Summary too short/)
 })

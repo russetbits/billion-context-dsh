@@ -16,7 +16,8 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
-import { lastRequestInput } from '../src/usage.ts'
+import { lastRequestInput, recordPendingFoldQuote } from '../src/usage.ts'
+import { markEmergencyCapSpent } from '../src/nudge.ts'
 import { createTestSession, longText, testCore } from './helpers.ts'
 import { handleStatus } from '../src/status.ts'
 
@@ -157,5 +158,53 @@ test('CL-ST2: the status verdict and the injection can no longer disagree', asyn
   const out = await handleStatus(makeEnv(10_000), {}, execStub(session))
   const nudgeLine = out.text.match(/Nudge:[^\n]*/)?.[0] ?? 'NO NUDGE LINE'
   assert.doesNotMatch(out.text, /Nudge: muted/, nudgeLine)
-  assert.match(out.text, /Nudge: (ACTIVE|idle) —/, nudgeLine)
+  // The idle branch prints `Nudge: idle: …` with NO verdict dash (round-2 audit), so
+  // this must not require one: the old `/Nudge: (ACTIVE|idle) —/` could never match
+  // an idle session, and the fixture happened to be ACTIVE (round-3 audit 2026-12-15).
+  assert.match(out.text, /Nudge: (ACTIVE|idle:)/, nudgeLine)
+})
+
+test('CL-ST3: an engine-side hold is disclosed, never printed as a bare ACTIVE', async () => {
+  // A fold whose post-fold bill has not arrived yet: buildNudge returns null, and the
+  // panel must name the hold instead of promising an injection that cannot come
+  // (round-3 audit 2026-12-15 — this text had no test at all).
+  const session = createTestSession('status-hold-fold')
+  session.append('turn/start', { turn: 1 })
+  const body = 'body ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(40)
+  for (let i = 0; i < 24; i++) {
+    if (i % 2 === 0) {
+      session.append('user/message', createUserMessage({ content: [{ type: 'text', text: body }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    } else {
+      session.append('assistant/message', {
+        turn: 1,
+        step: i,
+        stream: [],
+        message: createAssistantMessage({ content: [{ type: 'text', text: body }], source: { provider: 'p', model: 'm' } }),
+      }, { surfaceOp: 'append' })
+    }
+  }
+  recordPendingFoldQuote(session, 5000)
+  const out = await handleStatus(makeEnv(10_000), {}, execStub(session))
+  assert.match(out.text, /Nudge: ACTIVE \(engine will skip: waiting for the post-fold bill\)/)
+})
+
+test('CL-ST4: a spent per-turn emergency budget is disclosed too', async () => {
+  const session = createTestSession('status-hold-cap')
+  session.append('turn/start', { turn: 1 })
+  const body = 'body ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(40)
+  for (let i = 0; i < 24; i++) {
+    if (i % 2 === 0) {
+      session.append('user/message', createUserMessage({ content: [{ type: 'text', text: body }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    } else {
+      session.append('assistant/message', {
+        turn: 1,
+        step: i,
+        stream: [],
+        message: createAssistantMessage({ content: [{ type: 'text', text: body }], source: { provider: 'p', model: 'm' } }),
+      }, { surfaceOp: 'append' })
+    }
+  }
+  markEmergencyCapSpent(session, 1)
+  const out = await handleStatus(makeEnv(10_000), {}, execStub(session))
+  assert.match(out.text, /Nudge: ACTIVE \(engine will skip: the per-turn emergency budget is spent\)/)
 })

@@ -81,7 +81,7 @@ export function resolveBoundaries(
   const end = parseBoundary(input.endRef);
   if (!start || !end) {
     throw new Error(
-      `Invalid boundary ref(s): startId="${input.startRef}", endId="${input.endRef}". Use mNNNNN or bN.`,
+      `Invalid boundary ref(s): startSeq="${input.startRef}", endSeq="${input.endRef}". Use mNNNNN or bN.`,
     );
   }
 
@@ -165,7 +165,7 @@ function resolveAnchorIndex(
   indexByMessageId: Map<string, number>,
   endpoint: "start" | "end",
 ): AnchorResolution {
-  const label = endpoint === "start" ? "startId" : "endId";
+  const label = endpoint === "start" ? "startSeq" : "endSeq";
   if (boundary.kind === "message") {
     const rawId =
       state.messageRefs.byRef[boundary.raw] ??
