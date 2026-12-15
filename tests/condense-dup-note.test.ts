@@ -92,7 +92,8 @@ test('an identical note on an intersecting, non-absorbing span is refused', () =
   const entry = seedBlock(session, 2, 5, NOTE)
   assert.ok(entry.summarySeq !== null && entry.summarySeq !== undefined, 'the checkpoint node exists')
   // An intersecting span that does NOT take the checkpoint node into its shadow.
-  const verdict = duplicateCondenseNoteVerdict(session, [{ startSeq: entry.start, endSeq: entry.end, summary: NOTE }])
+  const entrySeqs = entry.shadowedSeqs
+  const verdict = duplicateCondenseNoteVerdict(session, [{ startSeq: Math.min(...entrySeqs), endSeq: Math.max(...entrySeqs), summary: NOTE }])
   assert.match(verdict ?? '', /condense refused — this note is byte-identical to the note of the most recent landed block b\d+/)
   assert.match(verdict ?? '', /resident in every later request once per checkpoint node/)
   assert.match(verdict ?? '', /write a NEW note that describes THIS stretch only/)
@@ -234,4 +235,31 @@ test('e2e: a condense on a session with NO landed block is unaffected', async ()
   const tool = compressTool(env())
   const result = await tool.execute({ condense: { summary: NOTE } } as never, execStub(session, 'call_fresh') as never)
   assert.match((result as { text: string }).text, /Compressed 1 block/)
+})
+
+test('a recent block with an EMPTY shadowed list cannot refuse a note (no "seqs 0..0")', () => {
+  // Round-2 audit (2026-12-15): the span is now derived from shadowedSeqs, and an empty
+  // list used to collapse to 0..0 — `0 <= item.startSeq` then made EVERY candidate
+  // "intersect", refusing an unrelated identical note and printing a span that never
+  // existed. An empty list must mean "no span evidence", not "overlaps everything".
+  const session = createTestSession('dup-verdict-empty-span')
+  appendTurn(session, 1)
+  for (let i = 0; i < 6; i += 1) {
+    appendUser(session, longText('u' + i, i))
+    appendAssistant(session, longText('a' + i, i))
+  }
+  // A host/legacy checkpoint that carries no shadowed list at all.
+  session.append('compaction/start', { compactionId: 'ck-empty', turn: 1 })
+  session.append('compaction/summary', {
+    compactionId: 'ck-empty',
+    summary: [{ type: 'text', text: NOTE }],
+    shadowedRange: { start: 0, end: 0 },
+    shadowedSeqs: [],
+    shadowedTokenCount: 0,
+    provider: 'p',
+    model: 'm',
+  })
+  session.append('compaction/end', { compactionId: 'ck-empty', turn: 1 })
+  const verdict = duplicateCondenseNoteVerdict(session, [{ startSeq: 2, endSeq: 5, summary: NOTE }])
+  assert.equal(verdict, null, 'an empty span is not evidence of an overlap')
 })

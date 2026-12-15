@@ -17,6 +17,7 @@ import { acpCommand } from '../src/commands.ts'
 import type { ToolEnvironment } from '../src/tools.ts'
 import { DEFAULT_CONTEXT_WINDOW, type AcpWindow } from '../src/window.ts'
 import { appendAssistant, appendTurn, appendUser, createTestSession, longText, stateContext, testCore } from './helpers.ts'
+import { rebuildBlockLedger, runCompactionTransaction, shadowedSeqsOf } from '../src/region.ts'
 
 function makeEnv(limit = 128000, windowFor?: (agent: Agent) => Promise<AcpWindow>): ToolEnvironment {
   return {
@@ -288,6 +289,63 @@ test('M4: /acp-prune compress swaps reversed args instead of failing the command
   const { rebuildBlockLedger } = await import('../src/region.ts')
   const ledger = rebuildBlockLedger(session.snapshotEvents())
   assert.equal(ledger.length, 1, 'one durable block')
-  assert.equal(ledger[0]!.start, 1, 'the block covers the swapped span')
-  assert.equal(ledger[0]!.end, 5)
+  const covered = ledger[0]!.shadowedSeqs
+  assert.equal(Math.min(...covered), 1, 'the block covers the swapped span')
+  assert.equal(Math.max(...covered), 5)
+})
+
+test('H1: the block list prints min..max(shadowedSeqs), never the list ends (value-inverted surface)', async () => {
+  // 59a2dce moved the display to a derived min/max. The four assertions written
+  // with it all use a MONOTONIC span, where min/max and the old stored endpoints
+  // are numerically identical — restoring the endpoints would keep them green
+  // (2026-12-15 review H1). This fixture makes the two readings disagree: after a
+  // checkpoint splices into the surface, a positionally-ascending span is
+  // VALUE-inverted, so the list's first entry is the largest seq and its last is
+  // the smallest.
+  const session = createTestSession('test-nonmonotonic-span')
+  appendTurn(session, 1)
+  appendUser(session, longText('q0', 0))
+  for (let index = 0; index < 8; index += 1) {
+    appendAssistant(session, longText(`a${index}`, index + 1), 1, index)
+  }
+  const live = shadowedSeqsOf(session, 1, session.snapshotEvents().length - 1)
+  const firstShadow = live.slice(1, live.length - 3)
+  const first = runCompactionTransaction(session, {
+    start: firstShadow[0]!,
+    end: firstShadow[firstShadow.length - 1]!,
+    shadowedSeqs: firstShadow,
+    summary: [{ type: 'text', text: 'first fold on a surface about to become value-inverted' }],
+    shadowedTokenCount: 10_000,
+    provider: 'test-provider',
+    model: 'test-model',
+    tier: 1,
+  })
+  const checkpointSeq = first.seqs[2]!
+  const nodes = (session.surface as { nodes: number[] }).nodes
+  const end = nodes[nodes.length - 1]!
+  const shadowed = shadowedSeqsOf(session, checkpointSeq, end)
+  const second = runCompactionTransaction(session, {
+    start: checkpointSeq,
+    end,
+    shadowedSeqs: shadowed,
+    summary: [{ type: 'text', text: 'second fold: positional span whose values run backwards' }],
+    shadowedTokenCount: 10_000,
+    provider: 'test-provider',
+    model: 'test-model',
+    tier: 1,
+  })
+  const ledger = rebuildBlockLedger(session.snapshotEvents())
+  const target = ledger.find((block) => block.blockId === second.seqs[0]) ?? ledger[ledger.length - 1]!
+  const list = target.shadowedSeqs
+  const lo = Math.min(...list)
+  const hi = Math.max(...list)
+  assert.notEqual(list[0], lo, `fixture must be value-inverted: ${JSON.stringify(list)}`)
+  assert.notEqual(list[list.length - 1], hi, 'fixture must be value-inverted at the tail')
+  const text = await runAcp(makeEnv(), fakeAgent(session), 'status')
+  assert.match(text, new RegExp(`seqs ${lo}\\.\\.${hi}`), 'the printed span is min..max: ' + text)
+  assert.doesNotMatch(
+    text,
+    new RegExp(`seqs ${list[0]}\\.\\.${list[list.length - 1]}`),
+    'the list-ends shape must not appear',
+  )
 })

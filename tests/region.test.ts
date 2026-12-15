@@ -18,6 +18,7 @@ import {
   resolveSurfaceRange,
   runCompactionTransaction,
   shadowedSeqsOf,
+  spanEnvelope,
   stripOrphanedSurfaceToolMessages,
 } from '../src/region.ts'
 import { appendTurn, appendToolCall, appendToolResult, appendEmptyToolResult, appendMultiToolCall, appendUser, appendAssistant, buildTextSession, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
@@ -103,7 +104,7 @@ test('M5: the block ledger rebuilds from the log without kernel state', () => {
   assert.equal(ledger.length, 2)
   assert.deepEqual(ledger[0]!.shadowedSeqs, [1, 2, 3, 4])
   assert.equal(ledger[1]!.shadowedTokenCount, 2000)
-  assert.equal(ledger[1]!.start, 6)
+  assert.equal(Math.min(...ledger[1]!.shadowedSeqs), 6)
 })
 
 test('M5: blockIdOfKernelRef resolves the bN the model tool shows back to the compaction id', () => {
@@ -754,4 +755,16 @@ test('M5: deferCompressPairHide lands the hide on the microtask queue', async ()
   const after = session.deriveMessages()
   assert.ok(!after.some((message) => message.role === 'assistant' && message.content.some((block) => (block as { type?: string }).type === 'tool-call')), 'the pair is hidden after the microtask drains')
   assert.ok(after.some((message) => message.role === 'user' && message.content.some((block) => (block as { type?: string }).type === 'text' && (block as { text?: string }).text === 'ok')), 'the compress result text is preserved')
+})
+
+test('spanEnvelope: min/max over any order, undefined when empty, no spread-limit', () => {
+  assert.deepEqual(spanEnvelope([]), undefined)
+  assert.deepEqual(spanEnvelope([7]), { lo: 7, hi: 7 })
+  assert.deepEqual(spanEnvelope([20, 3]), { lo: 3, hi: 20 }, 'a locally non-monotonic list still yields the numeric envelope')
+  assert.deepEqual(spanEnvelope([5, 1, 9, 2]), { lo: 1, hi: 9 })
+  assert.deepEqual(spanEnvelope([3, 3, 3]), { lo: 3, hi: 3 })
+  // The audit's spread risk (`Math.min(...seqs)` throws at ~130K args): the
+  // envelope is a plain loop, so a block covering an enormous prefix is safe.
+  const big = Array.from({ length: 200_000 }, (_, i) => (i % 7) + 1)
+  assert.deepEqual(spanEnvelope(big), { lo: 1, hi: 7 })
 })

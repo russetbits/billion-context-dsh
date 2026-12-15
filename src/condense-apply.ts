@@ -17,7 +17,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { foldPricingFor, kernelConfigFor } from './config.ts'
 import { resolveTokenCount } from './nudge.ts'
 import { hostCeilingOf, routeFor } from './window.ts'
-import { AlreadyCompressedRangeError, blockRefForSummarySeq, belowSurfaceFloorFor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, compactionIdsOfKernelBlocks, guardedSurfaceSeqsOf, isExactSurfaceSpan, rebuildBlockLedger, resolveSurfaceRange, runCompactionTransaction, liveCheckpointCarriersInSpan, shadowedSeqsOf, stripOrphanedSurfaceToolMessages, openToolCallIds, workingSetTokensInSpan, foldSpanPricing, foldBatchSnapshot, foldBatchCost, reinjectAllowanceOf, reinjectAllowanceOfHost, surfaceTokens, type ResolvedSurfaceRange } from './region.ts'
+import { AlreadyCompressedRangeError, blockRefForSummarySeq, belowSurfaceFloorFor, MIN_CONDENSE_SPAN_TOKENS, blockRegistry, compactionIdsOfKernelBlocks, guardedSurfaceSeqsOf, isExactSurfaceSpan, rebuildBlockLedger, resolveSurfaceRange, runCompactionTransaction, liveCheckpointCarriersInSpan, spanEnvelope, shadowedSeqsOf, stripOrphanedSurfaceToolMessages, openToolCallIds, workingSetTokensInSpan, foldSpanPricing, foldBatchSnapshot, foldBatchCost, reinjectAllowanceOf, reinjectAllowanceOfHost, surfaceTokens, type ResolvedSurfaceRange } from './region.ts'
 import { allLogMessages, eventsToCoreMessages, surfaceEventsOf, withSummaryFramePrefix, SUMMARY_FRAME_PREFIX } from './messages.ts'
 import { shadowedTokensViaMeter } from './host-tokens.ts'
 import { caliberNameOf, displayInflation, foldBillPhrase, lastRequestInput, providerUsage, recordCompressCost, recordPendingFoldQuote, setCalibrationAnchor } from './usage.ts'
@@ -41,8 +41,9 @@ function stripSummaryFrame(text: string): string {
 /** The most recently landed durable block and its note as the note was WRITTEN (frame stripped). */
 interface RecentLandedNote {
   ref: string
-  start: number
-  end: number
+  /** Envelope of the block's shadowed seqs (null when the block shadowed nothing). */
+  start: number | null
+  end: number | null
   /** The surface seq of the block's checkpoint summary node (null when gone). */
   summarySeq: number | null
   note: string
@@ -77,19 +78,27 @@ function recentLandedBlockNote(session: Session): RecentLandedNote | undefined {
   const last = ledger[ledger.length - 1]
   if (last === undefined) return undefined
   const registryEntry = blockRegistry(session).find((entry) => entry.blockId === last.blockId)
+  // Derived from the shadowed list, never stored: the ledger entry carries no
+  // numeric span (the surface is positionally ordered and may be locally
+  // non-monotonic, so first/last list entries are not a range). An empty list is
+  // nullable on purpose: the old `start = end = 0` made the intersect test
+  // `0 <= 0` ALWAYS true and could refuse a note over a span that does not exist
+  // (audit 2026-12-15). Null means "unknown span" and the verdict skips it.
+  const envelope = spanEnvelope(last.shadowedSeqs)
   return {
     ref: registryEntry?.kernelBlockId ?? 'b?',
-    start: last.start,
-    end: last.end,
+    start: envelope?.lo ?? null,
+    end: envelope?.hi ?? null,
     summarySeq: last.summarySeq ?? null,
     note: stripSummaryFrame(last.summary),
   }
 }
 
 /** The refusal copy for a condense note byte-identical to the most recent landed block's note. */
-function duplicateCondenseNoteRejection(ref: string, start: number, end: number, noteTokens: number): string {
-  return 'compress: condense refused — this note is byte-identical to the note of the most recent landed block ' + ref
-    + ' (seqs ' + start + '..' + end + ').\n'
+function duplicateCondenseNoteRejection(ref: string, start: number | null, end: number | null, noteTokens: number): string {
+  const span = start !== null && end !== null ? ' (seqs ' + start + '..' + end + ')' : ''
+  return 'compress: condense refused — this note is byte-identical to the note of the most recent landed block ' + ref + span
+    + '.\n'
     + 'A duplicate note adds nothing: every block stores its note verbatim, so this second copy makes the SAME ~' + noteTokens
     + '-token text resident in every later request once per checkpoint node — pure permanent cost, zero new record.\n'
     + 'Do ONE of:\n'
@@ -123,7 +132,8 @@ export function duplicateCondenseNoteVerdict(
   if (recent === undefined) return null
   const normalize = (text: string): string => text.replace(/\s+/g, ' ').trim()
   for (const item of items) {
-    const intersects = Math.max(recent.start, item.startSeq) <= Math.min(recent.end, item.endSeq)
+    const intersects = recent.start !== null && recent.end !== null
+      && Math.max(recent.start, item.startSeq) <= Math.min(recent.end, item.endSeq)
     if (!intersects) continue
     if (item.spanAbsorbsCheckpoint === true) continue
     const shadowedSpan = shadowedSeqsOf(session, item.startSeq, item.endSeq)

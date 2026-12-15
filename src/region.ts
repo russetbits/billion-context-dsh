@@ -67,8 +67,6 @@ export interface AcpBlockLedgerEntry {
   readonly topic?: string
   readonly shadowedSeqs: readonly number[]
   readonly shadowedTokenCount: number
-  readonly start: number
-  readonly end: number
   /** Compression tier: 1 (message range), 2 (distills tier-1 blocks), 3 (distills tier-2 blocks). Legacy blocks default to 1. */
   readonly tier: 1 | 2 | 3
   /** Compaction ids of the blocks this block distilled (parents). Empty for tier-1 blocks. */
@@ -420,7 +418,28 @@ export function shadowedSeqsOf(session: Session, start: number, end: number): nu
   const nodes = session.surface.nodes
   const startIdx = nodes.indexOf(start as SurfaceSeq)
   const endIdx = nodes.indexOf(end as SurfaceSeq)
+  // An edge that is not on the surface must yield an EMPTY span: `slice(-1, k)`
+  // silently returns the last node, so the old code handed back a list unrelated
+  // to the requested range. Callers read `length === 0` as the "no coordinates"
+  // branch (audit 2026-12-15), which is only sound if this returns empty.
+  if (startIdx === -1 || endIdx === -1) return []
   return nodes.slice(startIdx, endIdx + 1)
+}
+
+/**
+ * The numeric envelope of a seq list — `reduce`, never `Math.min(...seqs)`:
+ * spreading a ~130k-element array throws `RangeError: Maximum call stack size
+ * exceeded` (measured on V8), and a block covering a long prefix reaches that
+ * size. Undefined for an empty list (there are no coordinates to state).
+ */
+export function spanEnvelope(seqs: readonly number[]): { lo: number; hi: number } | undefined {
+  let lo = Infinity
+  let hi = -Infinity
+  for (const seq of seqs) {
+    if (seq < lo) lo = seq
+    if (seq > hi) hi = seq
+  }
+  return lo === Infinity ? undefined : { lo, hi }
 }
 
 /**
@@ -791,8 +810,6 @@ export function rebuildBlockLedger(events: readonly SessionEvent[]): AcpBlockLed
       ...(topic === undefined ? {} : { topic }),
       shadowedSeqs: [...data.shadowedSeqs],
       shadowedTokenCount,
-      start: data.shadowedRange.start,
-      end: data.shadowedRange.end,
       tier,
       parentBlockIds,
       ...(kernelBlockId === undefined ? {} : { kernelBlockId }),

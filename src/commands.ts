@@ -35,6 +35,7 @@ import {
   surfaceTokens,
   DEFAULT_DECOMPRESS_PAGE,
   DEFAULT_DECOMPRESS_PAGE_CHARS,
+  spanEnvelope,
 } from './region.ts'
 import { setCalibrationAnchor } from './usage.ts'
 import { allLogMessages, eventsToCoreMessages, extractEventText, surfaceEventsOf } from './messages.ts'
@@ -121,7 +122,15 @@ async function statusText(env: ToolEnvironment, agent: Agent): Promise<string> {
   // in the GUI anyway, so length has no cost (issue #47).
   for (const block of ledger) {
     const tier = block.tier > 1 ? ` [T${block.tier}]` : ''
-    lines.push(`  - ${block.blockId.slice(0, 8)}${tier}: seqs ${block.start}..${block.end} — ${block.summary.replace(/\s+/g, ' ').slice(0, 80)}`)
+    // The span is DERIVED from the shadowed node list, never stored: the surface is
+    // positionally ordered and may be locally non-monotonic, so the list's first and
+    // last entries are not a numeric range (a stored copy of reach/list-end only
+    // invited readers to treat it as one). min/max is the one honest "covers these
+    // seqs" statement.
+    const seqs = block.shadowedSeqs
+    const envelope = spanEnvelope(seqs)
+    const span = envelope === undefined ? '—' : `${envelope.lo}..${envelope.hi}`
+    lines.push(`  - ${block.blockId.slice(0, 8)}${tier}: seqs ${span} — ${block.summary.replace(/\s+/g, ' ').slice(0, 80)}`)
   }
   return lines.join('\n')
 }

@@ -91,7 +91,9 @@ test('M5: context overflow emergency-compacts the largest eligible block and ret
   // The marker is the resumed model's ONLY description of a fold it did not make:
   // it must state the action, the covered seq range, and the recall-first order.
   assert.match(block.summary, /EMERGENCY fold written by the engine/, 'the marker says the engine wrote it, not the model')
-  assert.match(block.summary, new RegExp(`surface seqs ${block.start}\\.\\.${block.end}`), 'the marker names the covered seq range')
+  const coveredLo = Math.min(...block.shadowedSeqs)
+  const coveredHi = Math.max(...block.shadowedSeqs)
+  assert.match(block.summary, new RegExp(`surface seqs ${coveredLo}\\.\\.${coveredHi}`), 'the marker names the covered seq range')
   assert.match(block.summary, /recall\(\{ seq \}\)/, 'the marker points at the recall READ form')
   assert.match(block.summary, /recall.*user instructions and current task state/, 'the marker orders recall BEFORE continuing')
   // What the MODEL sees must be the same bytes: the projection net frames every

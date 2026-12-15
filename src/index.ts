@@ -65,6 +65,7 @@ import {
   openToolCallIds,
   findOpenTurn,
   type KernelRangeView,
+  spanEnvelope,
 } from './region.ts'
 import { allLogMessages, eventsToCoreMessages, extractEventText, overflowMarkerSummary, surfaceEventsOf, toolCallIdOfResultEvent, type EngineFoldReason } from './messages.ts'
 import { DEFAULT_TRUNCATE_CHARS, truncateToolResults } from './tool-result-truncate.ts'
@@ -1980,7 +1981,14 @@ export class AcpCompactionEngine extends CompactionEngine {
       // Engine-written marker: the shared constructor in src/messages.ts is what
       // makes the projection net exempt it from the model-written frame, so the
       // model-visible text and the durable/recalled text stay identical.
-      const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, 'overflow')
+      // The marker's covered range is numeric min/max of the shadowed nodes, NOT the
+      // span's positional endpoints: a positionally ordered surface may be locally
+      // non-monotonic, so `best.start..best.end` can read backwards to anyone who
+      // interprets it as a seq range (and the marker is read by the model and by
+      // audit tools, both of which read it that way).
+      const spanSeqs = shadowedSeqsOf(session, best.start, best.end)
+      const overflowEnvelope = spanEnvelope(spanSeqs)
+      const summary = overflowMarkerSummary(best.count, provenance, overflowEnvelope === undefined ? undefined : { startSeq: overflowEnvelope.lo, endSeq: overflowEnvelope.hi }, 'overflow')
       const applied = this.kernel.applyCompression({
         ranges: [{ startRef, endRef, summary, topic: 'context-overflow recovery' }],
         messages,
@@ -1995,7 +2003,7 @@ export class AcpCompactionEngine extends CompactionEngine {
       const previousIds = new Set(stateNow.blocks.map((block) => block.blockId))
       const created = applied.state.blocks.find((block) => !previousIds.has(block.blockId))
       if (created === undefined) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 }
-      const shadowed = shadowedSeqsOf(session, best.start, best.end)
+      const shadowed = spanSeqs
       if (shadowed.length === 0) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 }
       const shadowedTokenCount = shadowedTokensViaMeter(session, shadowed, agent.ctx)
       const { provider, model } = routeFor(agent)
@@ -2190,7 +2198,11 @@ export class AcpCompactionEngine extends CompactionEngine {
     if (startRef === undefined || endRef === undefined) {
       return fail('the elected span ' + best.start + '..' + best.end + ' has no kernel ref, so the surface and the kernel disagree about what is foldable')
     }
-    const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, reason)
+    // Numeric min/max of the shadowed nodes, not positional endpoints — see the
+    // same note on the overflow marker above.
+    const spanSeqs = shadowedSeqsOf(session, best.start, best.end)
+    const overflowEnvelope = spanEnvelope(spanSeqs)
+    const summary = overflowMarkerSummary(best.count, provenance, overflowEnvelope === undefined ? undefined : { startSeq: overflowEnvelope.lo, endSeq: overflowEnvelope.hi }, reason)
     const applied = this.kernel.applyCompression({
       ranges: [{ startRef, endRef, summary, topic }],
       messages,
@@ -2205,7 +2217,7 @@ export class AcpCompactionEngine extends CompactionEngine {
     if (created === undefined) {
       return fail('the kernel reported a new block for span ' + best.start + '..' + best.end + ' but the state carries none')
     }
-    const shadowed = shadowedSeqsOf(session, best.start, best.end)
+    const shadowed = spanSeqs
     if (shadowed.length === 0) {
       return fail('span ' + best.start + '..' + best.end + ' resolved to an empty surface slice')
     }
