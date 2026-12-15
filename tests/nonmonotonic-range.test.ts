@@ -25,9 +25,11 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { AcpStateStore } from '../src/state.ts'
 import {
   isExactSurfaceSpan,
+  rebuildBlockLedger,
   resolveSurfaceRange,
   runCompactionTransaction,
   shadowedSeqsOf,
+  spanEnvelope,
 } from '../src/region.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
 import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore } from './helpers.ts'
@@ -182,4 +184,38 @@ test('non-monotonic: handleCompress lands blocks on a value-inverted surface (li
   const text = typeof out === 'string' ? out : (out as { text: string }).text
   assert.match(text, /Compressed \d+ block\(s\)/)
   assert.doesNotMatch(text, /reversed range/)
+})
+
+test('non-monotonic: the displayed block span is the numeric envelope, never the positional endpoints', () => {
+  // Round-4 audit 2026-12-15 / 59a2dce: the ledger used to STORE a start/end pair
+  // copied from the positional slice. On this fixture the slice's first value is
+  // HIGHER than its last (checkpoint seq spliced ahead of lower residual seqs), so
+  // that pair printed `20..3`. The fields are gone; every display derives the
+  // numeric envelope. Without a non-monotonic fixture that fix is untestable: on a
+  // monotonic span min/max and the positional endpoints are numerically identical.
+  const { session, checkpointSeq } = foldedFixture()
+  const nodes = (session.surface as { nodes: number[] }).nodes
+  const end = nodes[nodes.length - 1]!
+  const shadowed = shadowedSeqsOf(session, checkpointSeq, end)
+  assert.ok(shadowed.length >= 2, 'the span holds more than one node')
+  assert.ok(shadowed[0]! > shadowed[shadowed.length - 1]!, 'fixture is value-inverted by construction')
+  runCompactionTransaction(session, {
+    start: checkpointSeq,
+    end,
+    shadowedSeqs: shadowed,
+    summary: [{ type: 'text', text: `${SUMMARY}envelope probe` }],
+    shadowedTokenCount: 10_000,
+    provider: 'test-provider',
+    model: 'test-model',
+    tier: 1,
+  })
+  const ledger = rebuildBlockLedger(session.snapshotEvents())
+  const last = ledger[ledger.length - 1]!
+  const envelope = spanEnvelope(last.shadowedSeqs)
+  assert.ok(envelope !== undefined, 'a non-empty shadowed list has an envelope')
+  assert.equal(envelope!.lo, Math.min(...last.shadowedSeqs), 'lo is the numeric minimum')
+  assert.equal(envelope!.hi, Math.max(...last.shadowedSeqs), 'hi is the numeric maximum')
+  assert.ok(envelope!.lo < envelope!.hi, 'the printed span ascends')
+  const positional = `${last.shadowedSeqs[0]}..${last.shadowedSeqs[last.shadowedSeqs.length - 1]}`
+  assert.notEqual(positional, `${envelope!.lo}..${envelope!.hi}`, 'the positional pair is the inverted one — that is why it must never be stored')
 })

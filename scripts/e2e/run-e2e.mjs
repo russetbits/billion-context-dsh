@@ -31,21 +31,27 @@ const carriesActiveNudge = (message) => {
   const text = messageText(message)
   return text.includes(NUDGE_MARKER) && !text.includes(NUDGE_SUPERSEDED_NOTE)
 }
-const nudgeInjections = (requests) => {
+// Identity, not a count: the stale-nudge sweep collapses the older row in the SAME step
+// a new one lands, so the number of active nudge rows can stay flat across a firing and a
+// count-based delta (current value or running max) would miss it. A firing is a nudge text
+// this request has not shown before; a row that merely stays visible repeats itself
+// byte-for-byte, so prefix-cache stability keeps it out of the tally.
+//
+// Returns the index AND the freshly appeared texts (round-4 audit 2026-12-15): a check
+// about the NEW row must read the new row, not every active row, or an old row that still
+// carries a table makes a new empty-table firing pass.
+const nudgeFirings = (requests) => {
   const out = []
-  // Identity, not a count: the stale-nudge sweep collapses the older row in the SAME step
-  // a new one lands, so the number of active nudge rows can stay flat across a firing and a
-  // count-based delta (current value or running max) would miss it. A firing is a nudge text
-  // this request has not shown before; a row that merely stays visible repeats itself
-  // byte-for-byte, so prefix-cache stability keeps it out of the tally.
   let previous = new Set()
   requests.forEach((request, i) => {
-    const active = outboundMessagesOf(request).filter(carriesActiveNudge).map(messageText)
-    if (active.some((text) => !previous.has(text))) out.push(i + 1)
+    const active = activeNudgeTextsOf(request)
+    const fresh = active.filter((text) => !previous.has(text))
+    if (fresh.length > 0) out.push({ index: i + 1, texts: fresh })
     previous = new Set(active)
   })
   return out
 }
+const nudgeInjections = (requests) => nudgeFirings(requests).map((firing) => firing.index)
 const activeNudgeTextsOf = (request) =>
   outboundMessagesOf(request).filter(carriesActiveNudge).map(messageText)
 const wirePairing = (requests) => {
@@ -166,15 +172,17 @@ const checksRhythm = (result) => {
   // with `[No specific ranges …]` (or `Compressible ranges (0, …)`), and the
   // old `fired[0] >= 2` bound passed for BOTH shapes — measured: rolling P2
   // back left this scenario green with fired 6 → 2,6.
-  const firstFiring = fired.length > 0 ? result.requests[fired[0] - 1] : undefined
-  // Join EVERY active nudge row: the request that first fires a new nudge can still
-// show an older row beside it, and the non-empty table is the property of the
-// firing, not of whichever row happens to be listed first.
-  const firstFiringText = firstFiring === undefined ? '' : activeNudgeTextsOf(firstFiring).join('\n')
+  const firings = nudgeFirings(result.requests)
+  // Only the texts that APPEARED on this firing — an older active row with a table
+  // must not make a new empty-table firing pass (round-4 audit 2026-12-15).
+  const firstFiringText = firings.length === 0 ? '' : firings[0].texts.join('\n')
   // The engine re-renders the kernel's table as `Ranges (N, … latest rewrite point
   // first)`; accept the kernel header too so the check survives either render path.
   const firstCarriesRows = /(?:Compressible ranges|Ranges) \([1-9]/.test(firstFiringText)
-  list.push(['first firing needs a measured prompt AND a non-empty table', fired.length >= 1 && fired[0] >= 2 && firstCarriesRows, `fired on ${fired.join(',') || 'none'}; first-firing rows=${firstCarriesRows}`])
+  // Split into two rows so one passing cannot hide the other: the old combined row
+  // stayed green for the pre-P2 shape (fired 2,6) because `>= 2` held either way.
+  list.push(['no nudge before the first billed request', fired.every((index) => index >= 2), `fired on ${fired.join(',') || 'none'}`])
+  list.push(['first firing carries a non-empty table', fired.length >= 1 && firstCarriesRows, `fired on ${fired.join(',') || 'none'}; first-firing rows=${firstCarriesRows}`])
   list.push(['small turns do not re-fire the nudge', fired.every((index, i) => i === 0 || index - fired[i - 1] >= 2), `fired=${fired.join(',') || 'none'}`])
   list.push(['nudge not on every request', fired.length < result.requests.length, `fired=${fired.length} of ${result.requests.length}`])
   list.push(...nudgeTableChecks(result))

@@ -810,16 +810,6 @@ export function emergencyCapSpent(session: Session): boolean {
   return turn === (findOpenTurn(sessionEventsOf(session)) ?? 0)
 }
 
-/**
- * Test/diagnostic hook: record that this session's emergency budget for `turn`
- * is spent. The write path already stamps this from the per-turn cap branch of
- * `buildNudge`; exposing it lets a status fixture reach the disclosure state
- * without replaying four emergency injections (round-3 audit 2026-12-15: the
- * `ACTIVE (engine will skip: …)` text had no test at all).
- */
-export function markEmergencyCapSpent(session: Session, turn: number): void {
-  emergencyCapTurn.set(session, turn)
-}
 
 /**
  * 方案 D layer 1 — the HARD emergency nudge rider. The kernel's own emergency
@@ -835,15 +825,32 @@ export const EMERGENCY_ACTION_RIDER_NATIVE =
   'ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. Fold a row that STILL LEAVES the floor (a non-below-floor row in the table; if every row is below floor, pick the one the table says does not strand the working set).'
 
 /**
- * The same rider for an emergency whose range table has NO rows at all. The
+ * The same rider for an emergency whose range table has NO row at all. The
  * normal rider closes by pointing at "a row in the table", and the kernel's
  * zero-row notice says there is no row to point at — three sentences arguing
- * with one another. This copy names the tool that works on a choppy surface
- * (condense picks the oldest eligible prefix itself) instead of a table row
- * that does not exist (audit 2026-12-15, round 3).
+ * with one another. This copy names the tool that works without a named row
+ * (condense elects a span itself) instead of a table row that does not exist
+ * (audit 2026-12-15, round 3).
+ *
+ * Deliberately NO cause clause: a zero-row table is not always a "chopped
+ * surface" — `mergeRangesToThreshold` also drops every row when each sits under
+ * `minCompressRange`, and protected-only surfaces print a row that cannot fold.
+ * Naming one cause made the sentence false in the other cases (round-4 audit
+ * 2026-12-15). Nor does it say "oldest": the cross-barrier fallback elects from
+ * the last carrier backwards (`condense-elect.ts` `crossBarrierGeometry`).
  */
 export const EMERGENCY_ACTION_RIDER_NO_ROWS =
-  'ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. The range table has no foldable row right now (the surface is chopped into sub-minimum gaps); condense folds the oldest eligible prefix without naming one.'
+  'ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. There is no foldable row in the range table right now; condense elects a span without naming one.'
+
+/**
+ * The rider for the third table shape: no plain row survives, but `rangeTable`
+ * keeps its `distill: bN..bM` line (the fragmented-surface exception). The
+ * table then names a BLOCK PAIR, and `condense` refuses to cross that barrier —
+ * so a condense instruction here argues with the table it is printed beside
+ * (round-4 audit 2026-12-15).
+ */
+export const EMERGENCY_ACTION_RIDER_DISTILL =
+  "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) NOW, before doing anything else in this turn — the next request may be rejected outright if you do not. The table lists no plain row; distill the block pair it names."
 
 // 这里刻意没有一份手写的 PTC 孪生句。真实渲染（`buildNudgeText`）把原生文案过一遍
 // `ptcText(…, style)`，按会话约定改写调用形状；在这里再写一份字面量就是一份没人读的
@@ -1213,8 +1220,13 @@ export function buildNudgeText(
   // therefore changes nothing visible — it takes effect together with the
   // template path it lives on. Recorded as P11 in
   // docs/configurable-prompts-design.md.
-  const text = (prompts.nudge !== DEFAULT_RESOLVED.nudge
-    ? renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts, mediaPriceOf, style, usage, foldPricing, frameValues)
+  const adapted = prompts.nudge !== DEFAULT_RESOLVED.nudge
+    ? {
+        text: renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts, mediaPriceOf, style, usage, foldPricing, frameValues),
+        // The template path renders host-owned copy and keeps its emergency example
+        // verbatim by design, so no shape branch applies there; the plain rider stays.
+        tableShape: 'rows' as EmergencyTableShape,
+      }
     : adaptKernelNudgeToSeq(
         renderNudgeText(nudge, defaultPrompts, { omitGuidance: true }).text,
         nudge,
@@ -1224,7 +1236,8 @@ export function buildNudgeText(
         mediaPriceOf,
         style,
         foldPricing,
-      ))
+      )
+  const text = adapted.text
   // A leaked direct call produced no call and no error (its markup landed as
   // assistant text), so the nudge we are already injecting is the only channel
   // that can name the failure. Gated on the mode: in native mode the direct
@@ -1247,8 +1260,15 @@ export function buildNudgeText(
   // Zero-row surfaces take the sibling copy: the normal rider points at "a row in
   // the table", and the kernel's own notice says there is no row — the two would
   // contradict each other in the same injection (audit 2026-12-15, round 3).
+  // Branch on the table the reader actually sees (round-4 audit 2026-12-15), never
+  // on `nudge.compressibleRanges`: that field is blind to the distill line and to
+  // protected-only tables, which is exactly how the rider contradicted the table.
   const emergencyRider =
-    (nudge.compressibleRanges?.length ?? 0) === 0 ? EMERGENCY_ACTION_RIDER_NO_ROWS : EMERGENCY_ACTION_RIDER_NATIVE
+    adapted.tableShape === 'none'
+      ? EMERGENCY_ACTION_RIDER_NO_ROWS
+      : adapted.tableShape === 'distill'
+        ? EMERGENCY_ACTION_RIDER_DISTILL
+        : EMERGENCY_ACTION_RIDER_NATIVE
   const body = emergency ? `${out}\n\n${ptcText(emergencyRider, style)}` : out
   // Official machine-notice convention (dsh-time-context / dsh-tool-todo): the
   // whole nudge is wrapped in a <system-reminder> frame so the model reads it as
@@ -1281,7 +1301,7 @@ function adaptKernelNudgeToSeq(
   mediaPriceOf?: MediaPriceOf,
   style: ResolvedCallStyle = 'native',
   foldPricing?: FoldPricing,
-): string {
+): { text: string; tableShape: EmergencyTableShape } {
   // B6 lives on the kernel side now (`omitGuidance`), so the incoming text
   // already carries no philosophy / rule blocks — only the seq adaptation below.
   let out = text
@@ -1291,6 +1311,19 @@ function adaptKernelNudgeToSeq(
   // which DSH cannot act on, and swallowing it to the end of the text is exactly
   // what we want, because our own tier line ships ready-made `startSeq/endSeq`
   // parameters instead.
+  // The engine's own table is the ONE source of the surface's table shape, and the
+  // emergency copy must agree with the table it is printed beside (round-4 audit
+  // 2026-12-15). Compute it BEFORE the example: `rangeTable` keeps `distill: bN..bM`
+  // on a fragmented surface and may drop every plain row on a threshold, so
+  // `nudge.compressibleRanges.length` cannot tell those shapes apart.
+  const seqTable = rangeTable(session, kernelView, prompts, mediaPriceOf, foldPricing)
+  const tableShape: EmergencyTableShape = seqTable === ''
+    ? 'none'
+    : /seq \d+\.\.\d+/.test(seqTable)
+      ? 'rows'
+      : seqTable.includes('distill: ')
+        ? 'distill'
+        : 'none'
   if ((nudge.tier === 2 || nudge.tier === 3) && (nudge.tierTargetBlocks?.length ?? 0) > 0) {
     out = replaceTierTrigger(out, nudge, session, prompts)
   } else if (out.includes('{ "topic":')) {
@@ -1300,19 +1333,18 @@ function adaptKernelNudgeToSeq(
     // (audit B4, 2026-12-14), and keying off the old spelling silently disabled
     // this adapter — the emergency nudge then shipped the kernel's
     // `{ "topic": … }` example instead of the shape the host accepts.
-    out = replaceEmergencyExample(out, style, (nudge.compressibleRanges?.length ?? 0) > 0)
+    out = replaceEmergencyExample(out, style, tableShape)
   }
   // Replace the ref-ID range table (mNNNNN) with the surface-seq table.
   // A zero-range table leaves the kernel's own "[No specific ranges detected]"
   // notice intact — it is a better prompt than an empty table.
-  const seqTable = rangeTable(session, kernelView, prompts, mediaPriceOf, foldPricing)
   if (seqTable !== '') out = replaceRangesStr(out, seqTable)
   // M-3: the kernel 💡 tip is replaced by the engine tip (which carries the
   // two-shapes contract); a host that overrides nudge.tip keeps its own line.
   if (prompts.nudge.tip !== '') out = replaceKernelTip(out, prompts.nudge.tip)
   // PTC: the kernel copy names the direct-call shape the host rejects, so the
   // rendered text (not the kernel templates — rule 9) switches to the SDK form.
-  return ptcText(out, style)
+  return { text: ptcText(out, style), tableShape }
 }
 
 /**
@@ -1411,25 +1443,44 @@ function replaceTierTrigger(
   return text.slice(0, start) + '\n\n' + tierLine + text.slice(end)
 }
 
-/** Replace the kernel emergency JSON example (startId/endId) with a seq example. */
-function replaceEmergencyExample(text: string, style: ResolvedCallStyle = 'native', hasRanges = true): string {
+/**
+ * What the engine's OWN range table looks like this turn — the single source the
+ * emergency copy branches on (round-4 audit 2026-12-15: an example saying "no
+ * foldable row" beside a table carrying a distill or protected line argued with
+ * the table, and `nudge.compressibleRanges` alone cannot tell those shapes apart
+ * because `rangeTable` keeps the distill line and may drop every plain row on a
+ * threshold, not only on fragmentation).
+ * - `rows`    — the table carries at least one plain `seq N..M` row.
+ * - `distill` — no plain row survives, but the table keeps `distill: bN..bM`.
+ * - `none`    — the table is empty (the kernel's own no-ranges notice stands).
+ */
+type EmergencyTableShape = 'rows' | 'distill' | 'none'
+
+/** Replace the kernel emergency JSON example (startId/endId) with the shape the table actually offers. */
+function replaceEmergencyExample(
+  text: string,
+  style: ResolvedCallStyle = 'native',
+  shape: EmergencyTableShape = 'rows',
+): string {
   const start = text.search(/\n\n\{ "topic":/)
   if (start === -1) return text
   const rest = text.slice(start + 2)
   const next = rest.match(/\n\nCompressible ranges |\n\n\[No specific/)
   const end = next !== null ? start + 2 + next.index! : text.length
-  // A zero-row surface must not be told to "use the seqs from the range table
-  // above": the kernel prints its own no-ranges notice, so the example would
-  // point at a table that does not exist (audit 2026-12-15, round 3). That
-  // surface gets the form that needs no row — condense elects the prefix itself.
-  const call = style === 'ptc'
-    ? 'await tools.compress({ content: [{ startSeq, endSeq, summary }] }) from inside `run_code`'
-    : 'compress({ content: [{ startSeq, endSeq, summary }] })'
-  const example = hasRanges
-    ? `\n\n${call} — use the seqs from the range table above.`
-    : style === 'ptc'
-      ? '\n\nawait tools.compress({ condense: { summary } }) from inside `run_code` — no foldable row exists right now; condense picks the oldest eligible prefix itself.'
-      : '\n\ncompress({ condense: { summary } }) — no foldable row exists right now; condense picks the oldest eligible prefix itself.'
+  // The example must name the route the table beside it actually offers: seqs
+  // for plain rows, the block pair for the distill line, condense only when the
+  // table is empty (audit 2026-12-15, rounds 3-4).
+  const example = shape === 'rows'
+    ? style === 'ptc'
+      ? '\n\nawait tools.compress({ content: [{ startSeq, endSeq, summary }] }) from inside `run_code` — use the seqs from the range table above.'
+      : '\n\ncompress({ content: [{ startSeq, endSeq, summary }] }) — use the seqs from the range table above.'
+    : shape === 'distill'
+      ? style === 'ptc'
+        ? "\n\nawait tools.compress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) from inside `run_code` — the table lists no plain row; distill the block pair it names."
+        : "\n\ncompress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) — the table lists no plain row; distill the block pair it names."
+      : style === 'ptc'
+        ? '\n\nawait tools.compress({ condense: { summary } }) from inside `run_code` — no foldable row exists right now; condense elects a span itself.'
+        : '\n\ncompress({ condense: { summary } }) — no foldable row exists right now; condense elects a span itself.'
   return text.slice(0, start) + example + text.slice(end)
 }
 

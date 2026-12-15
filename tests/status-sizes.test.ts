@@ -16,9 +16,12 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { AcpStateStore } from '../src/state.ts'
 import { makeTools, type ToolEnvironment } from '../src/tools.ts'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { lastRequestInput, recordPendingFoldQuote } from '../src/usage.ts'
-import { markEmergencyCapSpent } from '../src/nudge.ts'
-import { createTestSession, longText, testCore } from './helpers.ts'
+import { buildNudge, type NudgeGate } from '../src/nudge.ts'
+import { runCompactionTransaction } from '../src/region.ts'
+import { buildTextSession, createTestSession, longText, testCore } from './helpers.ts'
 import { handleStatus } from '../src/status.ts'
 
 function makeEnv(limit = 128000): ToolEnvironment {
@@ -189,10 +192,34 @@ test('CL-ST3: an engine-side hold is disclosed, never printed as a bare ACTIVE',
 })
 
 test('CL-ST4: a spent per-turn emergency budget is disclosed too', async () => {
-  const session = createTestSession('status-hold-cap')
+  // Real path (round-4 audit 2026-12-15): drive buildNudge into its per-turn cap
+  // instead of stamping the WeakMap through a test hook. The old version stayed
+  // GREEN when the production write (`emergencyCapTurn.set` in nudge.ts) was
+  // deleted — it only proved the mark/read/render loop agreed with itself.
+  const session = buildTextSession(12)
+  const env = makeEnv(13_000) // 12 text messages ≈ 12.4K of 13K ≈ 95% — the emergency band
+  const agent = {
+    id: session.id,
+    session,
+    options: { provider: 'test-provider', model: 'test-model' },
+    ctx: new Context(),
+  } as unknown as Agent
+  const emergencyNudges = new Map<string, { turn: number; count: number }>()
+  const outcomes = [1, 2, 3, 4].map(() => buildNudge(agent, env, new Map<string, NudgeGate>(), emergencyNudges))
+  assert.ok(outcomes[0] !== null && outcomes[1] !== null && outcomes[2] !== null, 'the first three injections fire')
+  assert.equal(outcomes[3], null, 'the fourth hits EMERGENCY_NUDGE_MAX_PER_TURN')
+  const out = await handleStatus(env, {}, execStub(session))
+  assert.match(out.text, /Nudge: ACTIVE \(engine will skip: the per-turn emergency budget is spent\)/)
+})
+
+test('CL-ST5: a bill older than the latest rewrite is disclosed', async () => {
+  // Round-4 audit 2026-12-15: the third hold branch (billPredatesLatestRewrite) had no
+  // test at all. A HOST /compact rewrites the surface without writing the in-memory
+  // pending quote, so the panel must not promise an injection the engine will skip.
+  const session = createTestSession('status-hold-rewrite')
   session.append('turn/start', { turn: 1 })
   const body = 'body ' + 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(40)
-  for (let i = 0; i < 24; i++) {
+  for (let i = 0; i < 12; i++) {
     if (i % 2 === 0) {
       session.append('user/message', createUserMessage({ content: [{ type: 'text', text: body }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     } else {
@@ -201,10 +228,21 @@ test('CL-ST4: a spent per-turn emergency budget is disclosed too', async () => {
         step: i,
         stream: [],
         message: createAssistantMessage({ content: [{ type: 'text', text: body }], source: { provider: 'p', model: 'm' } }),
+        usage: { inputTokens: 5000, outputTokens: 100 },
       }, { surfaceOp: 'append' })
     }
   }
-  markEmergencyCapSpent(session, 1)
+  // A durable rewrite lands a checkpoint node with a seq PAST the billed row.
+  runCompactionTransaction(session, {
+    start: 1,
+    end: 4,
+    shadowedSeqs: [1, 2, 3, 4],
+    summary: [{ type: 'text', text: 'Folded prefix summary.' }],
+    shadowedTokenCount: 100,
+    provider: 'p',
+    model: 'm',
+    tier: 1,
+  })
   const out = await handleStatus(makeEnv(10_000), {}, execStub(session))
-  assert.match(out.text, /Nudge: ACTIVE \(engine will skip: the per-turn emergency budget is spent\)/)
+  assert.match(out.text, /Nudge: ACTIVE \(engine will skip: the newest bill predates the latest rewrite\)/)
 })

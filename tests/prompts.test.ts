@@ -231,10 +231,13 @@ test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the stand
 })
 
 test('M4/prompts 3: default emergency nudge — ⚠️ frame + seq example, NO philosophy/rule blocks (B6)', () => {
-  const session = buildTextSession(4)
+  const session = buildTextSession(40)
   // A non-empty table: the seq example says "use the seqs from the range table above"
-  // only when there IS a table (round-3 audit 2026-12-15).
-  const text = buildNudgeText(fakeDecision(96, true, [{ startRef: 'm1', endRef: 'm2', count: 2, tokens: 1000, toolPct: 0, textPct: 100 } as never]), true, session, wholeSurfaceRangeView(session))
+  // only when there IS a table (round-3 audit 2026-12-15 — the zero-row shape is
+  // covered by the M4/prompts 3b case). The fixture must be big enough for the
+  // ENGINE's table to carry a plain row: a 4-message session renders an empty
+  // table and the example correctly falls back to the condense form.
+  const text = buildNudgeText(fakeDecision(96, true, [{ startRef: 'm1', endRef: 'm2', count: 2, tokens: 1000, toolPct: 0, textPct: 100 }]), true, session, wholeSurfaceRangeView(session))
   // Frame: emergency style（B6 起哲学/规则段摘出，只留动作指令）
   assert.ok(text.includes('⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.'), 'emergency frame starts with compress now')
   assert.ok(!text.includes('Compression Philosophy:'), 'B6：哲学段不在 emergency nudge')
