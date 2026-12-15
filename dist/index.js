@@ -404,7 +404,6 @@ function defaultConfig(modelContextLimit, overrides = {}) {
       iterationThreshold: 15,
       force: "soft",
       changeFloorPct: 0.1,
-      minFoldableTokens: 49152,
       emergencyThresholdPct: 0.95
     },
     promotionThreshold: 5,
@@ -447,7 +446,7 @@ function validateConfig(config) {
       "nudge.maxContextLimitPct must not exceed nudge.emergencyThresholdPct"
     );
   }
-  if (!Number.isFinite(config.nudge.minFoldableTokens) || config.nudge.minFoldableTokens < 0 || !Number.isFinite(config.nudge.changeFloorPct) || config.nudge.changeFloorPct <= 0 || config.nudge.changeFloorPct > 1) {
+  if (!Number.isFinite(config.nudge.changeFloorPct) || config.nudge.changeFloorPct <= 0 || config.nudge.changeFloorPct > 1) {
     errors.push("nudge.changeFloorPct must be a fraction in (0, 1]");
   }
   if (config.promotionThreshold < 1) {
@@ -510,7 +509,7 @@ function resolveBoundaries(input) {
   const end = parseBoundary(input.endRef);
   if (!start || !end) {
     throw new Error(
-      `Invalid boundary ref(s): startId="${input.startRef}", endId="${input.endRef}". Use mNNNNN or bN.`
+      `Invalid boundary ref(s): startSeq="${input.startRef}", endSeq="${input.endRef}". Use mNNNNN or bN.`
     );
   }
   const indexByMessageId = /* @__PURE__ */ new Map();
@@ -568,7 +567,7 @@ function resolveBoundaries(input) {
   };
 }
 function resolveAnchorIndex(boundary, state, indexByMessageId, endpoint) {
-  const label = endpoint === "start" ? "startId" : "endId";
+  const label = endpoint === "start" ? "startSeq" : "endSeq";
   if (boundary.kind === "message") {
     const rawId = state.messageRefs.byRef[boundary.raw] ?? state.messageRefs.byRef[formatPaddedRef(boundary.numericId)];
     if (!rawId) {
@@ -1687,11 +1686,11 @@ function tierActionHint(config, state) {
   if (!config.tiers.enabled) return "";
   const t2 = activeBlocks(state).filter((b) => b.tier === 2);
   if (t2.length >= config.tiers.tier3Trigger) {
-    return ` Tier condensation is actionable now: compress({ content: [{ startId: "${t2[0].blockId}", endId: "${t2[t2.length - 1].blockId}", summary: "...", topic: "..." }] }) merges those tier-2 blocks into one tier-3 block.`;
+    return ` Tier condensation is actionable now: compress({ content: [{ startSeq: "${t2[0].blockId}", endSeq: "${t2[t2.length - 1].blockId}", summary: "...", topic: "..." }] }) merges those tier-2 blocks into one tier-3 block.`;
   }
   const t1 = activeBlocks(state).filter((b) => b.tier === 1);
   if (t1.length >= config.tiers.tier2Trigger) {
-    return ` Tier distillation is actionable now: compress({ content: [{ startId: "${t1[0].blockId}", endId: "${t1[t1.length - 1].blockId}", summary: "...", topic: "..." }] }) merges those tier-1 blocks into one tier-2 block.`;
+    return ` Tier distillation is actionable now: compress({ content: [{ startSeq: "${t1[0].blockId}", endSeq: "${t1[t1.length - 1].blockId}", summary: "...", topic: "..." }] }) merges those tier-1 blocks into one tier-2 block.`;
   }
   return "";
 }
@@ -1756,7 +1755,7 @@ function evaluateRefold(state, spec) {
   return { kind: "blocked", reasons: [] };
 }
 function applyRefolds(input) {
-  validateSummaryLength(input.spec, input.config.compress);
+  validateSummaryLength(input.spec, input.config.compress, input.countTokens);
   const targets = new Set(input.blockIds);
   input.state.blocks = input.state.blocks.map(
     (block) => targets.has(block.blockId) ? {
@@ -1955,7 +1954,8 @@ function createCore(ports = {}) {
               state,
               runId,
               config: input.config,
-              blockIds: decision.blocks.map((block) => block.blockId)
+              blockIds: decision.blocks.map((block) => block.blockId),
+              countTokens: input.countTokens
             });
             blocksCreated += decision.blocks.length;
           } catch (error) {
@@ -2296,6 +2296,10 @@ function applySingleRange(input) {
   const directMessageIds = [...effectiveMessageIds].filter(
     (id) => !input.preExistingCoverage.has(id)
   );
+  const alwaysProtectedCount = directMessageIds.filter((id) => {
+    const message = input.messages.find((entry) => entry.id === id);
+    return message !== void 0 && ALWAYS_PROTECTED_TOOLS.includes(message.toolName ?? "");
+  }).length;
   let filteredIds = filterProtectedToolMessages(
     directMessageIds,
     input.messages,
@@ -2328,10 +2332,14 @@ function applySingleRange(input) {
     const hitRefs = hitProtectedRaw.map((id) => input.state.messageRefs.byRaw[id]).filter((v) => typeof v === "string");
     if (filteredIds.length === 0 && consumedBlockIds.length === 0) {
       const recentN = input.config.preserveRecentMessages;
+      const requestedRefs = new Set(
+        resolved.messageIds.map((id) => input.state.messageRefs.byRaw[id]).filter((v) => typeof v === "string")
+      );
+      const expandedRefs = hitRefs.filter((ref) => !requestedRefs.has(ref));
       throw new Error(
         `Range is entirely within the protected zone (the last ${recentN} messages and/or the most recent user message): ${hitRefs.join(
           ", "
-        )}. Adjust startId/endId to older messages.`
+        )}.${expandedRefs.length > 0 ? ` Note: ${expandedRefs.length} of them (${expandedRefs.join(", ")}) were pulled in by the tool-pairing adjuster, not requested by you.` : ""} Adjust startSeq/endSeq to older messages.`
       );
     }
     warnings.push(
@@ -2372,7 +2380,8 @@ function applySingleRange(input) {
         state: input.state,
         runId: input.runId,
         config: input.config,
-        blockIds: decision.blocks.map((block2) => block2.blockId)
+        blockIds: decision.blocks.map((block2) => block2.blockId),
+        countTokens: input.countTokens
       });
       return {
         tokens: 0,
@@ -2388,7 +2397,7 @@ function applySingleRange(input) {
       )}. Nothing was compressed. To rewrite or merge those blocks, reference them by block ID (${first}..${last}); otherwise run acp_status and compress a range it reports as compressible.`
     );
   }
-  validateCompressionRange(input, filteredIds, consumedBlockIds.length);
+  validateCompressionRange(input, filteredIds, consumedBlockIds.length, alwaysProtectedCount, directMessageIds.length);
   let compressedTokens = 0;
   for (const id of filteredIds) {
     const message = input.messages.find((entry) => entry.id === id);
@@ -2458,25 +2467,32 @@ function applyPairBoundaryAdjustments(resolved, messages) {
   }
   return ids;
 }
-function validateCompressionRange(input, directMessageIds, consumedBlockCount) {
+function validateCompressionRange(input, directMessageIds, consumedBlockCount, alwaysProtectedCount = 0, preFilterMessageCount = 0) {
   const cfg = input.config.compress;
-  validateSummaryLength(input.spec, cfg);
+  validateSummaryLength(input.spec, cfg, input.countTokens);
   if (directMessageIds.length === 0 && consumedBlockCount === 0) {
+    if (alwaysProtectedCount > 0 && alwaysProtectedCount === preFilterMessageCount) {
+      throw new Error(
+        `Range contains only the compress tool's own call/result (${alwaysProtectedCount} message(s)). The compress tool's own rows are never compressible by design, so this range has nothing to fold. Pick a range of ordinary conversation instead.`
+      );
+    }
     throw new Error(
-      "Range contains no compressible messages \u2014 all are already covered by active blocks or protected."
+      "Range contains no compressible messages \u2014 every seq in it is a checkpoint/block node, already covered by an active block, or excluded by a protection rule (a configured protected tool, a media row, or the protected zone). Consult acp_status for the current foldable ranges: a covered span needs the block-id form (startSeq/endSeq as bN), or pick a newer range that is still visible."
     );
   }
 }
-function validateSummaryLength(spec, cfg) {
+function validateSummaryLength(spec, cfg, countTokens = defaultCountTokens) {
   const summary = spec.summary?.trim() ?? "";
   if (summary.length === 0) {
     throw new Error(
       "Summary is empty \u2014 provide a meaningful summary of the compressed range."
     );
   }
-  if (cfg.minSummaryLength > 0 && summary.length < cfg.minSummaryLength) {
+  const latinEquivalent = Math.round(countTokens(summary) * 4);
+  const measured = Math.max(summary.length, latinEquivalent);
+  if (cfg.minSummaryLength > 0 && measured < cfg.minSummaryLength) {
     throw new Error(
-      `Summary too short (${summary.length} chars, min ${cfg.minSummaryLength}). The summary must capture the compressed range's key information.`
+      `Summary too short (${summary.length} chars \u2248 ${latinEquivalent} chars at 4 latin chars/token, min ${cfg.minSummaryLength}). The summary must capture the compressed range's key information.`
     );
   }
   const effectiveMax = spec.summaryMaxChars ?? cfg.maxSummaryLength;
@@ -2595,13 +2611,13 @@ function decideNudge(input) {
   const maxPending = Math.max(0, t1Eff, t2Pen, t3Pen);
   const t2Count = tiers[2].targetBlocks.length;
   const t3Count = tiers[3].targetBlocks.length;
-  const foldableFloor = emergency ? 0 : config.nudge.minFoldableTokens;
-  const worthAsking = maxPending >= foldableFloor;
   let injectedTier = null;
-  if (ready && worthAsking) {
+  if (ready) {
     const t3Ready = config.tiers.enabled && (t3Count >= config.tiers.tier3Trigger || t3Pen > 0 && t3Pen >= t2Pen && t3Pen > t1Eff);
     const t2Ready = config.tiers.enabled && (t2Count >= config.tiers.tier2Trigger || t2Pen > 0 && t2Pen > t1Eff);
-    injectedTier = t3Ready && t3Pen >= t2Pen ? 3 : t2Ready ? 2 : 1;
+    if (t3Ready && t3Pen >= t2Pen) injectedTier = 3;
+    else if (t2Ready) injectedTier = 2;
+    else if (t1Eff > 0 || emergency) injectedTier = 1;
   }
   const shouldInject = injectedTier !== null;
   const pct2 = Math.round(usage * 100);
@@ -2609,16 +2625,20 @@ function decideNudge(input) {
   if (shouldInject) {
     const label = emergency ? "EMERGENCY" : overLimit ? "OVER-LIMIT" : "CHANGE";
     const distill = injectedTier === 2 ? ` (T2: ${t2Count} tier-1 blocks)` : injectedTier === 3 ? ` (T3: ${t3Count} tier-2 blocks)` : "";
-    reason = record > 0 && emergency ? `${label}: usage ${pct2}%${distill}` : `${label}: ${changeSince}t since the last nudge (floor ${floor})${record > 0 ? "" : ", no nudge shown yet"}, usage ${pct2}%${distill}`;
-  } else if (ready && !worthAsking) {
-    reason = `idle: foldable ${maxPending}t < minFoldableTokens ${foldableFloor}, usage ${pct2}%`;
+    reason = record === 0 ? `${label}: no nudge shown yet (floor ${floor}), usage ${pct2}%${distill}` : emergency ? `${label}: usage ${pct2}%${distill}` : `${label}: ${changeSince}t since the last nudge (floor ${floor}), usage ${pct2}%${distill}`;
+  } else if (ready) {
+    reason = `idle: nothing foldable right now, usage ${pct2}%`;
   } else {
-    reason = `idle: ${changeSince}t since the last nudge < floor ${floor}, usage ${pct2}%, max pending ${maxPending}`;
+    reason = record === 0 ? `idle: no nudge shown yet (floor ${floor}), usage ${pct2}%, max pending ${maxPending}` : `idle: ${changeSince}t since the last nudge < floor ${floor}, usage ${pct2}%, max pending ${maxPending}`;
   }
   const ctxBreakdown = computeContextBreakdown(
     input.messages,
     tokenCount,
-    signedChange,
+    // Same rule as the reason lines: no reference, no delta. The rendered breakdown
+    // prints `+N since last nudge` only for a non-zero change, so this is what keeps
+    // a first nudge (or one whose record was lost across a restart) from claiming a
+    // full-context jump.
+    record === 0 ? 0 : signedChange,
     countTokens
   );
   return {
@@ -2632,7 +2652,10 @@ function decideNudge(input) {
     tier: injectedTier,
     breakdown: {
       usage,
-      change: signedChange,
+      // Same rule as `contextBreakdown.change`: with no reference, `signedChange`
+      // IS the whole prompt, and any reader that treats it as a delta re-derives
+      // the 2026-12-14 false-delta bug (audit 2026-12-15).
+      change: record === 0 ? 0 : signedChange,
       changeReference: record,
       changeFloor: floor,
       overLimit: overLimit ? 1 : 0,
@@ -2970,8 +2993,8 @@ function formatRanges(compressible, protectedRanges) {
   return `Compressible ranges (${merged.length}, oldest first):
 ${lines.join("\n")}`;
 }
-var DEFAULT_T2_GUIDANCE = `Your tier-1 compression summaries have accumulated. Distill them into a single denser tier-2 summary. Use block IDs as boundaries (startId and endId as bN). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-2 block as well \u2014 apply HOW TO COMPRESS to those raw messages and the TIER 2 distillation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
-var DEFAULT_T3_GUIDANCE = `Your tier-2 compression summaries have accumulated. Condense them further into a tier-3 ultra-condensed summary. Use block IDs as boundaries (startId and endId as bN). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-3 block as well \u2014 apply HOW TO COMPRESS to those raw messages and the TIER 3 condensation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
+var DEFAULT_T2_GUIDANCE = `Your tier-1 compression summaries have accumulated. Distill them into a single denser tier-2 summary. Use block IDs as boundaries (startSeq and endSeq as bN). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-2 block as well \u2014 apply HOW TO COMPRESS to those raw messages and the TIER 2 distillation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
+var DEFAULT_T3_GUIDANCE = `Your tier-2 compression summaries have accumulated. Condense them further into a tier-3 ultra-condensed summary. Use block IDs as boundaries (startSeq and endSeq as bN). Any raw (uncompressed) messages sitting between the boundary blocks are absorbed into the tier-3 block as well \u2014 apply HOW TO COMPRESS to those raw messages and the TIER 3 condensation rules to the existing summaries, so the whole span is covered and nothing is lost.`;
 function tierGuidance(tier, sections) {
   const value = tier === 2 ? sections.t2Guidance : sections.t3Guidance;
   if (value !== void 0) return value;
@@ -3009,7 +3032,7 @@ function renderNudgeText(decision, prompts = defaultPrompts, sections = {}) {
         triggerLine,
         ...guidance === null ? [] : [guidance],
         blockList,
-        `Example: compress({ content: [{ startId: "${startId}", endId: "${endId}", summary: "..." }] })`,
+        `Example: compress({ content: [{ startSeq: "${startId}", endSeq: "${endId}", summary: "..." }] })`,
         ...sections.omitGuidance ? [] : [
           "",
           prompts.howToCompressRules,
@@ -3029,7 +3052,7 @@ function renderNudgeText(decision, prompts = defaultPrompts, sections = {}) {
         breakdownStr,
         "",
         ...sections.omitGuidance ? [] : [prompts.howToCompressRules, ""],
-        `{ "topic": "...", "content": [{ "startId": "<ID>", "endId": "<ID>", "summary": "..." }] }`,
+        `{ "topic": "...", "content": [{ "startSeq": "<ID>", "endSeq": "<ID>", "summary": "..." }] }`,
         "Only use IDs from visible messages above. Compress older work first.",
         "",
         rangesStr,
@@ -4886,7 +4909,17 @@ function shadowedSeqsOf(session, start, end) {
   const nodes = session.surface.nodes;
   const startIdx = nodes.indexOf(start);
   const endIdx = nodes.indexOf(end);
+  if (startIdx === -1 || endIdx === -1) return [];
   return nodes.slice(startIdx, endIdx + 1);
+}
+function spanEnvelope(seqs) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const seq of seqs) {
+    if (seq < lo) lo = seq;
+    if (seq > hi) hi = seq;
+  }
+  return lo === Infinity ? void 0 : { lo, hi };
 }
 function isExactSurfaceSpan(session, start, end, declared) {
   if (session.surface.nodes.indexOf(start) > session.surface.nodes.indexOf(end)) return false;
@@ -5026,8 +5059,6 @@ function rebuildBlockLedger(events) {
       ...topic === void 0 ? {} : { topic },
       shadowedSeqs: [...data.shadowedSeqs],
       shadowedTokenCount,
-      start: data.shadowedRange.start,
-      end: data.shadowedRange.end,
       tier,
       parentBlockIds,
       ...kernelBlockId === void 0 ? {} : { kernelBlockId },
@@ -6451,7 +6482,6 @@ function foldPricingFor(input) {
 function kernelConfigFor(input) {
   const nudgePatch = {};
   if (input.nudgeChangeFloorPct !== void 0) nudgePatch.changeFloorPct = input.nudgeChangeFloorPct;
-  if (input.nudgeMinFoldableTokens !== void 0) nudgePatch.minFoldableTokens = input.nudgeMinFoldableTokens;
   if (input.nudgeMaxContextLimitPct !== void 0) nudgePatch.maxContextLimitPct = input.nudgeMaxContextLimitPct;
   if (input.nudgeEmergencyThresholdPct !== void 0) nudgePatch.emergencyThresholdPct = input.nudgeEmergencyThresholdPct;
   const overrides = {};
@@ -6840,7 +6870,15 @@ function computeSurfaceBreakdown(messages, checkpointSummaries, total, change) {
   return { system, tool, summaries, code, text, total, change };
 }
 var EMERGENCY_NUDGE_MAX_PER_TURN = 3;
+var emergencyCapTurn = /* @__PURE__ */ new WeakMap();
+function emergencyCapSpent(session) {
+  const turn = emergencyCapTurn.get(session);
+  if (turn === void 0) return false;
+  return turn === (findOpenTurn(sessionEventsOf(session)) ?? 0);
+}
 var EMERGENCY_ACTION_RIDER_NATIVE = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. Fold a row that STILL LEAVES the floor (a non-below-floor row in the table; if every row is below floor, pick the one the table says does not strand the working set).";
+var EMERGENCY_ACTION_RIDER_NO_ROWS = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. There is no foldable row in the range table right now; condense elects a span without naming one.";
+var EMERGENCY_ACTION_RIDER_DISTILL = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. The table lists no plain row; distill the block pair it names.";
 function engineLogMessages(session) {
   return allLogMessages(session);
 }
@@ -6902,16 +6940,6 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
     unwindRecord();
     return null;
   }
-  if (nudge.breakdown?.emergencyOverride !== 1) {
-    const floorTokens = config.nudge.minFoldableTokens;
-    if (floorTokens > 0) {
-      const actionable = actionableFoldVolume(session, config.preserveRecentMessages, foldPricingFor(env));
-      if (actionable.tokens < floorTokens) {
-        unwindRecord();
-        return null;
-      }
-    }
-  }
   const mediaPriceOf = meterMediaPriceResolver(agent, session);
   const checkpointNodes = surfaceEvents.filter(isCheckpointNode);
   const statusMessages = eventsToCoreMessages(
@@ -6936,6 +6964,7 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
     const record = emergencyNudges.get(session.id);
     if (record !== void 0 && record.turn === turnNumber) {
       if (record.count >= EMERGENCY_NUDGE_MAX_PER_TURN) {
+        emergencyCapTurn.set(session, turnNumber);
         onEmergencyCapHit?.();
         unwindRecord();
         return null;
@@ -6985,7 +7014,12 @@ function buildNudge(agent, env, lastNudgeTurn, emergencyNudges, onEmergencyCapHi
   return { message, emergency };
 }
 function buildNudgeText(nudge, emergency, session, kernelView, prompts = DEFAULT_RESOLVED, mediaPriceOf, style = "native", leakNote = false, usage, foldPricing, hostPressureLine, frameValues) {
-  const text = prompts.nudge !== DEFAULT_RESOLVED.nudge ? renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts, mediaPriceOf, style, usage, foldPricing, frameValues) : adaptKernelNudgeToSeq(
+  const adapted = prompts.nudge !== DEFAULT_RESOLVED.nudge ? {
+    text: renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts, mediaPriceOf, style, usage, foldPricing, frameValues),
+    // The template path renders host-owned copy and keeps its emergency example
+    // verbatim by design, so no shape branch applies there; the plain rider stays.
+    tableShape: "rows"
+  } : adaptKernelNudgeToSeq(
     renderNudgeText(nudge, defaultPrompts, { omitGuidance: true }).text,
     nudge,
     session,
@@ -6995,30 +7029,33 @@ function buildNudgeText(nudge, emergency, session, kernelView, prompts = DEFAULT
     style,
     foldPricing
   );
+  const text = adapted.text;
   let out = hostPressureLine !== void 0 && hostPressureLine !== "" ? `${hostPressureLine}
 
 ${text}` : text;
   out = leakNote && style === "ptc" ? `${out}
 
 ${PTC_LEAK_CORRECTION}` : out;
+  const emergencyRider = adapted.tableShape === "none" ? EMERGENCY_ACTION_RIDER_NO_ROWS : adapted.tableShape === "distill" ? EMERGENCY_ACTION_RIDER_DISTILL : EMERGENCY_ACTION_RIDER_NATIVE;
   const body = emergency ? `${out}
 
-${ptcText(EMERGENCY_ACTION_RIDER_NATIVE, style)}` : out;
+${ptcText(emergencyRider, style)}` : out;
   return `<system-reminder>
 ${body.replaceAll("</system-reminder>", "<\\/system-reminder>")}
 </system-reminder>`;
 }
 function adaptKernelNudgeToSeq(text, nudge, session, kernelView, prompts, mediaPriceOf, style = "native", foldPricing) {
   let out = text;
+  const seqTable = rangeTable(session, kernelView, prompts, mediaPriceOf, foldPricing);
+  const tableShape = seqTable === "" ? "none" : /seq \d+\.\.\d+/.test(seqTable) ? "rows" : seqTable.includes("distill: ") ? "distill" : "none";
   if ((nudge.tier === 2 || nudge.tier === 3) && (nudge.tierTargetBlocks?.length ?? 0) > 0) {
     out = replaceTierTrigger(out, nudge, session, prompts);
-  } else if (out.includes('"startId"')) {
-    out = replaceEmergencyExample(out, style);
+  } else if (out.includes('{ "topic":')) {
+    out = replaceEmergencyExample(out, style, tableShape);
   }
-  const seqTable = rangeTable(session, kernelView, prompts, mediaPriceOf, foldPricing);
   if (seqTable !== "") out = replaceRangesStr(out, seqTable);
   if (prompts.nudge.tip !== "") out = replaceKernelTip(out, prompts.nudge.tip);
-  return ptcText(out, style);
+  return { text: ptcText(out, style), tableShape };
 }
 function cacheCostLine(prompts, session, usage) {
   if (prompts.nudge.cacheCost === "") return "";
@@ -7069,13 +7106,13 @@ function replaceTierTrigger(text, nudge, session, prompts) {
   });
   return text.slice(0, start) + "\n\n" + tierLine + text.slice(end);
 }
-function replaceEmergencyExample(text, style = "native") {
+function replaceEmergencyExample(text, style = "native", shape = "rows") {
   const start = text.search(/\n\n\{ "topic":/);
   if (start === -1) return text;
   const rest = text.slice(start + 2);
   const next = rest.match(/\n\nCompressible ranges |\n\n\[No specific/);
   const end = next !== null ? start + 2 + next.index : text.length;
-  const example = style === "ptc" ? "\n\nawait tools.compress({ content: [{ startSeq, endSeq, summary }] }) from inside `run_code` \u2014 use the seqs from the range table above." : "\n\ncompress({ content: [{ startSeq, endSeq, summary }] }) \u2014 use the seqs from the range table above.";
+  const example = shape === "rows" ? style === "ptc" ? "\n\nawait tools.compress({ content: [{ startSeq, endSeq, summary }] }) from inside `run_code` \u2014 use the seqs from the range table above." : "\n\ncompress({ content: [{ startSeq, endSeq, summary }] }) \u2014 use the seqs from the range table above." : shape === "distill" ? style === "ptc" ? "\n\nawait tools.compress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) from inside `run_code` \u2014 the table lists no plain row; distill the block pair it names." : "\n\ncompress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) \u2014 the table lists no plain row; distill the block pair it names." : style === "ptc" ? "\n\nawait tools.compress({ condense: { summary } }) from inside `run_code` \u2014 no foldable row exists right now; condense elects a span itself." : "\n\ncompress({ condense: { summary } }) \u2014 no foldable row exists right now; condense elects a span itself.";
   return text.slice(0, start) + example + text.slice(end);
 }
 function renderNudgeFromTemplates(nudge, emergency, session, kernelView, prompts, mediaPriceOf, style = "native", usage, foldPricing, frameValues) {
@@ -8301,23 +8338,25 @@ function recentLandedBlockNote(session) {
   const last = ledger[ledger.length - 1];
   if (last === void 0) return void 0;
   const registryEntry = blockRegistry(session).find((entry) => entry.blockId === last.blockId);
+  const envelope = spanEnvelope(last.shadowedSeqs);
   return {
     ref: registryEntry?.kernelBlockId ?? "b?",
-    start: last.start,
-    end: last.end,
+    start: envelope?.lo ?? null,
+    end: envelope?.hi ?? null,
     summarySeq: last.summarySeq ?? null,
     note: stripSummaryFrame(last.summary)
   };
 }
 function duplicateCondenseNoteRejection(ref, start, end, noteTokens) {
-  return "compress: condense refused \u2014 this note is byte-identical to the note of the most recent landed block " + ref + " (seqs " + start + ".." + end + ").\nA duplicate note adds nothing: every block stores its note verbatim, so this second copy makes the SAME ~" + noteTokens + '-token text resident in every later request once per checkpoint node \u2014 pure permanent cost, zero new record.\nDo ONE of:\n  - write a NEW note that describes THIS stretch only (what happened here, what to do next, the pointers a resumed session re-derives most expensively) and resend condense; or\n  - merge into the previous fold instead \u2014 distill through the block id: compress({ content: [{ startSeq: "' + ref + '", endSeq: <endSeq>, summary: <a new, shorter note covering the merged span> }] }); naming the block ref on the start edge is what makes the call a tier-2 distillation.';
+  const span = start !== null && end !== null ? " (seqs " + start + ".." + end + ")" : "";
+  return "compress: condense refused \u2014 this note is byte-identical to the note of the most recent landed block " + ref + span + ".\nA duplicate note adds nothing: every block stores its note verbatim, so this second copy makes the SAME ~" + noteTokens + '-token text resident in every later request once per checkpoint node \u2014 pure permanent cost, zero new record.\nDo ONE of:\n  - write a NEW note that describes THIS stretch only (what happened here, what to do next, the pointers a resumed session re-derives most expensively) and resend condense; or\n  - merge into the previous fold instead \u2014 distill through the block id: compress({ content: [{ startSeq: "' + ref + '", endSeq: <endSeq>, summary: <a new, shorter note covering the merged span> }] }); naming the block ref on the start edge is what makes the call a tier-2 distillation.';
 }
 function duplicateCondenseNoteVerdict(session, items) {
   const recent = recentLandedBlockNote(session);
   if (recent === void 0) return null;
   const normalize = (text) => text.replace(/\s+/g, " ").trim();
   for (const item of items) {
-    const intersects = Math.max(recent.start, item.startSeq) <= Math.min(recent.end, item.endSeq);
+    const intersects = recent.start !== null && recent.end !== null && Math.max(recent.start, item.startSeq) <= Math.min(recent.end, item.endSeq);
     if (!intersects) continue;
     if (item.spanAbsorbsCheckpoint === true) continue;
     const shadowedSpan = shadowedSeqsOf(session, item.startSeq, item.endSeq);
@@ -9283,11 +9322,9 @@ async function handleStatus(env, rawArgs, exec) {
   if (args.scope === void 0) {
     const nudge = turn.nudge;
     if (nudge !== void 0) {
-      const nudgeFloor = kernelConfigFor(env).nudge.minFoldableTokens;
-      const muted = nudge.shouldInject && nudge.breakdown?.emergencyOverride !== 1 && nudgeFloor > 0 && actionableFoldVolume(session, kernelConfigFor(env).preserveRecentMessages, foldPricingFor(env)).tokens < nudgeFloor;
-      const verdict = muted ? "muted" : nudge.shouldInject ? "ACTIVE" : "idle";
-      const note = muted ? `the change gate would fire, but the actionable fold volume is under the ${nudgeFloor}t floor every fold must repay \u2014 no nudge is injected, and the emergency band would bypass this floor` : nudge.reason;
-      lines.push("", `Nudge: ${verdict} \u2014 ${note}`);
+      const hold = !nudge.shouldInject ? void 0 : foldAwaitingBill(session) ? "waiting for the post-fold bill" : billPredatesLatestRewrite(session) ? "the newest bill predates the latest rewrite" : emergencyCapSpent(session) ? "the per-turn emergency budget is spent" : void 0;
+      const verdict = nudge.shouldInject ? hold === void 0 ? "ACTIVE" : `ACTIVE (engine will skip: ${hold})` : "idle";
+      lines.push("", nudge.shouldInject ? `Nudge: ${verdict} \u2014 ${nudge.reason}` : `Nudge: ${nudge.reason}`);
     }
     const carriersOnSurface = surfaceCarrierEntries(session);
     const checkpointRows = carriersOnSurface.filter((carrier) => carrier.entry.kernelBlockId !== null).map((carrier) => `${carrier.entry.kernelBlockId} \u2192 seq ${carrier.entry.summarySeq}`);
@@ -9741,7 +9778,10 @@ async function statusText(env, agent) {
   }
   for (const block of ledger) {
     const tier = block.tier > 1 ? ` [T${block.tier}]` : "";
-    lines.push(`  - ${block.blockId.slice(0, 8)}${tier}: seqs ${block.start}..${block.end} \u2014 ${block.summary.replace(/\s+/g, " ").slice(0, 80)}`);
+    const seqs = block.shadowedSeqs;
+    const envelope = spanEnvelope(seqs);
+    const span = envelope === void 0 ? "\u2014" : `${envelope.lo}..${envelope.hi}`;
+    lines.push(`  - ${block.blockId.slice(0, 8)}${tier}: seqs ${span} \u2014 ${block.summary.replace(/\s+/g, " ").slice(0, 80)}`);
   }
   return lines.join("\n");
 }
@@ -10276,7 +10316,6 @@ function resolvePresetThresholds(base, config) {
   return {
     ...base,
     nudgeChangeFloorPct: config.nudgeChangeFloorPct ?? preset.nudgeChangeFloorPct,
-    nudgeMinFoldableTokens: config.nudgeMinFoldableTokens,
     nudgeMaxContextLimitPct: config.nudgeMaxContextLimitPct ?? preset.nudgeMaxContextLimitPct,
     nudgeEmergencyThresholdPct: config.nudgeEmergencyThresholdPct ?? preset.nudgeEmergencyThresholdPct
   };
@@ -11172,7 +11211,9 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       const startRef = byRaw[String(best.start)];
       const endRef = byRaw[String(best.end)];
       if (startRef === void 0 || endRef === void 0) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 };
-      const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, "overflow");
+      const spanSeqs = shadowedSeqsOf(session, best.start, best.end);
+      const overflowEnvelope = spanEnvelope(spanSeqs);
+      const summary = overflowMarkerSummary(best.count, provenance, overflowEnvelope === void 0 ? void 0 : { startSeq: overflowEnvelope.lo, endSeq: overflowEnvelope.hi }, "overflow");
       const applied = this.kernel.applyCompression({
         ranges: [{ startRef, endRef, summary, topic: "context-overflow recovery" }],
         messages,
@@ -11183,7 +11224,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       const previousIds = new Set(stateNow.blocks.map((block) => block.blockId));
       const created = applied.state.blocks.find((block) => !previousIds.has(block.blockId));
       if (created === void 0) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 };
-      const shadowed = shadowedSeqsOf(session, best.start, best.end);
+      const shadowed = spanSeqs;
       if (shadowed.length === 0) return { record: null, fitRisk: false, liveAfterTokens: 0, remainingReclaimTokens: 0, inflation: DEFAULT_OVERFLOW_INFLATION, overhead: 0 };
       const shadowedTokenCount = shadowedTokensViaMeter(session, shadowed, agent.ctx);
       const { provider, model } = routeFor(agent);
@@ -11323,7 +11364,9 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
     if (startRef === void 0 || endRef === void 0) {
       return fail("the elected span " + best.start + ".." + best.end + " has no kernel ref, so the surface and the kernel disagree about what is foldable");
     }
-    const summary = overflowMarkerSummary(best.count, provenance, { startSeq: best.start, endSeq: best.end }, reason);
+    const spanSeqs = shadowedSeqsOf(session, best.start, best.end);
+    const overflowEnvelope = spanEnvelope(spanSeqs);
+    const summary = overflowMarkerSummary(best.count, provenance, overflowEnvelope === void 0 ? void 0 : { startSeq: overflowEnvelope.lo, endSeq: overflowEnvelope.hi }, reason);
     const applied = this.kernel.applyCompression({
       ranges: [{ startRef, endRef, summary, topic }],
       messages,
@@ -11338,7 +11381,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
     if (created === void 0) {
       return fail("the kernel reported a new block for span " + best.start + ".." + best.end + " but the state carries none");
     }
-    const shadowed = shadowedSeqsOf(session, best.start, best.end);
+    const shadowed = spanSeqs;
     if (shadowed.length === 0) {
       return fail("span " + best.start + ".." + best.end + " resolved to an empty surface slice");
     }

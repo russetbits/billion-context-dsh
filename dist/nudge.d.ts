@@ -211,6 +211,8 @@ export declare function computeSurfaceBreakdown(messages: readonly CoreMessage[]
  * user turn). Normal-pressure nudges remain limited to one per turn regardless.
  */
 export declare const EMERGENCY_NUDGE_MAX_PER_TURN = 3;
+/** TRUE when this session's emergency budget for its current user turn is spent. */
+export declare function emergencyCapSpent(session: Session): boolean;
 /**
  * 方案 D layer 1 — the HARD emergency nudge rider. The kernel's own emergency
  * copy ("compress now") is still phrased as a recommendation; once the host's
@@ -222,6 +224,30 @@ export declare const EMERGENCY_NUDGE_MAX_PER_TURN = 3;
  * the call form matches the session's calling convention.
  */
 export declare const EMERGENCY_ACTION_RIDER_NATIVE = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. Fold a row that STILL LEAVES the floor (a non-below-floor row in the table; if every row is below floor, pick the one the table says does not strand the working set).";
+/**
+ * The same rider for an emergency whose range table has NO row at all. The
+ * normal rider closes by pointing at "a row in the table", and the kernel's
+ * zero-row notice says there is no row to point at — three sentences arguing
+ * with one another. This copy names the tool that works without a named row
+ * (condense elects a span itself) instead of a table row that does not exist
+ * (audit 2026-12-15, round 3).
+ *
+ * Deliberately NO cause clause: a zero-row table is not always a "chopped
+ * surface" — `mergeRangesToThreshold` also drops every row when each sits under
+ * `minCompressRange`, and protected-only surfaces print a row that cannot fold.
+ * Naming one cause made the sentence false in the other cases (round-4 audit
+ * 2026-12-15). Nor does it say "oldest": the cross-barrier fallback elects from
+ * the last carrier backwards (`condense-elect.ts` `crossBarrierGeometry`).
+ */
+export declare const EMERGENCY_ACTION_RIDER_NO_ROWS = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. There is no foldable row in the range table right now; condense elects a span without naming one.";
+/**
+ * The rider for the third table shape: no plain row survives, but `rangeTable`
+ * keeps its `distill: bN..bM` line (the fragmented-surface exception). The
+ * table then names a BLOCK PAIR, and `condense` refuses to cross that barrier —
+ * so a condense instruction here argues with the table it is printed beside
+ * (round-4 audit 2026-12-15).
+ */
+export declare const EMERGENCY_ACTION_RIDER_DISTILL = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. The table lists no plain row; distill the block pair it names.";
 /**
  * Per-turn injection gate: WHICH turn the last normal nudge went out on, and at
  * what pressure tier.
