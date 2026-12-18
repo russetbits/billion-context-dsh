@@ -128,7 +128,7 @@ for (const c of cases) {
 test('the frame, breakdown, tier line and batch tip survive the omission', () => {
   const omitted = renderNudgeText(tierDecision, defaultPrompts, { omitGuidance: true }).text
   assert.ok(
-    omitted.startsWith('This is an efficiency nudge to compress early and keep context lean'),
+    omitted.startsWith('Efficiency nudge (not an overflow warning).'),
     'the efficiency frame survives',
   )
   assert.ok(omitted.includes('Context breakdown:'), 'the context breakdown survives')

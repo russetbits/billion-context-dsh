@@ -495,9 +495,8 @@ export function rangeTable(
       const ids = distillable.map((carrier) => carrier.entry.kernelBlockId as string)
       const listed = ids.length <= 10 ? ids.join(', ') : ids.slice(0, 10).join(', ') + ', …'
       distillLine = 'distill: ' + head.entry.kernelBlockId + '..' + tail.entry.kernelBlockId
-        + ` — ${distillable.length} active blocks (${listed}, checkpoint seqs ${seqs[0]!}..${seqs[seqs.length - 1]!})`
-        + ' — endpoints are surface POSITIONS, so the first id may carry a HIGHER seq than the last: copy both ids verbatim, never swap them by seq.'
-        + ' Explicit tier-2 distill: compress({ content: [{ startSeq: \'' + head.entry.kernelBlockId + '\', endSeq: \'' + tail.entry.kernelBlockId + '\', summary: \'<note>\' }] }) — the originals behind those blocks stop being readable at message level; acp_status shows every block\'s Checkpoint seq.'
+        + ` — ${distillable.length} active blocks (${listed}, checkpoint seqs ${seqs[0]!}..${seqs[seqs.length - 1]!}; tier-2)`
+        + ` — copy both ids verbatim, never swap them by seq (the first may carry the higher seq): compress({ content: [{ startSeq: '${head.entry.kernelBlockId}', endSeq: '${tail.entry.kernelBlockId}', summary: '<note>' }] })`
     }
   }
   // Duplicate spans (the kernel's multi-call sub-id edges for ONE seq range) are removed by
@@ -534,7 +533,7 @@ export function rangeTable(
         '',
         renderTemplate(prompts.rangeTable.header, { surface: surfaceSummary(session) }),
         distillLine,
-        prompts.rangeTable.footer,
+        ...(prompts.rangeTable.footer === '' ? [] : [prompts.rangeTable.footer]),
       ].join('\n')
   // 没有一行单独够大、但整条 surface 上确实存在的段。它们不是「不可折」——`condense`
   // 选举的是最老的前缀，`chunkItems` 会把挨着的小段连着前缀一起吸收进同一批，
@@ -544,7 +543,7 @@ export function rangeTable(
   const strandedTokens = strandedRanges.reduce((sum, range) => sum + range.tokens, 0)
   const strandedLine: string[] = strandedRanges.length === 0
     ? []
-    : ['below-floor: ' + strandedRanges.length + ' span(s), ~' + billed(strandedTokens) + 't in total \u2014 each too small for a row of its own (a note-carrying fold needs ' + billed(MIN_CONDENSE_SPAN_TOKENS) + 't), but `condense` folds the oldest prefix and absorbs these spans into that batch, so none of them is unreachable.']
+    : ['below-floor: ' + strandedRanges.length + ' span(s), ~' + billed(strandedTokens) + 't \u2014 too small for a row; `condense` folds the oldest prefix and absorbs them.']
   const withStranded = (table: string): string => strandedLine.length === 0
     ? table
     : [table, ...strandedLine].filter((line) => line !== '').join('\n')
@@ -578,12 +577,10 @@ export function rangeTable(
   // rows can be large and still unreachable (a long protected tail makes every rewrite
   // point too expensive), and in that case the cross-barrier fold is still the way out.
   const obstacleLine = liveCarriers >= 2 && plan === null
-    ? [`obstacle: barriers ${liveCarriers}, no plain fold clears the working-set gate (each foldable stretch is under the ${billed(MIN_CONDENSE_SPAN_TOKENS)}t a note-carrying fold needs) \u2014 distill explicitly instead: `
+    ? [`obstacle: ${liveCarriers} barriers, no plain row clears the working-set floor \u2014 `
       + (distillLine === null
-        // No two carriers on the surface carry a block id, so there is no distill line to
-        // point at — sending the model to look for one would be a dead reference.
-        ? `name single carriers instead: compress({ content: [{ startSeq: 'bN', summary }] }) over the checkpoint seqs acp_status lists (block-id boundaries are the tier-2 distill path — condense itself refuses to fold across them).`
-        : 'copy the endpoints from the distill line below (block-id boundaries are the tier-2 distill path — condense itself refuses to fold across them).')]
+        ? `fold single carriers: compress({ content: [{ startSeq: 'bN', summary }] }) over checkpoint seqs in acp_status.`
+        : 'distill the block pair named below.')]
     : []
   const lineTexts = ranges.map((range) =>
     renderTemplate(prompts.rangeTable.line, {
@@ -617,7 +614,7 @@ export function rangeTable(
     const container = nestedContainerOf(ranges, ranges[index]!)
     return container === undefined
       ? text
-      : text + ' \u2282 inside seq ' + container.start + '..' + container.end + ' (folding that row already takes this one)'
+      : text + ' \u2282 seq ' + container.start + '..' + container.end
   })
   // Stamp ONLY what the rows actually printed. The default template no longer carries a cost
   // column, so on the default path nothing was ever shown to the model: remembering a quote
@@ -649,17 +646,6 @@ export function rangeTable(
     // 前导空串元素产生 nudge 中范围表前的唯一空行(§4:parts 层不再加分隔)。
     '',
     renderTemplate(prompts.rangeTable.header, { surface: surfaceSummary(session) }),
-    // What each number IS, said once and plainly. The token figure is our own
-    // counter converted by the measured ratio (an estimate, CJK-biased); the
-    // character count is measured, not guessed. The model does arithmetic on
-    // these, so it must know which one it can trust.
-    paired === undefined
-      // No bill has been paired yet, so NO provider number has touched these
-      // figures — saying "calibrated by the last provider bill" here would be a
-      // plain lie, and the model would treat a part-larger-than-whole number as
-      // comparable (a review pass F6).
-      ? 'Row size: the token figure is a RAW LOCAL ESTIMATE (no provider bill paired yet, so the rows can add up to MORE than the billed Context above); the "exact Nch" character count is MEASURED.'
-      : 'Row size: the token figure is an ESTIMATE (our counter, calibrated by the last provider bill); the "exact Nch" character count is MEASURED.',
     renderTemplate(prompts.rangeTable.title, { count: ranges.length }),
     ...lines,
     ...(plan === null
@@ -683,7 +669,7 @@ export function rangeTable(
     // from the rows because it is NOT a row and must not be compared with one.
     ...obstacleLine,
     ...strandedLine,
-    prompts.rangeTable.footer,
+    ...(prompts.rangeTable.footer === '' ? [] : [prompts.rangeTable.footer]),
   ].join('\n')
 }
 
@@ -1136,9 +1122,24 @@ export function buildNudge(
   const logEvents = sessionEventsOf(session)
   const asOfSeq = logEvents.length > 0 ? logEvents[logEvents.length - 1]!.seq : undefined
   const changeK = signedK(nudge.contextBreakdown?.change ?? 0)
-  const hostPressureLine = env.hostPressure === undefined
-    ? undefined
-    : hostPressureLines(env.hostPressure, tokenCount, env.prompts ?? DEFAULT_RESOLVED, asOfSeq)
+  // A context line is NOT optional: without host facts (explicit/auto window, no
+  // applied host ceiling, probe failure) the session still needs the billed length,
+  // the raw window and their occupancy in the nudge. `hostPressureLines` prints all
+  // three when the host line is known; otherwise render the caliber row alone with
+  // the same raw-window denominator. Before this fallback the default nudge showed
+  // only the breakdown with no length/window/occupancy at all.
+  const rawLimit = env.modelContextRawLimit ?? env.modelContextLimit ?? 0
+  const resolvedPrompts = env.prompts ?? DEFAULT_RESOLVED
+  const contextLine = env.hostPressure === undefined
+    ? rawLimit > 0
+      ? renderTemplate(resolvedPrompts.nudge.caliber, {
+          tokens: tokenCount,
+          windowPct: Math.min(100, Math.round((tokenCount / rawLimit) * 100)),
+          raw: rawLimit,
+        })
+      : undefined
+    : hostPressureLines(env.hostPressure, tokenCount, resolvedPrompts, asOfSeq)
+  const hostPressureLine = contextLine
   const frameValues = pressureFrameValues(env.hostPressure, tokenCount, changeK)
   const text = buildNudgeText(
     nudge,

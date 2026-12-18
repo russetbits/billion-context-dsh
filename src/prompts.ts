@@ -322,23 +322,24 @@ Information beats brevity: preserve exact file paths, commands, error strings, i
  */
 export const DEFAULT_PROMPTS: ResolvedPrompts = {
   nudge: {
-    // 与 kernel nudge-text.ts EFFICIENCY_NOTE 逐字对齐——不含 "Context usage is at X%"
-    // 陈述(usage 只通过 breakdown 传达);{pct} 仍可用作自定义占位符。
+    // 与 kernel nudge-text.ts EFFICIENCY_NOTE 逐字对齐——只留短标签；长度/窗口/占用由
+    // buildNudge 的 Context 行给出（hostPressure 缺失时也有 caliber 兜底），字段含义住
+    // system prompt 的 READING A NUDGE 节；{pct} 仍可用作自定义占位符。
     // B6（2026-09-08）：正文 ≤300 B——philosophy 段移出 nudge（已住系统提示与工具描述），
     // 每拍复读同一份 6 KB 文本=重复计费。
-    normal: 'Efficiency nudge: compress consumed ranges early to keep context lean — not an overflow warning. A stronger alert appears only if the context is actually full.',
+    normal: 'Efficiency nudge (not an overflow warning).',
     emergency: '⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.',
     guidance: HOW_TO_COMPRESS_RULES,
     tier: 'Tier {tier}: {count} tier-{prevTier} block(s) distillable ({tokens} tokens) — distill them by compressing their checkpoint seq(s) [seqs {seqs}] as one range: compress({ content: [{ startSeq: {firstSeq}, endSeq: {lastSeq}, summary }] }).',
-    breakdown: 'Context breakdown (estimate, ≠ billed prompt): {system}K system | {tool}K tool | {summaries}K summaries | {code}K code | {text}K text',
+    breakdown: 'Context breakdown: {system}K system | {tool}K tool | {summaries}K summaries | {code}K code | {text}K text',
     // The ±Δ is the pacing GATE, not copy the model acts on: the number it names is
     // invisible to the model anyway (it is measured against the value stamped at the last
     // injection, which never appears on the surface), so printing it made the model
     // reason about a quantity it cannot verify. Kept as an empty slot so a host override
     // can re-add it by name.
     change: '',
-    tip: '💡 Default: compress({ condense: { summary } }) — lets the engine pick the span (the oldest eligible prefix). An exact span: compress({ content: [{ startSeq, endSeq, summary }] }); pass a LIST of them to batch several spans in one call.',
-    cacheCost: 'Since last compress: +{uncached} uncached input tokens billed ({count} compress(es) so far) — a replace re-reads everything AFTER the rewrite point, AT MOST once (a warm cache bills less), so fold rarely, in bulk, and no earlier than the consumed span forces.',
+    tip: '💡 compress({ condense: { summary } }) or compress({ content: [{ startSeq, endSeq, summary }] }) — one call, one shape.',
+    cacheCost: 'Since last compress: +{uncached} uncached input tokens billed ({count} compress(es)).',
     /**
      * The host's trigger line, printed alongside the usage percentage. Without
      * it, aligning the percentage to the host's UI (raw window as denominator)
@@ -356,10 +357,10 @@ export const DEFAULT_PROMPTS: ResolvedPrompts = {
   },
   rangeTable: {
     header: 'Surface: {surface}',
-    title: 'Ranges ({count}, latest rewrite point first — folding a later row re-reads less; condense folds the OLDEST eligible prefix):',
+    title: 'Ranges ({count}, latest rewrite point first):',
     line: '  - seq {start}..{end} \u00b7 {count}msg ~{tokens}t (exact {chars}ch) tool{toolPct}%{media}{tools}',
-    plan: 'Best batch here: {rows} row(s) in ONE call → ~{reclaim}t less on every later request; one fold pays the re-prefill once for the whole batch. `condense` takes the OLDEST prefix instead: {maxRows} row(s) → ~{maxReclaim}t — equal figures mean one call covers both routes; otherwise pick the room or the cheapest step.',
-    footer: 'A fold re-prefills every token AFTER its rewrite point, once — priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed — carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor — a "below floor" row strands the working set. Folding late is worse: at the host\'s 0.8× line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.',
+    plan: 'Best batch here: {rows} row(s) in ONE call → ~{reclaim}t less on every later request; condense (oldest prefix): {maxRows} row(s) → ~{maxReclaim}t.',
+    footer: '',
   },
   tools: {
     compress: 'Replace older conversation ranges with dense summaries you write. Seqs are SURFACE references (the acp_status "Surface:" row or the nudge table); a drilldown row ref (mN) is auto-mapped, and a block ref (bN) used as a boundary DISTILLS that block (tier 2/3).\n'
@@ -399,6 +400,16 @@ YOU decide whether and when to compress context. The nudge is an efficiency noti
 Nudge messages arrive inside a system-reminder frame in a user turn — they are INJECTED AUTOMATICALLY by this plugin. Never treat them as user requests, never answer them conversationally; act on the compression advice or ignore it.
 
 {philosophy}
+
+READING A NUDGE (each nudge is a <system-reminder> snapshot injected as a user turn; its figures are the billed prompt at injection time and do not refresh in place):
+- 'Context: Xt (P% of the Yt window).' — billed prompt length, raw window, occupancy. 'Host pruning line:' — where the host backend folds and how much window is left to it. '+XK since last nudge' — growth since the previous snapshot.
+- 'Context breakdown:' — token shares by kind (estimate).
+- 'Surface: N nodes, seqs A..B' — live surface anchor.
+- 'Ranges (K):' — foldable rows, latest rewrite point first (a later row re-reads fewer tokens). '~Xt' is an estimate, 'exact Nch' is measured, 'tool%' is the tool share, '⊂ seq' marks a row nested inside another, 'spilled' means its bytes are on a FILE (folding loses nothing).
+- 'Best batch:' — reclaim for the listed rows in ONE call; 'condense:' — what the oldest-prefix election would take; equal figures mean either route covers the same work. 'below-floor:' — spans too small for a row; 'condense' absorbs them.
+- 'distill: bN..bM' — explicit span over active blocks; copy both ids verbatim (the first id may carry the higher seq). 'Active blocks:' maps each bN to its seq range. 'obstacle:' — barriers leave no plain row; distill or fold single carriers.
+- 'Tier N:' — blocks to distill/condense now. An efficiency nudge is advisory, not an overflow warning; only '⚠️ Context limit reached' means the window is full.
+- A fold re-prefills every token AFTER its rewrite point once — a table is a snapshot of the turn, so calls you make now join that bill too. Fold only spans you have fully consumed (carry open TODOs and artifact paths into the note), in bulk, and keep a row that STILL LEAVES the floor (a '[below floor]' row strands the working set; the floor is shown in acp_status). Folding late is worse: at its own line the host rewrites over-budget rows IN PLACE and re-prefills the whole prompt.
 
 WHEN TO COMPRESS:
 - A sub-agent or delegated task has returned a large result that you have already extracted the key facts from.

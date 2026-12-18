@@ -138,7 +138,7 @@ test('M4/prompts 2: default normal nudge — efficiency note + tip, guidance mov
   const session = buildTextSession(4)
   const text = buildNudgeText(fakeDecision(7, false), false, session, wholeSurfaceRangeView(session))
   // Frame: kernel EFFICIENCY_NOTE verbatim (no "Context usage is at X%" statement)
-  assert.ok(text.includes('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'frame starts with efficiency note')
+  assert.ok(text.includes('Efficiency nudge (not an overflow warning).'), 'frame starts with efficiency note')
   assert.ok(!text.includes('Context usage is at'), 'no "Context usage is at" usage statement in the nudge')
   // B6（2026-09-08 方案 §4 B6）：哲学段与压缩规则段移出 nudge（已住系统提示/工具描述），
   // 每拍复读同一份 6 KB 文本=重复计费。nudge 只留「该压缩了 + 压缩哪些」。
@@ -150,7 +150,7 @@ test('M4/prompts 2: default normal nudge — efficiency note + tip, guidance mov
   // Tip at end (M-3: the ENGINE tip replaces the kernel one — the merged tip carries
   // the two call shapes in one line and names the LIST contract, which is what the
   // host's oneOf admission now accepts).
-  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine tip at end (before the frame closes)')
+  assert.ok(text.endsWith('one call, one shape.\n</system-reminder>'), 'engine tip at end (before the frame closes)')
 })
 
 test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText path (seq table replaces ref table)', () => {
@@ -160,9 +160,9 @@ test('M4/prompts 2b: default nudge renders through the kernel renderNudgeText pa
   const session = buildTextSession(12)
   const text = buildNudgeText(fakeDecision(50, false), false, session, wholeSurfaceRangeView(session))
   // Kernel frame + tip verbatim；B6 起哲学/规则段被摘掉（改住系统提示）
-  assert.ok(text.includes('This is an efficiency nudge to compress early and keep context lean — not an overflow warning.'), 'kernel EFFICIENCY_NOTE frame')
+  assert.ok(text.includes('Efficiency nudge (not an overflow warning).'), 'kernel EFFICIENCY_NOTE frame')
   assert.ok(!text.includes('HOW TO COMPRESS'), 'B6：规则段不在 nudge')
-  assert.ok(text.endsWith('pass a LIST of them to batch several spans in one call.\n</system-reminder>'), 'engine batch tip at end (before the frame closes)')
+  assert.ok(text.endsWith('one call, one shape.\n</system-reminder>'), 'engine batch tip at end (before the frame closes)')
   // Ref-ID rangesStr replaced by the surface-seq table. The title KEEPS the
   // kernel header format ("N, oldest first") with the seq dialect appended —
   // the kernel mN range rows are what must be gone.
@@ -215,10 +215,10 @@ test('M4/prompts 2c (M-3): the tip carries the two-shapes contract — the stand
   // rendered output on both prompt paths; the tip stays the closing line.
   const session = buildTextSession(12)
   const kernelPath = buildNudgeText(fakeDecision(50, false), false, session, wholeSurfaceRangeView(session))
-  assert.ok(kernelPath.includes('lets the engine pick the span'), 'the condense shape is spelled out')
-  assert.ok(kernelPath.includes('pass a LIST of them'), 'the content-shape contract survives in the tip')
+  assert.ok(kernelPath.includes('compress({ condense: { summary } })'), 'the condense shape is spelled out')
+  assert.ok(kernelPath.includes('compress({ content: [{ startSeq, endSeq, summary }] })'), 'the content-shape contract survives in the tip')
   assert.ok(!kernelPath.includes('a plain-string content is rejected'), 'no leftover claim that a non-array content is refused outright (an earlier pass admission)')
-  assert.ok(kernelPath.includes('batch several spans'), 'the content shape is still spelled out')
+  assert.ok(kernelPath.includes('one call, one shape'), 'the one-shape-per-call contract is spelled out')
   assert.ok(!kernelPath.includes('two shapes work'), 'the standalone Note segment is gone (M-3)')
   assert.ok(kernelPath.includes('💡'), 'a tip still closes the nudge')
 
@@ -259,11 +259,9 @@ test('M4/prompts 4: range table snapshot (with ranges) and zero-range early retu
     rangeTable(paged, wholeSurfaceRangeView(paged)),
     `
 Surface: 12 nodes, seqs 1..12
-Row size: the token figure is a RAW LOCAL ESTIMATE (no provider bill paired yet, so the rows can add up to MORE than the billed Context above); the "exact Nch" character count is MEASURED.
-Ranges (1, latest rewrite point first — folding a later row re-reads less; condense folds the OLDEST eligible prefix):
+Ranges (1, latest rewrite point first):
   - seq 1..7 · 7msg ~7227t (exact 28,902ch) tool0%
-Best batch here: 1 row(s) in ONE call → ~7227t less on every later request; one fold pays the re-prefill once for the whole batch. \`condense\` takes the OLDEST prefix instead: 1 row(s) → ~7227t — equal figures mean one call covers both routes; otherwise pick the room or the cheapest step.
-A fold re-prefills every token AFTER its rewrite point, once — priced when you CALL, not here (this table is a snapshot of the turn, so calls you make now join that bill too). Only fold spans you have fully consumed — carry their open TODOs and artifact paths into the note, or leave them live. A row marked "spilled" has its bytes on a FILE (folding loses nothing); fold a row that STILL LEAVES the floor — a "below floor" row strands the working set. Folding late is worse: at the host's 0.8× line it rewrites over-budget rows IN PLACE wherever they sit, and that earliest rewrite re-prefills the whole prompt.`
+Best batch here: 1 row(s) in ONE call → ~7227t less on every later request; condense (oldest prefix): 1 row(s) → ~7227t.`
   )
 })
 
@@ -386,15 +384,16 @@ test('M4/prompts 5e: liveness-aware compression carriers ship in the range-table
     rendered.includes('which intermediate artifacts are already done and where they live'),
     'ready-artifact-location carrier present in the system prompt (issue #149)',
   )
-  const paged = buildTextSession(12)
-  const table = rangeTable(paged, wholeSurfaceRangeView(paged))
+  // The per-turn range table no longer repeats the rule (it moved into the
+  // READING A NUDGE section once): the cue is still present in the one-time
+  // system prompt, right where the model reads how to act on a nudge.
   assert.ok(
-    table.includes('Only fold spans you have fully consumed'),
-    'action-zone liveness reminder present in the range-table footer (issue #149)',
+    rendered.includes('Fold only spans you have fully consumed'),
+    'action-zone liveness reminder present in the system prompt (issue #149)',
   )
   assert.ok(
-    table.includes('open TODOs and artifact paths'),
-    'footer names ruled-out paths + artifact locations (issue #149)',
+    rendered.includes('open TODOs and artifact paths'),
+    'guidance names ruled-out paths + artifact locations (issue #149)',
   )
 })
 
@@ -487,7 +486,7 @@ test('M4/prompts 10: empty guidance removes the line cleanly (frame + newline + 
     },
   })
   // B6：默认 frame 不再内嵌哲学段（哲学住系统提示）
-  const frame = 'Efficiency nudge: compress consumed ranges early to keep context lean — not an overflow warning. A stronger alert appears only if the context is actually full.'
+  const frame = 'Efficiency nudge (not an overflow warning).'
   const text = buildNudgeText(fakeDecision(7, false), false, session, wholeSurfaceRangeView(session), prompts)
   assert.equal(text, `<system-reminder>\n${frame}\n${rangeTable(session, wholeSurfaceRangeView(session))}\n</system-reminder>`)
   assert.ok(!text.includes('HOW TO COMPRESS'))
@@ -722,4 +721,39 @@ test('M4/prompts 3b: emergency nudge on a ZERO-row table names condense, never a
   assert.ok(text.includes('compress({ condense: { summary } })'), 'the empty-table form names condense')
   assert.ok(!text.includes('Fold a row that STILL LEAVES the floor'), 'the table-row rider is not shipped on a zero-row surface')
   assert.ok(text.includes('no foldable row exists right now'), 'the example says why it switched form')
+})
+
+test('nudge context line: the default nudge names billed length, window and occupancy even with no host pressure facts', () => {
+  const env: NudgeEnvironment = {
+    kernel: testCore() as CompressionCore,
+    store: new AcpStateStore(),
+    modelContextLimit: 16000,
+  }
+  const outcome = buildNudge(fakeAgent(buildTextSession(12)), env, new Map<string, number>(), new Map())
+  assert.ok(outcome !== null, 'over-limit nudge fires without hostPressure')
+  const text = outcome!.message.content.map((block) => (block as { text?: string }).text ?? '').join('')
+  assert.match(text, /Context: \d+t \(\d+% of the 16000t window\)\./, 'caliber row falls back to the effective window: ' + text.slice(0, 400))
+  assert.ok(text.startsWith('<system-reminder>\nContext: '), 'the context row leads the nudge body')
+})
+
+test('nudge shape lives in the system prompt; the per-turn table is numbers only', () => {
+  const rendered = renderSystemPrompt(resolvePrompts())
+  assert.ok(rendered.includes('READING A NUDGE'), 'the nudge shape section is injected once')
+  for (const marker of [
+    'Context: Xt (P% of the Yt window).',
+    'Host pruning line:',
+    'Ranges (K):',
+    'Best batch:',
+    'below-floor:',
+    'distill: bN..bM',
+    'Active blocks:',
+    'Tier N:',
+    'STILL LEAVES the floor',
+    'bytes are on a FILE',
+  ]) {
+    assert.ok(rendered.includes(marker), 'system prompt explains ' + marker)
+  }
+  assert.equal(DEFAULT_PROMPTS.rangeTable.footer, '', 'the footer guidance moved out of every nudge')
+  assert.ok(!DEFAULT_PROMPTS.nudge.normal.includes('compress consumed ranges'), 'the normal frame is a short label')
+  assert.ok(!DEFAULT_PROMPTS.nudge.tip.includes('lets the engine pick'), 'the tip is one short contract line')
 })

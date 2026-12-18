@@ -84,7 +84,7 @@ test('PTC 2: native mode is byte-identical — nothing the PTC work adds leaks i
   // condense:, moments: ...). What this pins is the CONTRACT, not the label: the
   // native, non-SDK call shape is still the one the description teaches.
   assert.ok(DEFAULT_PROMPTS.tools.compress.includes('compress({ content: [{ startSeq, endSeq, summary'), 'native call shape intact')
-  assert.ok(DEFAULT_PROMPTS.rangeTable.footer.startsWith('A fold re-prefills every token AFTER its rewrite point'), 'native footer shape intact')
+  assert.equal(DEFAULT_PROMPTS.rangeTable.footer, '', 'native range table carries no footer (guidance lives in the system prompt)')
   assert.equal(ptcText(rendered, 'native'), rendered, 'ptcText is identity in native mode')
 })
 
@@ -128,8 +128,8 @@ test('PTC 5: the nudge switches shape but keeps the kernel frame (rule 9)', () =
   const view = wholeSurfaceRangeView(session)
   const native = buildNudgeText(fakeDecision(50, false), false, session, view)
   const ptc = buildNudgeText(fakeDecision(50, false), false, session, view, undefined, undefined, 'ptc')
-  assert.ok(native.includes('This is an efficiency nudge to compress early and keep context lean'), 'native kernel frame')
-  assert.ok(ptc.includes('This is an efficiency nudge to compress early and keep context lean'), 'PTC keeps the kernel frame verbatim')
+  assert.ok(native.includes('Efficiency nudge (not an overflow warning).'), 'native kernel frame')
+  assert.ok(ptc.includes('Efficiency nudge (not an overflow warning).'), 'PTC keeps the kernel frame verbatim')
   assert.ok(native.includes('compress({ content: [{ startSeq, endSeq, summary }] })'), 'native array-form note names the direct shape')
   assert.ok(!native.includes('await tools.'), 'native nudge carries no SDK form')
   assert.ok(ptc.includes('await tools.compress({'), 'PTC array-form note names the SDK shape')

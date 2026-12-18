@@ -14,6 +14,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { appendAssistant, appendToolCall, appendToolResult, appendTurn, appendUser, createTestSession, longText, wholeSurfaceRangeView } from './helpers.ts'
 import { buildCompressibleSeqRanges } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
+import { renderSystemPrompt, resolvePrompts } from '../src/prompts.ts'
 import { spillPathsOfEvent } from '../src/messages.ts'
 
 // What dsh-bash-local returns when the tail spilled: a JSON document whose
@@ -115,7 +116,10 @@ test('the range table marks spilled rows and says they are re-readable', () => {
   const session = spillFixture('spill-row')
   const table = rangeTable(session, wholeSurfaceRangeView(session))
   assert.match(table, /\d+ spilled/, 'the row carries the spill mark')
-  assert.match(table, /bytes on a FILE/, 'the footer states why the mark matters (M-3 wording)')
+  assert.ok(
+    renderSystemPrompt(resolvePrompts()).includes('bytes are on a FILE'),
+    'the one-time guidance states why the mark matters (M-3 wording)',
+  )
 })
 
 // a review pass: a decorated wrapper (the pre-0.2.0 host shape) carries an UPPERCASE S

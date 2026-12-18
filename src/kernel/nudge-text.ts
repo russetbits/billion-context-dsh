@@ -36,7 +36,7 @@ function efficiencyNote(
   sections: NudgePromptSections,
 ): string | null {
   if (sections.efficiencyNote !== undefined) return sections.efficiencyNote;
-  const lead = `This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.`;
+  const lead = `Efficiency nudge (not an overflow warning).`;
   return sections.omitGuidance
     ? lead
     : `${lead}\n\n${prompts.compressPhilosophy}`;

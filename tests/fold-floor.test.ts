@@ -24,6 +24,7 @@ import {
 } from '../src/config.ts'
 import { buildCompressibleSeqRanges, DEFAULT_FOLD_FLOOR_PCT } from '../src/region.ts'
 import { rangeTable } from '../src/nudge.ts'
+import { renderSystemPrompt, resolvePrompts } from '../src/prompts.ts'
 import { appendAssistant, appendTurn, appendUser, createTestSession, longText, testCore, wholeSurfaceRangeView } from './helpers.ts'
 
 const NOTE = ['## Task', 'Guard the fold floor against a stranded working set.', '## Goal', 'Finish the fold-floor guard.', '## Next', 'Run the suite; 0 fail is the completion condition.'].join('\n')
@@ -120,7 +121,12 @@ test('a row that would strand the working set is marked in the table', () => {
   assert.ok(ranges.every((range) => range.belowFloor), `every row lands under the floor: ${JSON.stringify(ranges.map((r) => r.liveAfterFoldTokens))}`)
   const table = rangeTable(session, wholeSurfaceRangeView(session), undefined, undefined, { floorTokens: 8000 })
   assert.match(table, /below floor/, 'the row warns before the model picks it')
-  assert.match(table, /STILL LEAVES the floor/, 'and points at the row that is safe, not the widest one')
+  // The "keep a row that STILL LEAVES the floor" advice moved out of the per-turn
+  // table into the one-time system prompt (READING A NUDGE); the row mark stays.
+  assert.ok(
+    renderSystemPrompt(resolvePrompts()).includes('STILL LEAVES the floor'),
+    'and the one-time guidance points at the row that is safe, not the widest one',
+  )
 })
 
 test('a below-floor condense is refused with the branch that fits the row set', async () => {

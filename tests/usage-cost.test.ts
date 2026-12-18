@@ -88,5 +88,5 @@ test('peakRequestInput takes the max over the log, not the newest request', asyn
 
 test('the default rewrite-cost line renders and the slot passes template validation', () => {
   const line = renderTemplate(DEFAULT_RESOLVED.nudge.cacheCost, { uncached: 60240, count: 2 })
-  assert.match(line, /\+60240 uncached input tokens billed \(2 compress\(es\) so far\)/)
+  assert.match(line, /\+60240 uncached input tokens billed \(2 compress\(es\)\)/)
 })
