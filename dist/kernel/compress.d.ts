@@ -31,6 +31,8 @@ export interface ApplyCompressionInput {
     state: CompressionState;
     config: Config;
     protectedMessageIds?: Set<string>;
+    /** Host tokenizer for the summary-length check (falls back to the default heuristic). */
+    countTokens?: (text: string) => number;
 }
 export declare function createCore(ports?: Ports): CompressionCore;
 export { createInitialState };

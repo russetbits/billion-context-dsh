@@ -24,8 +24,6 @@ export interface AcpBlockLedgerEntry {
     readonly topic?: string;
     readonly shadowedSeqs: readonly number[];
     readonly shadowedTokenCount: number;
-    readonly start: number;
-    readonly end: number;
     /** Compression tier: 1 (message range), 2 (distills tier-1 blocks), 3 (distills tier-2 blocks). Legacy blocks default to 1. */
     readonly tier: 1 | 2 | 3;
     /** Compaction ids of the blocks this block distilled (parents). Empty for tier-1 blocks. */
@@ -117,6 +115,16 @@ export interface ResolvedSurfaceRange {
 export declare function resolveSurfaceRange(session: Session, start: number, end: number): ResolvedSurfaceRange;
 /** The surface seqs shadowed by the inclusive positional span. */
 export declare function shadowedSeqsOf(session: Session, start: number, end: number): number[];
+/**
+ * The numeric envelope of a seq list — `reduce`, never `Math.min(...seqs)`:
+ * spreading a ~130k-element array throws `RangeError: Maximum call stack size
+ * exceeded` (measured on V8), and a block covering a long prefix reaches that
+ * size. Undefined for an empty list (there are no coordinates to state).
+ */
+export declare function spanEnvelope(seqs: readonly number[]): {
+    lo: number;
+    hi: number;
+} | undefined;
 /**
  * True iff `declared` equals the CURRENT surface slice between `start` and
  * `end` positionally — both edges on the surface, in order, element-wise equal.

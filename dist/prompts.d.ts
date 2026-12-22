@@ -46,10 +46,16 @@ export interface NudgePrompts {
     */
     hostPressure: string;
     /**
-     * 当前上下文长度行(唯一权威值 = 上一步 provider 计费返回的 prompt 长度)。
+     * 当前上下文长度行：主数字 = 宿主 ContextMeter 的同一份投影值
+     * (`sessionProjections.contextPressure.projectedTokens`)。
      * 占位符:{tokens} {windowPct} {raw}
     */
     caliber: string;
+    /**
+     * provider 账单行：和宿主投影并排打印的第二个数字——最近一次 provider 返回的
+     * prompt 长度，供对账。占位符:{billed} {billedPct} {raw}
+     */
+    billed: string;
     /**
      * 快照说明行:注入出去的 nudge 是 durable 行,里面的数字**不会**随后续请求刷新。
      * 不写这句,「58%」看着就像坏了的实时仪表。占位符:{seq}

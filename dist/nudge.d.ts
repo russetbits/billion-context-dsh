@@ -52,25 +52,16 @@ export interface NudgeOutcome {
  * Resolve the best available token count for ACP pressure decisions.
  *
  * Priority chain:
- * 1. Provider-real prompt length: the newest billed request's
- *    `inputTokens + cacheReadTokens + cacheWriteTokens` (src/usage.ts
- *    `lastRequestUsage`), VERBATIM — no local movement added (the pressure figure is
- *    the bill, wherever one exists; every mixed figure shipped as a visible lie).
- *    says what the provider actually received, and the context window is measured
- *    against exactly that — an estimator-grade pressure (any tier below) underprices
- *    CJK-heavy text, so the |Δ| pacing gate reads roughly half the growth the session
- *    really carries and the nudge stays silent long past the point where the UI and the
- *    host backend both see pressure (live 2026-11-29: host UI read 81.6K/31% while the
- *    kernel reported `|change| 16862 < floor 22500`). The forward projection is left in
- *    OUR caliber on purpose: a shrink-then-grow surface within one turn must not be
- *    inflated by the tokenizer ratio that was fitted to the whole prompt (system prompt,
- *    tool registry and AGENTS.md included), or the change gate fires early.
- * 2. `sessionProjections.contextPressure.projectedTokens` — the host's own
- *    context-occupancy display (includes fixed overhead: system prompt, tool
- *    definitions, AGENTS.md, etc.); the fallback while no billed row exists yet.
+ * 1. `sessionProjections.contextPressure.projectedTokens` — the host's own
+ *    next-request projection: exactly what the DSH ContextMeter shows (newest provider
+ *    bill + the surface movement since it, includes fixed overhead). The nudge must
+ *    speak the same number as the meter beside it; when it printed the older bill
+ *    instead, a live session read 44% in the nudge against 53% in the UI.
+ * 2. The newest provider bill verbatim (`lastRequestUsage`), for a host that does not
+ *    publish the projection — a minimal host or a test double.
  * 3. `tokenMeter.measure(session).surfaceTokens` — heuristic surface-only
  *    estimate (pure conversation messages, no fixed overhead). Falls back
- *    when sessionProjections is unavailable or has no provider anchor yet.
+ *    when neither the projection nor a billed row exists yet.
  * 4. `defaultCountTokens` character heuristic — last resort for tests and
  *    minimal hosts that lack the token-meter service.
  */
@@ -211,6 +202,8 @@ export declare function computeSurfaceBreakdown(messages: readonly CoreMessage[]
  * user turn). Normal-pressure nudges remain limited to one per turn regardless.
  */
 export declare const EMERGENCY_NUDGE_MAX_PER_TURN = 3;
+/** TRUE when this session's emergency budget for its current user turn is spent. */
+export declare function emergencyCapSpent(session: Session): boolean;
 /**
  * 方案 D layer 1 — the HARD emergency nudge rider. The kernel's own emergency
  * copy ("compress now") is still phrased as a recommendation; once the host's
@@ -222,6 +215,30 @@ export declare const EMERGENCY_NUDGE_MAX_PER_TURN = 3;
  * the call form matches the session's calling convention.
  */
 export declare const EMERGENCY_ACTION_RIDER_NATIVE = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. Fold a row that STILL LEAVES the floor (a non-below-floor row in the table; if every row is below floor, pick the one the table says does not strand the working set).";
+/**
+ * The same rider for an emergency whose range table has NO row at all. The
+ * normal rider closes by pointing at "a row in the table", and the kernel's
+ * zero-row notice says there is no row to point at — three sentences arguing
+ * with one another. This copy names the tool that works without a named row
+ * (condense elects a span itself) instead of a table row that does not exist
+ * (audit 2026-12-15, round 3).
+ *
+ * Deliberately NO cause clause: a zero-row table is not always a "chopped
+ * surface" — `mergeRangesToThreshold` also drops every row when each sits under
+ * `minCompressRange`, and protected-only surfaces print a row that cannot fold.
+ * Naming one cause made the sentence false in the other cases (round-4 audit
+ * 2026-12-15). Nor does it say "oldest": the cross-barrier fallback elects from
+ * the last carrier backwards (`condense-elect.ts` `crossBarrierGeometry`).
+ */
+export declare const EMERGENCY_ACTION_RIDER_NO_ROWS = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ condense: { summary } }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. There is no foldable row in the range table right now; condense elects a span without naming one.";
+/**
+ * The rider for the third table shape: no plain row survives, but `rangeTable`
+ * keeps its `distill: bN..bM` line (the fragmented-surface exception). The
+ * table then names a BLOCK PAIR, and `condense` refuses to cross that barrier —
+ * so a condense instruction here argues with the table it is printed beside
+ * (round-4 audit 2026-12-15).
+ */
+export declare const EMERGENCY_ACTION_RIDER_DISTILL = "ACTION REQUIRED THIS STEP: context is at or above the emergency threshold. Call compress({ content: [{ startSeq: 'bN', endSeq: 'bM', summary }] }) NOW, before doing anything else in this turn \u2014 the next request may be rejected outright if you do not. The table lists no plain row; distill the block pair it names.";
 /**
  * Per-turn injection gate: WHICH turn the last normal nudge went out on, and at
  * what pressure tier.
