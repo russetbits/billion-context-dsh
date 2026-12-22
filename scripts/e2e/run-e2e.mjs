@@ -17,14 +17,14 @@ const countsOf = (events) => {
 const nudgeIndices = (requests) => {
   const list = []
   requests.forEach((request, i) => {
-  if (JSON.stringify(request.body).includes('efficiency nudge to compress early') || JSON.stringify(request.body).includes('Context limit reached')) list.push(i + 1)
+  if (JSON.stringify(request.body).includes('Efficiency nudge (not an overflow warning)') || JSON.stringify(request.body).includes('Context limit reached')) list.push(i + 1)
   })
   return list
 }
 // A nudge row STAYS on the surface for many following requests, so a marker hit in the
 // wire proves the row is visible, not that this step injected it. Pacing is the delta:
 // one entry per request that gained an active nudge row over the one before it.
-const NUDGE_MARKER = 'efficiency nudge to compress early'
+const NUDGE_MARKER = 'Efficiency nudge (not an overflow warning)'
 const NUDGE_SUPERSEDED_NOTE = '(superseded pressure nudge'
 const messageText = (message) => (typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? ''))
 const carriesActiveNudge = (message) => {

@@ -96,56 +96,58 @@ export interface NudgeOutcome {
 }
 
 /**
+ * The host's own view of request pressure (`sessionProjections.contextPressure`).
+ * `projectedTokens` is the figure the DSH ContextMeter displays: the newest provider bill
+ * plus the surface movement since that bill. It is the nudge's PRIMARY pressure number
+ * (same source as the UI); `pressureTokens` (the newest provider bill) is printed beside
+ * it as the second number so the two can be reconciled at a glance.
+ */
+function hostContextPressure(agent: Agent): { projectedTokens?: number; pressureTokens?: number; contextWindow?: number } {
+  const projections = agent.ctx?.get?.('sessionProjections') as
+    | {
+        snapshot?: (session: unknown) => {
+          values?: { contextPressure?: { projectedTokens?: number; pressureTokens?: number; contextWindow?: number } }
+        }
+      }
+    | undefined
+  const pressure = projections?.snapshot?.(agent.session)?.values?.contextPressure
+  return {
+    projectedTokens: pressure?.projectedTokens,
+    pressureTokens: pressure?.pressureTokens,
+    contextWindow: pressure?.contextWindow,
+  }
+}
+
+/**
  * Resolve the best available token count for ACP pressure decisions.
  *
  * Priority chain:
- * 1. Provider-real prompt length: the newest billed request's
- *    `inputTokens + cacheReadTokens + cacheWriteTokens` (src/usage.ts
- *    `lastRequestUsage`), VERBATIM — no local movement added (the pressure figure is
- *    the bill, wherever one exists; every mixed figure shipped as a visible lie).
- *    says what the provider actually received, and the context window is measured
- *    against exactly that — an estimator-grade pressure (any tier below) underprices
- *    CJK-heavy text, so the |Δ| pacing gate reads roughly half the growth the session
- *    really carries and the nudge stays silent long past the point where the UI and the
- *    host backend both see pressure (live 2026-11-29: host UI read 81.6K/31% while the
- *    kernel reported `|change| 16862 < floor 22500`). The forward projection is left in
- *    OUR caliber on purpose: a shrink-then-grow surface within one turn must not be
- *    inflated by the tokenizer ratio that was fitted to the whole prompt (system prompt,
- *    tool registry and AGENTS.md included), or the change gate fires early.
- * 2. `sessionProjections.contextPressure.projectedTokens` — the host's own
- *    context-occupancy display (includes fixed overhead: system prompt, tool
- *    definitions, AGENTS.md, etc.); the fallback while no billed row exists yet.
+ * 1. `sessionProjections.contextPressure.projectedTokens` — the host's own
+ *    next-request projection: exactly what the DSH ContextMeter shows (newest provider
+ *    bill + the surface movement since it, includes fixed overhead). The nudge must
+ *    speak the same number as the meter beside it; when it printed the older bill
+ *    instead, a live session read 44% in the nudge against 53% in the UI.
+ * 2. The newest provider bill verbatim (`lastRequestUsage`), for a host that does not
+ *    publish the projection — a minimal host or a test double.
  * 3. `tokenMeter.measure(session).surfaceTokens` — heuristic surface-only
  *    estimate (pure conversation messages, no fixed overhead). Falls back
- *    when sessionProjections is unavailable or has no provider anchor yet.
+ *    when neither the projection nor a billed row exists yet.
  * 4. `defaultCountTokens` character heuristic — last resort for tests and
  *    minimal hosts that lack the token-meter service.
  */
 export function resolveTokenCount(agent: Agent, coreMessages: CoreMessage[]): number {
-  // 1. Provider-anchored: what the last request really billed, plus our own delta since.
+  // 1. The host's own ContextMeter projection (same source as the UI).
+  const projected = hostContextPressure(agent).projectedTokens
+  if (typeof projected === 'number' && projected > 0) return projected
+
+  // 2. Provider-anchored: what the last request really billed (host without projection).
   const session = agent.session as Session | undefined
   if (session !== undefined) {
     const billed = lastRequestUsage(session)
     if (billed !== undefined && billed.tokens > 0) {
-      // The ONLY pressure figure the nudge ever prints once a bill exists: the provider's own
-      // number, verbatim (rule 2, tightened 2026-12-01). Every mixed figure we tried — bill
-      // plus a locally measured surface movement, bill re-based through a fold marker, the
-      // movement measured from a re-pointed anchor — was a place for the two calibers to
-      // disagree, and each disagreement shipped as a visible lie: a fold that ADDED tokens
-      // (session e5e60ad5, 2026-11-30), a total smaller than its own breakdown (92,656t
-      // against parts summing to 112.8K). The bill is one step behind the current turn by
-      // construction (the nudge renders in the pre-step, before the next request exists) and
-      // that lag is honest: the number IS the last request. The compress tool's own result
-      // reports the fold's effect immediately; the next bill confirms it.
       return billed.tokens
     }
   }
-  // 2. Host projection (the UI number) while nothing has been billed yet.
-  const projections = agent.ctx?.get?.('sessionProjections') as
-    | { snapshot?: (session: unknown) => { values?: { contextPressure?: { projectedTokens?: number } } } }
-    | undefined
-  const projected = projections?.snapshot?.(agent.session)?.values?.contextPressure?.projectedTokens
-  if (typeof projected === 'number' && projected > 0) return projected
 
   // 3. Fallback to tokenMeter surfaceTokens (heuristic, no fixed overhead).
   const meter = agent.ctx?.get?.('tokenMeter') as
@@ -1139,7 +1141,21 @@ export function buildNudge(
         })
       : undefined
     : hostPressureLines(env.hostPressure, tokenCount, resolvedPrompts, asOfSeq)
-  const hostPressureLine = contextLine
+  // The provider's own last bill, printed beside the host projection (the number the
+  // UI shows) so the two can be reconciled without the reader guessing which caliber
+  // is which. Pronounced "the same" only when they agree; a stale bill stays visible
+  // as a second figure instead of replacing the projection or silencing the nudge.
+  const billedTokens = lastRequestUsage(session)?.tokens
+  const billedLine = billedTokens !== undefined && billedTokens > 0 && rawLimit > 0
+    ? renderTemplate(resolvedPrompts.nudge.billed, {
+        billed: billedTokens,
+        billedPct: Math.min(100, Math.round((billedTokens / rawLimit) * 100)),
+        raw: rawLimit,
+      })
+    : undefined
+  const hostPressureLine = [contextLine, billedLine]
+    .filter((line): line is string => line !== undefined && line !== '')
+    .join('\n') || undefined
   const frameValues = pressureFrameValues(env.hostPressure, tokenCount, changeK)
   const text = buildNudgeText(
     nudge,

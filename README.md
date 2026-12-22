@@ -150,7 +150,7 @@ dsh plugin --profile web add github:russetbits/billion-context-dsh#v0.3.6
             # 纯中文：清空三条默认英文行，只留上面这一句
             caliber: ''
             hostPressure: ''
-            snapshot: '数字是本次注入时 provider 返回的计费值，不会原地刷新；实时值看 acp_status。'
+            snapshot: '主数是宿主对下一请求的投影（与 ContextMeter 同一个数），provider 账单并排显示；两者都不会原地刷新。'
           tools:
             acpStatus: '报告 ACP 块账本：压缩块数、回收 token、当前上下文压力。'  # 自定义工具描述
           philosophy: '压缩哲学：只压已经消费完的区间，摘要成为唯一记录。'  # 值槽：替换喂进 {philosophy} 的 kernel 常量
@@ -264,7 +264,7 @@ DSH 的每个模型请求都派生自其 append-only 会话日志（*surface*）
 | `hostPressureMode` | `detect` | 把压力分母压到**宿主后端的真实触发线**：`min(原始窗口 × thresholdRatio, 原始窗口 − 输出预留 − headroomTokens)`——即宿主 `compaction-basic` 的 `resolveCompactSpec` 公式。`detect`（默认）读同 realm 里活着的 compaction provider 实例：它的 resolved config 是普通属性（`this.config`，不是 `#` 私有字段），所以真实的 `headroomTokens`/`thresholdRatio` 和按 provider/model 精确匹配的 `modelPolicies` 覆盖都读得到；`mirror` 不做查找、直接用宿主的文档默认（65536 / 0.8，属于假设而非测量，status 面板会标出来）；`off` 恢复「窗口 − 输出预留」。查不到 provider（没有 basic，或那个服务就是我们自己）时不猜，保持原行为。**只读不写**——宿主压缩仍是兜底，插件不去改它的组合行（AGENTS rule 8）。显式 `modelContextLimit` 永远优先。实测一例：262144 窗口、请求未带输出上限时宿主线是 196608（窗口 75%），而旧分母是裸的 262144——真实占用才 30% 就开始催压，紧急线则落在宿主线之后永远轮不到。分母小于原始窗口的 10% 视为算术异常、忽略并 warn（手滑写错 headroom 会让每个会话常驻紧急档）。组合行专用，不进 settings 层 |
 | `hostHeadroomTokens` | （未设） | 覆盖「读到的 / 镜像的」宿主 `headroomTokens`。宿主把它 deepFreeze 在自己的 config 里，插件既改不了它、也没有宿主全局设置可写，所以这里是「把宿主那个值告诉我们」的唯一入口 |
 | `hostThresholdRatio` | （未设） | 覆盖「读到的 / 镜像的」宿主 `thresholdRatio`（区间 (0, 1]） |
-| `nudgeChangeFloorPct` | 内核默认 `0.10` | **提示线**：上次提醒之后 provider 计费的 prompt 长度（带符号，涨与跌都算）移动超过 `窗口 × 此比例` 才再提醒；首次提醒之前记录值为 0，所以 delta = 当前长度，必然提醒一次（运行时热调：`/acp-prune config`） |
+| `nudgeChangeFloorPct` | 内核默认 `0.10` | **提示线**：上次提醒之后宿主投影（ContextMeter 同源）的占用长度（带符号，涨与跌都算）移动超过 `窗口 × 此比例` 才再提醒；首次提醒之前记录值为 0，所以 delta = 当前长度，必然提醒一次（运行时热调：`/acp-prune config`） |
 | `nudgeMaxContextLimitPct` | engine 默认 `0.70`（内核/pi 默认 `0.75`） | 过限线：超过此值则无论增长与否都触发 nudge——刻意低于宿主 compaction-basic 的 80% 自动压缩线，保证强制 nudge 先触发；显式配置优先（`coreOverrides.nudge` 同名键优先级更高，见下）（运行时热调：`/acp-prune config`） |
 | `nudgeEmergencyThresholdPct` | engine 默认 `0.85`（内核/pi 默认 `0.95`） | 紧急 nudge（绕过每轮去重，但每个 user turn 最多注入 3 次——issue #108）——从 `0.95` 下调：95% 时模型已无操作空间且会被 80% 自动压缩线遮蔽；显式配置优先（`coreOverrides.nudge` 同名键优先级更高，见下）（运行时热调：`/acp-prune config`） |
 | `foldFloorPct` | `0.15` | 折叠后仍必须留在可见表面上的比例（保留行、宿主重注入副本、块摘要与新 note 都算），**并 clamp 到 8K–16K token**。低于它 ⇒ range 行标 `below floor`，`condense` 与显式 range 都拒绝（除非 `force: true`；`force` 只绕这条下限，不绕受保护行）。依据 arXiv 2611.05306 Appendix D：开权模型在浅工作集档位崩分（Qwen 3 Coder Next 53.0→3.6）；设 `0` 关闭守卫。上限 16K＝正好一个 KV 块：更大的常驻是**每个后续请求**都要付的（实测 16K 69.9 tok/s、127K 58.1），更小的下限只是每次多折一次，长会话里前者更贵；折叠频率是推导值、未实测。**整个 surface 本身小于下限时不守卫**——那时没有任何「可保留的空间」可言，守卫它只会让短会话的每一次 compress 都被拒。上限 16K 就是 `KV_BLOCK_TOKENS` 这一个常量（正好一个 KV 块），也不做成配置旋钮：旋钮会让人去调那个未实测的量（折叠频率）。模型路径守下限、自动溢出路径不守——这是**刻意的不对称**：自动折发生在宿主已经报 `CONTEXT_WINDOW_EXCEEDED` 之后，此时「剩得浅」远好过请求被硬拒，而模型路径还能选更大的段或从文件窄读，所以它宁可不折 |
@@ -351,9 +351,9 @@ PTC / code mode 下每次 `compress` 都跑在一段 `run_code` 程序里，日�
 
 pacing 只有一个记录值：`state.nudge.lastNudgeShownTokens`——上次注入 nudge 时 provider 返回的 prompt 长度。每次 provider 返回都算 `delta = 当前长度 − 记录值`，`|delta| ≥ 提示线`（提示线 = `窗口 × nudgeChangeFloorPct`，默认 10%，可配）就再提醒一次，提醒后把记录值更新为当前长度。**涨与跌都算**：一次折叠让计费值掉 55K，读到的就是 `-55K since last nudge`，而旧的单向 growth 门在刚折完的那一刻必然沉默（实机 host 0.2.3，上限 196608：每步都报 `+0K since last nudge`，可那一刻恰恰是需要判断「还要不要继续折」的时刻）。唯一的边界情况是**还没提醒过**：记录值为 0 ⇒ delta = 当前长度 ⇒ 必然提醒一次，不需要任何 first-sight 门。紧急线 `nudgeEmergencyThresholdPct` 是唯一的例外：进入这条线以内**每步都提醒**，不再看 delta——近顶时沉默才是故障。删掉的东西：`resolveAdaptiveGrowth`（`growthRatio`/`growthFloor`/`growthCap` 三个键互相 clamp 成一个常数 50000，任何窗口都得 22500）、`minGrowthFloor`/`minGrowthRatio`/`minGrowthFloorWindowRatio` 三层 anti-thrash 钳、`minPressureBenefitTokens` 收益下限（它在碎片化的 surface 上把「最大的单段」当作收益，于是 217 个折叠屏障切出的碎片让内核在 84% 占用时主动闭嘴）、`firstSightMassReady`、per-tier cadence（`lastShownByTier`）、`reanchorNudgeState`。`minContextLimitPct` 这个键已不存在：占用率百分比从来不是需求信号，它只是被拿来当门的地板用。喂给内核的消息列表（`engineLogMessages`）仍排除被 `native` 账本遮蔽的行——外来块没有内核引用、不进 `state.blocks`，把它们的隐藏字节算成可折量是假的（`ready: T1 816957`）；自己的遮蔽原文仍保留，T2/T3 蒸馏锚得住，`recall` 仍搜全量日志。提示槽是 `nudge.change`（`{change}`），**无别名**，写错的 id 会如实报 unknown。回归 `tests/nudge.test.ts`（F1–F5）与 `tests/native-backend.test.ts`（NB-7..NB-9）。
 
-**压力数字只有 provider 的账单是真的，其余一切都是估算。** `resolveTokenCount` 的第一优先级现在原样返回最新一笔 `assistant/message` 的 usage（input + cacheRead + cacheWrite），不加不减不换算——nudge 在 pre-step 渲染时本步请求还没发出，数字天然滞后一步，这个滞后是诚实的：它就是上一次请求的真实大小。折叠后的行为由这条口径自然导出：两笔账单之间数字停在折叠前的账单上不动（Δ=0，节奏门安静，不会在冻结期误触发），折叠回收了多少由 compress 工具的返回值当场告诉模型，下一笔账单到位后数字一步落到真实值。历史上的两次失败都是混合算术：账单 + 本地表面移动把一次折叠算成「压缩反而 +xxxK」（session e5e60ad5，2026-11-30），折叠后换算口径让总数小于自己的分项和（`Context: 92,656t` 对分项和 112.8K）。同类混合一律禁止。回归 `tests/usage-pair.test.ts`。
+**压力数字：主数用宿主 ContextMeter 的投影，provider 账单并排打印。** `resolveTokenCount` 的第一优先级是宿主 `sessionProjections.contextPressure.projectedTokens`（= 最近一笔 provider 账单 + 账单后 surface 移动，即 DSH UI ContextMeter 显示的同一个数），所以 nudge 的百分比与界面一致（实测事故：nudge 44% 对 UI 53%，session 729318dc，2026-12-22）。第二优先级才是最新一笔 `assistant/message` 的 usage（input + cacheRead + cacheWrite），并原样打印在 nudge 的 `Last provider bill:` 行，供对账。v0.3.7 曾用「账单落后投影超过 1% 窗口就延后一步」来掩盖这个差，但延后标志会跨过未触发的步骤并泄漏，导致后面直接印旧数；主数既然与 UI 同源，deferral 整个删除。历史上的两次失败都是我们自己做的混合算术：账单 + 本地表面移动把一次折叠算成「压缩反而 +xxxK」（session e5e60ad5，2026-11-30），折叠后换算口径让总数小于自己的分项和（`Context: 92,656t` 对分项和 112.8K）。现在不用自己的算式，只用宿主给的投影，并把账单原样打印在旁边。回归 `tests/nudge.test.ts`（M4b/M4c）与 `tests/usage-pair.test.ts`。
 
-**紧急线在冻结窗口跳过一步。** 纯账单口径下，折叠前账单若高于紧急线（kernel 默认 95%），折叠后到新账单前每一步都会读到那个旧大数——紧急门按绝对值判定，会催模型重复执行刚做完的折叠（compress 对已折区间会拒绝）。渲染路径现在在「最新账单比重指向的锚点旧」时跳过本步紧急注入：旧账单不可能产生新的紧急状态，只能重复正在被处理的那一个；下一笔真账单到达后紧急线如实恢复。回归 `tests/nudge.test.ts`（F4-freeze）。
+**折叠后到下一笔账单之间跳过紧急注入。** 折叠后宿主投影会随 surface 收缩下降，但最新 provider 账单仍是折叠前的大数；`foldAwaitingBill` / `billPredatesLatestRewrite` 在账单追平前跳过本步紧急注入，避免催模型重复执行刚做完的折叠（compress 对已折区间会拒绝）。下一笔真账单到达后紧急线如实恢复。回归 `tests/nudge.test.ts`（F4-freeze）。
 
 ### 模型读到的数字混用两种口径（已修复）
 

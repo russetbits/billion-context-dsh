@@ -49,10 +49,16 @@ export interface NudgePrompts {
   */
   hostPressure: string
   /**
-   * 当前上下文长度行(唯一权威值 = 上一步 provider 计费返回的 prompt 长度)。
+   * 当前上下文长度行：主数字 = 宿主 ContextMeter 的同一份投影值
+   * (`sessionProjections.contextPressure.projectedTokens`)。
    * 占位符:{tokens} {windowPct} {raw}
   */
   caliber: string
+  /**
+   * provider 账单行：和宿主投影并排打印的第二个数字——最近一次 provider 返回的
+   * prompt 长度，供对账。占位符:{billed} {billedPct} {raw}
+   */
+  billed: string
   /**
    * 快照说明行:注入出去的 nudge 是 durable 行,里面的数字**不会**随后续请求刷新。
    * 不写这句,「58%」看着就像坏了的实时仪表。占位符:{seq}
@@ -138,6 +144,7 @@ const NUDGE_ALLOWED: { [K in keyof NudgePrompts]: ReadonlySet<string> } = {
   cacheCost: new Set(['uncached', 'count']),
   hostPressure: new Set(['ceiling', 'raw', 'room', 'linePct', 'leftPct']),
   caliber: new Set(['tokens', 'windowPct', 'raw']),
+  billed: new Set(['billed', 'billedPct', 'raw']),
   snapshot: new Set(['seq']),
 }
 const RANGE_TABLE_ALLOWED: { [K in keyof RangeTablePrompts]: ReadonlySet<string> } = {
@@ -353,7 +360,8 @@ export const DEFAULT_PROMPTS: ResolvedPrompts = {
      * one of them is what made a live session read its own pressure as a bug.
      */
     caliber: 'Context: {tokens}t ({windowPct}% of the {raw}t window).',
-    snapshot: 'Figures are the billed prompt at injection time; they do not refresh in place.',
+    billed: 'Last provider bill: {billed}t ({billedPct}% of the {raw}t window).',
+    snapshot: 'Context is the host projection for the next request (the ContextMeter figure); the provider bill is shown beside it. Neither refreshes in place.',
   },
   rangeTable: {
     header: 'Surface: {surface}',
@@ -401,8 +409,8 @@ Nudge messages arrive inside a system-reminder frame in a user turn — they are
 
 {philosophy}
 
-READING A NUDGE (each nudge is a <system-reminder> snapshot injected as a user turn; its figures are the billed prompt at injection time and do not refresh in place):
-- 'Context: Xt (P% of the Yt window).' — billed prompt length, raw window, occupancy. 'Host pruning line:' — where the host backend folds and how much window is left to it. '+XK since last nudge' — growth since the previous snapshot.
+READING A NUDGE (each nudge is a <system-reminder> snapshot injected as a user turn; its figures are the host projection for the next request at injection time and do not refresh in place):
+- 'Context: Xt (P% of the Yt window).' — the host's next-request projection (the same figure the DSH ContextMeter shows), raw window, occupancy. 'Last provider bill:' — the newest prompt length the provider actually billed, printed beside it for reconciliation. 'Host pruning line:' — where the host backend folds and how much window is left to it. '+XK since last nudge' — growth since the previous snapshot.
 - 'Context breakdown:' — token shares by kind (estimate).
 - 'Surface: N nodes, seqs A..B' — live surface anchor.
 - 'Ranges (K):' — foldable rows, latest rewrite point first (a later row re-reads fewer tokens). '~Xt' is an estimate, 'exact Nch' is measured, 'tool%' is the tool share, '⊂ seq' marks a row nested inside another, 'spilled' means its bytes are on a FILE (folding loses nothing).

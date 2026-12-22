@@ -78,9 +78,10 @@ billion-context-dsh 目前所有"模型可见"的提示词文本都是硬编码�
 | P9 | nudge 变化行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.change) | "+26K since last nudge" / "-26K since last nudge"(带符号——上一次折叠造成的收缩同样是模型需要知道的动向) | `{change}`(已含符号,值以 K 为单位取整) |
 | P10 | nudge 批量提示 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.tip) | "💡 Compress all ranges in one call (pass multiple content entries: `content: [{...}, {...}]`)." | 无 |
 | P11 | nudge 折叠成本行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.cacheCost) | "Since last compress: +{uncached} uncached input tokens billed ({count} compress(es) so far) — …" | `{uncached}` `{count}`；**只在模板路径渲染**——默认内核路径的正文由 `renderNudgeText` 拼装，不经过 `cacheCostLine`，因此覆盖该槽本身不会把该行加进默认 nudge（要它出现必须同时覆盖 `nudge.normal` 等任一整段模板，从而进入模板路径）|
-| P12 | nudge 上下文长度行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.caliber) | "Context: 118563t (45% of the 262144t window)." —— 唯一权威值 = 上一步 provider 计费返回的 prompt 长度(`inputTokens + cacheReadTokens + cacheWriteTokens`),百分比**只有一个分母 = 窗口** | `{tokens} {windowPct} {raw}` |
+| P12 | nudge 上下文长度行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.caliber) | "Context: 140000t (88% of the 160000t window)." —— 主数 = 宿主 ContextMeter 的同一份投影(`sessionProjections.contextPressure.projectedTokens`,= 最新 provider 账单 + 账单后的 surface 移动),百分比**只有一个分母 = 窗口** | `{tokens} {windowPct} {raw}` |
+| P12b | nudge provider 账单行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.billed) | "Last provider bill: 130000t (81% of the 160000t window)." —— 最近一笔 provider 计费返回的 prompt 长度（`lastRequestUsage`），与宿主投影并排打印供对账 | `{billed} {billedPct} {raw}` |
 | P13 | nudge 宿主触发线行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.hostPressure) | "Host pruning line: 75% of the window, 30% of the window left to it." —— 两个百分比同样除以**窗口**,不出现「占预算 n%」这种把触发线当 100% 的第二分母(实测:「58%(占可用预算)」与界面 31% 对不上,被读成算错) | `{ceiling} {raw} {room} {linePct} {leftPct}`——只有绝对 token 数与窗口口径的百分比。触发线口径的 `{budgetPct}` 与诊断字段 `{ratio} {source} {output} {headroom}` 已从该槽删除:前者是混分母的入口,后者属于 `acp_status` 的 `Host pressure:` 行 |
-| P14 | nudge 快照说明行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.snapshot) | "Figures are the billed prompt at injection time; they do not refresh in place." —— nudge 是 durable 行,数字不随后续请求刷新;不写这句,「45%」看着像坏掉的实时仪表 | `{seq}` |
+| P14 | nudge 快照说明行 | `src/prompts.ts`(DEFAULT_PROMPTS.nudge.snapshot) | "Context is the host projection for the next request (the ContextMeter figure); the provider bill is shown beside it. Neither refreshes in place." —— nudge 是 durable 行,数字不随后续请求刷新;不写这句,「45%」看着像坏掉的实时仪表 | `{seq}` |
 | P5 | nudge 范围表 | `src/nudge.ts`(rangeTable) | 表头 "Surface: …" + 标题 + 每行 + 表尾调用语法 | 表头 `{surface}`;标题 `{count}`;行 `{start} {end} {count} {tokens}`;表尾无 |
 | P6 | system prompt(一次性) | `src/system-prompt.ts` | 整段 ACP 指导:效率通知框架 + philosophy + WHEN TO/WHEN NOT + HOW_TO_COMPRESS_RULES + 工具描述 + tier 蒸馏/浓缩规则 | `{philosophy}` `{howToCompressRules}` `{tier2DistillRules}` `{tier3CondenseRules}` |
 | P7 | 工具描述 | `src/prompts.ts` `DEFAULT_PROMPTS.tools.*` | compress / recall / acp_status 的 description | 无 |
@@ -162,8 +163,10 @@ export interface NudgePrompts {
   tip: string
   /** P11 折叠成本行。占位符:{uncached} {count} */
   cacheCost: string
-  /** P12 上下文长度行(唯一分母 = 窗口)。占位符:{tokens} {windowPct} {raw} */
+  /** P12 上下文长度行(唯一分母 = 窗口；主数 = 宿主 ContextMeter 投影)。占位符:{tokens} {windowPct} {raw} */
   caliber: string
+  /** P12b provider 账单行(与宿主投影并排打印)。占位符:{billed} {billedPct} {raw} */
+  billed: string
   /** P13 宿主剪枝触发线行(同样只以窗口为分母)。占位符:{ceiling} {raw} {room} {linePct} {leftPct} */
   hostPressure: string
   /** P14 快照说明行。占位符:{seq} */
@@ -306,8 +309,9 @@ nudge: {
   breakdown: 'Context breakdown: {system}K system | {tool}K tool | {summaries}K summaries | {code}K code | {text}K text',
   change:    '{change}K since last nudge',
   caliber:     'Context: {tokens}t ({windowPct}% of the {raw}t window).',
+  billed:      'Last provider bill: {billed}t ({billedPct}% of the {raw}t window).',
   hostPressure: 'Host pruning line: {linePct}% of the window, {leftPct}% of the window left to it.',
-  snapshot:    'Figures are the billed prompt at injection time; they do not refresh in place.',
+  snapshot:    'Context is the host projection for the next request (the ContextMeter figure); the provider bill is shown beside it. Neither refreshes in place.',
   tip:       '💡 Compress all ranges in one call (pass multiple content entries: `content: [{...}, {...}]`).',
 }
 ```

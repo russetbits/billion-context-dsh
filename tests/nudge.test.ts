@@ -379,12 +379,10 @@ test('M4: resolveTokenCount prefers projectedTokens over surfaceTokens over char
   assert.equal(resolveTokenCount(withZeroProjected, coreMessages), 77777, 'zero projectedTokens falls through to surfaceTokens')
 })
 
-// The live session this pins: the host UI read 81.6K of a 262144 window (31%) while the
-// pressure number driving the |Δ| pacing gate was an estimator-grade count of the same
-// surface, roughly half of it, so `|change| 16862 < floor 22500` kept the nudge silent long
-// after the provider had billed past the point where a fold is worth doing. The billed
-// request header is the only number measured in the provider's own vocabulary, so it wins.
-test('M4b: a billed provider request outranks the host estimator and the meter', () => {
+// 2026-12-22: the nudge's primary figure is now the host's own next-request projection
+// (the DSH ContextMeter figure), so a provider bill no longer outranks it. The bill is
+// still read and printed beside it (M4c); it is just no longer the main number.
+test('M4b: the host projection outranks the provider bill and the meter', () => {
   const session = createTestSession('nudge-provider-anchored')
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
@@ -405,7 +403,50 @@ test('M4b: a billed provider request outranks the host estimator and the meter',
       },
     },
   } as unknown as Agent
-  assert.equal(resolveTokenCount(agent, []), 455 + 67179, 'input + cache read of the newest billed request (output excluded)')
+  assert.equal(resolveTokenCount(agent, []), 30000, 'projectedTokens wins over the provider bill')
+})
+
+function projectionAgent(session: import('@deepseek-ai/dsh-session').Session, projectedTokens: number, contextWindow: number): Agent {
+  return {
+    id: session.id,
+    session,
+    options: { provider: 'test-provider', model: 'test-model' },
+    ctx: {
+      get(name: string) {
+        if (name === 'sessionProjections') {
+          return { snapshot: () => ({ values: { contextPressure: { projectedTokens, contextWindow } } }) }
+        }
+        return undefined
+      },
+    },
+  } as unknown as Agent
+}
+
+function billedSession(billTokens: number): import('@deepseek-ai/dsh-session').Session {
+  const session = buildTextSession(12)
+  session.append('assistant/message', {
+    turn: 1,
+    step: 13,
+    stream: [],
+    message: createAssistantMessage({
+      content: [{ type: 'text', text: 'answer' }],
+      source: { provider: 'p', model: 'm' },
+    }),
+    usage: { inputTokens: billTokens, outputTokens: 1, cacheReadTokens: 0, totalTokens: billTokens + 1 },
+  }, { surfaceOp: 'append' })
+  return session
+}
+
+test('M4c: the nudge prints the host projected context with the provider bill beside it', () => {
+  const env = makeEnv(16000)
+  // bill 13000 = 81% of 16000; host projection 14000 = 88% (the ContextMeter reading).
+  const session = billedSession(13000)
+  const agent = projectionAgent(session, 14000, 16000)
+  const outcome = buildNudge(agent, env, new Map(), new Map())
+  assert.ok(outcome !== null, 'a nudge is produced')
+  const text = outcome!.message.content.map((block) => (block as { text?: string }).text ?? '').join('')
+  assert.match(text, /Context: 14000t \(88% of the 16000t window\)\./, 'main figure is the host projection')
+  assert.match(text, /Last provider bill: 13000t \(81% of the 16000t window\)\./, 'provider bill printed beside it')
 })
 
 // The forward projection: the billed row describes the request that ALREADY ran, so the
