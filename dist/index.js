@@ -10850,8 +10850,9 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
       this.overflowRetries.delete(agent);
       this.overflowSessions.delete(agent.session);
     });
-    ctx.on("agent/request-error", async ({ agent, failure, signal }, next) => {
-      if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next();
+    ctx.on("agent/request-finish", async ({ agent, reason, signal }, next) => {
+      if (reason.kind !== "error" && reason.kind !== "aborted") return next();
+      if (reason.failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next();
       this.overflowSessions.set(agent.session, agent);
       const retries = this.overflowRetries.get(agent) ?? 0;
       const max = this.config.maxOverflowRetries ?? 1;
@@ -11309,7 +11310,7 @@ var AcpCompactionEngine = class _AcpCompactionEngine extends CompactionEngine {
    * act, so the engine executes ONE marker fold itself — the same durable
    * transaction the overflow path runs (largest guarded eligible span,
    * engine-written marker summary, runCompactionTransaction ledger, no LLM
-   * call), but NOT through `agent/request-error`: no retry is consumed and the
+   * call), but NOT through `agent/request-finish`: no retry is consumed and the
    * overflow budget is untouched. Runs at most once per session
    * (`degradedSessions`) so a still-ignored fold cannot loop into barrier spam.
    * The marker carries a FOLD PROVENANCE tag naming the no-action reason and

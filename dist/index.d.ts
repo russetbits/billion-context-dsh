@@ -562,7 +562,7 @@ export declare class AcpCompactionEngine extends CompactionEngine {
      * act, so the engine executes ONE marker fold itself — the same durable
      * transaction the overflow path runs (largest guarded eligible span,
      * engine-written marker summary, runCompactionTransaction ledger, no LLM
-     * call), but NOT through `agent/request-error`: no retry is consumed and the
+     * call), but NOT through `agent/request-finish`: no retry is consumed and the
      * overflow budget is untouched. Runs at most once per session
      * (`degradedSessions`) so a still-ignored fold cannot loop into barrier spam.
      * The marker carries a FOLD PROVENANCE tag naming the no-action reason and

@@ -5,7 +5,7 @@
 > **本仓是自维护分支（fork）**
 > 上游 [Tyan66666/billion-context-dsh](https://github.com/Tyan66666/billion-context-dsh) 已于 2026-10 停止维护并指向官方统一版 [ranxianglei/billion-context](https://github.com/ranxianglei/billion-context)。本分支继续维护 **DSH 专用适配层**，按 DSH 宿主版本更新 peer 范围与依赖；文中指向 `Tyan66666/…` 的 issue/PR 链接仍是上游仓库的历史记录（那些编号在本仓不存在）。
 > **⚠️ 测试版声明——请勿用于生产环境**
-> 本项目（已发布的最新 tag 是 **v0.3.7**）仍处于开发中的测试版。[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 本身也处于**公开测试版**阶段。**请勿将两者用于工程化 / 生产环境**——预期会有破坏性变更与粗糙之处。
+> 本项目（已发布的最新 tag 是 **v0.3.8**）仍处于开发中的测试版。[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 本身也处于**公开测试版**阶段。**请勿将两者用于工程化 / 生产环境**——预期会有破坏性变更与粗糙之处。
 
 <p align="center">
 <strong>衷心感谢以下项目——请给它们一个 ⭐：</strong>
@@ -103,7 +103,7 @@ npm install billion-context-dsh
 **git 源安装（`github:` 规格，插件商店展示的形态）。** 自 2026-11-30 起 `dist/` 不再提交到仓库（历史已剥离），git 源安装**需要先构建**：clone 后 `npm install && npm run build`，再把产物放进你的 profile（或 fork 后推一个带 `dist/` 的自有 tag）。从 npm 安装仍是开箱即用的（npm 包自带构建产物），pnpm 11 默认拦截构建脚本（`allowBuilds`）的机制只影响从源码构建的路径：
 
 ```bash
-dsh plugin --profile web add github:russetbits/billion-context-dsh#v0.3.7
+dsh plugin --profile web add github:russetbits/billion-context-dsh#v0.3.8
 ```
 
 建议带 `#<tag>` 安装，拿到与对应 npm 版本完全一致的产物；不带 ref 则装默认分支的最新构建。只有 clone 仓库自行从源码构建（`npm run build`）才需要放行构建。背景与方案取舍见 [docs/git-source-install-design.md](docs/git-source-install-design.md)（issue #92）。
@@ -351,7 +351,7 @@ PTC / code mode 下每次 `compress` 都跑在一段 `run_code` 程序里，日�
 
 pacing 只有一个记录值：`state.nudge.lastNudgeShownTokens`——上次注入 nudge 时 provider 返回的 prompt 长度。每次 provider 返回都算 `delta = 当前长度 − 记录值`，`|delta| ≥ 提示线`（提示线 = `窗口 × nudgeChangeFloorPct`，默认 10%，可配）就再提醒一次，提醒后把记录值更新为当前长度。**涨与跌都算**：一次折叠让计费值掉 55K，读到的就是 `-55K since last nudge`，而旧的单向 growth 门在刚折完的那一刻必然沉默（实机 host 0.2.3，上限 196608：每步都报 `+0K since last nudge`，可那一刻恰恰是需要判断「还要不要继续折」的时刻）。唯一的边界情况是**还没提醒过**：记录值为 0 ⇒ delta = 当前长度 ⇒ 必然提醒一次，不需要任何 first-sight 门。紧急线 `nudgeEmergencyThresholdPct` 是唯一的例外：进入这条线以内**每步都提醒**，不再看 delta——近顶时沉默才是故障。删掉的东西：`resolveAdaptiveGrowth`（`growthRatio`/`growthFloor`/`growthCap` 三个键互相 clamp 成一个常数 50000，任何窗口都得 22500）、`minGrowthFloor`/`minGrowthRatio`/`minGrowthFloorWindowRatio` 三层 anti-thrash 钳、`minPressureBenefitTokens` 收益下限（它在碎片化的 surface 上把「最大的单段」当作收益，于是 217 个折叠屏障切出的碎片让内核在 84% 占用时主动闭嘴）、`firstSightMassReady`、per-tier cadence（`lastShownByTier`）、`reanchorNudgeState`。`minContextLimitPct` 这个键已不存在：占用率百分比从来不是需求信号，它只是被拿来当门的地板用。喂给内核的消息列表（`engineLogMessages`）仍排除被 `native` 账本遮蔽的行——外来块没有内核引用、不进 `state.blocks`，把它们的隐藏字节算成可折量是假的（`ready: T1 816957`）；自己的遮蔽原文仍保留，T2/T3 蒸馏锚得住，`recall` 仍搜全量日志。提示槽是 `nudge.change`（`{change}`），**无别名**，写错的 id 会如实报 unknown。回归 `tests/nudge.test.ts`（F1–F5）与 `tests/native-backend.test.ts`（NB-7..NB-9）。
 
-**压力数字：主数用宿主 ContextMeter 的投影，provider 账单并排打印。** `resolveTokenCount` 的第一优先级是宿主 `sessionProjections.contextPressure.projectedTokens`（= 最近一笔 provider 账单 + 账单后 surface 移动，即 DSH UI ContextMeter 显示的同一个数），所以 nudge 的百分比与界面一致（实测事故：nudge 44% 对 UI 53%，session 729318dc，2026-12-22）。第二优先级才是最新一笔 `assistant/message` 的 usage（input + cacheRead + cacheWrite），并原样打印在 nudge 的 `Last provider bill:` 行，供对账。v0.3.7 曾用「账单落后投影超过 1% 窗口就延后一步」来掩盖这个差，但延后标志会跨过未触发的步骤并泄漏，导致后面直接印旧数；主数既然与 UI 同源，deferral 整个删除。历史上的两次失败都是我们自己做的混合算术：账单 + 本地表面移动把一次折叠算成「压缩反而 +xxxK」（session e5e60ad5，2026-11-30），折叠后换算口径让总数小于自己的分项和（`Context: 92,656t` 对分项和 112.8K）。现在不用自己的算式，只用宿主给的投影，并把账单原样打印在旁边。回归 `tests/nudge.test.ts`（M4b/M4c）与 `tests/usage-pair.test.ts`。
+**压力数字：主数用宿主 ContextMeter 的投影，provider 账单并排打印。** `resolveTokenCount` 的第一优先级是宿主 `sessionProjections.contextPressure.projectedTokens`（= 最近一笔 provider 账单 + 账单后 surface 移动，即 DSH UI ContextMeter 显示的同一个数），所以 nudge 的百分比与界面一致（实测事故：nudge 44% 对 UI 53%，session 729318dc，2026-12-22）。第二优先级才是最新一笔 `assistant/message` 的 usage（input + cacheRead + cacheWrite），并原样打印在 nudge 的 `Last provider bill:` 行，供对账。v0.3.8 曾用「账单落后投影超过 1% 窗口就延后一步」来掩盖这个差，但延后标志会跨过未触发的步骤并泄漏，导致后面直接印旧数；主数既然与 UI 同源，deferral 整个删除。历史上的两次失败都是我们自己做的混合算术：账单 + 本地表面移动把一次折叠算成「压缩反而 +xxxK」（session e5e60ad5，2026-11-30），折叠后换算口径让总数小于自己的分项和（`Context: 92,656t` 对分项和 112.8K）。现在不用自己的算式，只用宿主给的投影，并把账单原样打印在旁边。回归 `tests/nudge.test.ts`（M4b/M4c）与 `tests/usage-pair.test.ts`。
 
 **折叠后到下一笔账单之间跳过紧急注入。** 折叠后宿主投影会随 surface 收缩下降，但最新 provider 账单仍是折叠前的大数；`foldAwaitingBill` / `billPredatesLatestRewrite` 在账单追平前跳过本步紧急注入，避免催模型重复执行刚做完的折叠（compress 对已折区间会拒绝）。下一笔真账单到达后紧急线如实恢复。回归 `tests/nudge.test.ts`（F4-freeze）。
 

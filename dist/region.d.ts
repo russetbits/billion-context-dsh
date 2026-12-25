@@ -218,11 +218,7 @@ export declare function prefixSummaryBlocks(blocks: readonly ContentBlock[]): Co
  * why the two identifying fields are read through a structural view and the
  * normalized object is rebuilt from the fields both lines share.
  */
-export declare function checkpointSourceFor(session: Pick<Session, 'header'>, compactionId: CompactionId, sourceCommandId?: CommandId): Readonly<{
-    kind: 'compact-checkpoint';
-    compactionId: CompactionId;
-    sourceCommandId?: CommandId | undefined;
-}>;
+export declare function checkpointSourceFor(session: Pick<Session, 'header'>, compactionId: CompactionId, sourceCommandId?: CommandId): import("@deepseek-ai/dsh-compaction").CompactionCheckpointSource;
 /**
  * Run one durable compression transaction. Throws on invalid state; on success
  * the four events are in the log and the surface has one summary node.
