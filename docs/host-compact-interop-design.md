@@ -12,7 +12,7 @@
 ### 1.1 `/compact` 是后端无关的命令
 
 - 入口：`@deepseek-ai/dsh-command-compact/src/index.ts`。`inject = ['commands', 'compaction']`（`:13`），唯一调用是 `await ctx.compaction.compactNow(...)`（`:68`）；拿到 `null` 时输出 `"No compactable history yet."`（`:69`）。
-- 全仓 `ctx.compaction.*` 的调用点只有这一处。自动压缩**不经** `ctx.compaction` 被外部驱动：是 `compaction-basic` 自己挂的 `agent/pre-step`（`dsh-compaction-basic/src/index.ts:191-228`）和 `agent/request-error`（`:240-284`）。
+- 全仓 `ctx.compaction.*` 的调用点只有这一处。自动压缩**不经** `ctx.compaction` 被外部驱动：是 `compaction-basic` 自己挂的 `agent/pre-step`（`dsh-compaction-basic/src/index.ts:191-228`）和 `agent/request-error`（0.4.0 起为 `agent/request-finish`；`:240-284`）。
 - 推论：`/compact` 打到谁，取决于当前 scope 里 `ctx.compaction` 的 provider 是谁。
 
 ### 1.2 同一 scope 只能有一个 CompactionEngine

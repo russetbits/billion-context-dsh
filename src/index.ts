@@ -1422,7 +1422,7 @@ export class AcpCompactionEngine extends CompactionEngine {
     })
     // ── Context-overflow recovery (M5) ─────────────────────────────────
     // The seam rethrows a failed request unless a listener answers
-    // `agent/request-error` with `{ kind: 'retry' }` (dsh-agent-loop), and
+    // `agent/request-finish` with `{ kind: 'retry' }` (dsh-agent-loop), and
     // docs/dsh-porting-verification.md (architecture fact 2) says the ACP
     // engine should copy compaction-basic's two automatic listeners. The
     // pressure half is deliberately NOT copied — ACP stays model-driven, the
@@ -1437,8 +1437,12 @@ export class AcpCompactionEngine extends CompactionEngine {
       this.overflowRetries.delete(agent)
       this.overflowSessions.delete(agent.session)
     })
-    ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
-      if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
+    ctx.on('agent/request-finish', async ({ agent, reason, signal }, next) => {
+      // Host 0.4.0 replaced the old error-only waterfall with request-finish:
+      // every finished attempt arrives here, so only the two failed kinds may
+      // be inspected, and the failure facts sit under `reason.failure`.
+      if (reason.kind !== 'error' && reason.kind !== 'aborted') return next()
+      if (reason.failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
       this.overflowSessions.set(agent.session, agent)
       const retries = this.overflowRetries.get(agent) ?? 0
       // `resolveAcpConfig` normalizes the value, so this fallback only guards a
@@ -2084,7 +2088,7 @@ export class AcpCompactionEngine extends CompactionEngine {
    * act, so the engine executes ONE marker fold itself — the same durable
    * transaction the overflow path runs (largest guarded eligible span,
    * engine-written marker summary, runCompactionTransaction ledger, no LLM
-   * call), but NOT through `agent/request-error`: no retry is consumed and the
+   * call), but NOT through `agent/request-finish`: no retry is consumed and the
    * overflow budget is untouched. Runs at most once per session
    * (`degradedSessions`) so a still-ignored fold cannot loop into barrier spam.
    * The marker carries a FOLD PROVENANCE tag naming the no-action reason and

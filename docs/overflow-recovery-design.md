@@ -2,20 +2,20 @@
 
 > **状态**：已实现（采用 PR #153，作者 Premshay 的思路；本仓库补齐文档、修掉 3 处缺陷与 1 处端到端不一致后合入）。
 > **来源**：PR #153（`fix/agent-request-error-overflow-recovery`）。
-> **背景**：`compaction-basic` 原本是 `agent/request-error` 的唯一响应者。bundle 补丁**不再禁用它**（更早的一次清理删掉了那条 `disabled: true` 行，`disableBasic` 默认 OFF），但 ACP 仍然要把这块补上：安装前它只注册了 `agent/pre-step`，超窗后用户看到的是裸错误。现在 ACP 在水流上游应答一次，宿主后端仍在下游兜底——ACP 返回 `next()`（没有合规范围、预算耗尽、折不动）时，瀑布才落到 `compaction-basic`。
+> **背景**：`compaction-basic` 原本是 `agent/request-error`（0.4.0 起为 `agent/request-finish`）的唯一响应者。bundle 补丁**不再禁用它**（更早的一次清理删掉了那条 `disabled: true` 行，`disableBasic` 默认 OFF），但 ACP 仍然要把这块补上：安装前它只注册了 `agent/pre-step`，超窗后用户看到的是裸错误。现在 ACP 在水流上游应答一次，宿主后端仍在下游兜底——ACP 返回 `next()`（没有合规范围、预算耗尽、折不动）时，瀑布才落到 `compaction-basic`。
 
 ## 0. 结论先行（TL;DR）
 
-- **自动压缩只有两个触发源**：① provider 明确确认上下文超窗（`failure.code === CONTEXT_WINDOW_EXCEEDED_CODE`）时，引擎自己挑一段最大且合规的范围隐藏一次（**不调模型**），再应答宿主的 `agent/request-error` 让该请求重试；② 紧急阈值连续多个用户回合无效时的一次降级折叠（§8）。两者都写引擎生成的标记，都不是模型摘要。
+- **自动压缩只有两个触发源**：① provider 明确确认上下文超窗（请求结束原因为失败且 `reason.failure.code === CONTEXT_WINDOW_EXCEEDED_CODE`；0.4.0 的 `agent/request-finish` 载荷是 `reason.kind` + `reason.failure`）时，引擎自己挑一段最大且合规的范围隐藏一次（**不调模型**），再应答宿主的 `agent/request-finish` 让该请求重试；② 紧急阈值连续多个用户回合无效时的一次降级折叠（§8）。两者都写引擎生成的标记，都不是模型摘要。
 - **压力侧基本不变**：仍然以 nudge 为主、由模型决定压缩什么（设计决策 3）。超窗时请求根本发不出去，不存在可以做出决策的模型回合；§8 的降级折叠只在模型已经被反复提醒且明确没有动作之后才动手，是提醒机制的兜底而不是第三条提醒。
 - **预算**：`maxOverflowRetries`（默认 `1`，与宿主 compaction-basic 的「一次自己拥有的重试」对齐；`0` 关闭）。按请求计数，模型有进展（落一条 assistant 消息）或 agent 回到 idle 即重置。
 - **摘要是引擎写的标记**（engine-written marker），不是模型摘要，也不加「Model-written」前缀；原文全部留在日志里，`recall` 找得回，模型之后还能用 `compress` 覆盖它、写一份真摘要。
 
 ## 1. 问题：超窗错误没人应答，也没人重试
 
-`docs/dsh-porting-verification.md`（架构事实 2）记录：宿主自动触发的接缝有两个——`agent/pre-step`（压力提醒）与 `agent/request-error`（超窗恢复）。本插件此前只注册了第一个，第二个仍由 `compaction-basic` 应答；而 preset realm 里它挂着 `isolate: { compaction: true }`，自动压缩与 `/compact` 都是宿主的，ACP 从宿主平面提供的只有工具、nudge、计价折叠与这条恢复路径——恢复路径必须自己补上，否则在 ACP 先应答的水流位置之后没人接手：
+`docs/dsh-porting-verification.md`（架构事实 2）记录：宿主自动触发的接缝有两个——`agent/pre-step`（压力提醒）与 `agent/request-error`（超窗恢复；DSH 0.4.0 起该事件合并为 `agent/request-finish`，每次请求结束都会触发，失败信息在 `reason.failure`）。本插件此前只注册了第一个，第二个仍由 `compaction-basic` 应答；而 preset realm 里它挂着 `isolate: { compaction: true }`，自动压缩与 `/compact` 都是宿主的，ACP 从宿主平面提供的只有工具、nudge、计价折叠与这条恢复路径——恢复路径必须自己补上，否则在 ACP 先应答的水流位置之后没人接手：
 
-- seam 层（`dsh-agent-loop`）在请求失败后**会重新抛出**该错误，除非某个监听器对 `agent/request-error` 返回 `{ kind: 'retry' }`；
+- seam 层（`dsh-agent-loop`）在请求失败后**会重新抛出**该错误，除非某个监听器对 `agent/request-finish` 返回 `{ kind: 'retry' }`（成功结束的请求也会触发该事件，不处理的原因必须 `return next()`）；
 - ACP 引擎此前只注册了 `agent/pre-step`（只 nudge，从不自动压缩），因此超窗后用户看到的是一个裸错误，重试要靠人手动再发一次。
 
 ## 2. 为什么这里允许自动，而压力侧仍然不行
@@ -30,10 +30,10 @@
 ### 3.1 监听器（`src/index.ts`）
 
 ```
-ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => { … })
+ctx.on('agent/request-finish', async ({ agent, reason, signal }, next) => { … })
 ```
 
-1. `failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted` → `next()`（其他错误原样交给宿主，会话取消不做事）。
+1. `reason.kind !== 'error' && reason.kind !== 'aborted'` → `next()`（成功等其他结束原因不处理）；`reason.failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted` → `next()`（其他错误原样交给宿主，会话取消不做事）。
 2. 预算检查：`retries >= max` → 打日志、`next()`（原始错误保留，不吞）。
 3. 记下 `agent.session.surface.replaceGeneration`，调 `compactForOverflow(agent, signal)`。
 4. 成功且 `replaceGeneration` 增长（durable 事务确实落地）→ 记一次预算、返回 `{ kind: 'retry' }`。
@@ -81,7 +81,7 @@ PR #153 原实现走的是另一条路：`CompactionTransactionInput` 加一个 
 2. **marker 不是摘要**：恢复后的上下文质量低于模型自己写的摘要。模型可以之后对同一 block 再 `compress` 一次（block 仍然 live、checkpoint seq 可在 `acp_status` 看到）写一份正式摘要。
 3. **媒体密集会话依赖计量表**：选择哪一段最大，用的是范围表的 `range.tokens`，其中媒体加价来自宿主计量（rule 19）。计量器缺失/抛错时退回固定结构价，排名可能不最优，但不会把图片当 0 成本。
 4. **不覆盖其他失败**：只处理 `CONTEXT_WINDOW_EXCEEDED_CODE`。provider 的限流、网关错误等仍交给宿主原本的重试策略。
-5. **宿主版本门**：本仓库的 peer 区间是 `>=0.1.5-alpha.1 <0.2.1-0`（§4 规定），`{ kind: 'retry' }` 协议与 `agent/request-error` 的载荷形状在 0.1.5 与 0.2.0 两条基线上都经 e2e 验证过。
+5. **宿主版本门**：本仓库的 peer 区间与 `engines.dsh` 当前是 `>=0.4.0-0 <0.5.0-0`（只支持 0.4.0 线）；`{ kind: 'retry' }` 协议与 `agent/request-finish` 的载荷形状在 0.4.0-alpha.1 上经 e2e 验证过。
 
 ## 6. 配置
 
@@ -102,6 +102,6 @@ PR #153 原实现走的是另一条路：`CompactionTransactionInput` 加一个 
 - **条件**：会话连续 `emergencyFoldAfterTurns`（默认 3）个**用户回合**都在紧急阈值之上，且期间没有任何一次成功的 `compress`。计数按用户回合而非 agent step —— 一个回合里紧急档可能灌好几条 nudge，原始注入次数不等于回合数（`src/index.ts` 的 `noActionCountedTurn`）。
 - **动作**：折掉当前**最大且合规**的那一段，用的就是超窗路径那条 `runCompactionTransaction` 持久事务、引擎写的标记摘要、宿主口径的影子计价；标记里带紧急降级来源与提醒次数，所以后来的人知道这段语义损失是程序性的、不是模型写的。
 - **为什么是折而不是再提醒**：nudge 的 seq 范围表是按折叠**前**的 surface 算出来的，折完再追加提醒会把过期 seq 交给模型。而且紧急档的每回合预算（`EMERGENCY_NUDGE_MAX_PER_TURN`）已经花完了，再灌只会变成噪声。
-- **与超窗预算互不消耗**：这条路径不经过 `agent/request-error`，因此既不触发重试、也不动 `maxOverflowRetries`；反过来超窗抢救也不消耗这层的计数。两条都走同一套 `buildCompressibleSeqRanges` 几何与全部宿主守卫。
+- **与超窗预算互不消耗**：这条路径不经过 `agent/request-finish`，因此既不触发重试、也不动 `maxOverflowRetries`；反过来超窗抢救也不消耗这层的计数。两条都走同一套 `buildCompressibleSeqRanges` 几何与全部宿主守卫。
 - **一次性的含义**：整条降级每会话最多成功执行一次（`degradedSessions`），防止模型继续无视导致屏障无限堆积。但**折不动时不烧掉这层**——没有合规范围只是一次空转，后面出现可折片段时仍然允许再折（2026-11-28 交叉评审修掉的就是这个：旧实现在空结果上也烧，等于永久关闭保护）。每回合最多尝试一次，避免每步重复解算全量日志。
 - **阈值来源**：这条线复用 `nudgeEmergencyThresholdPct`（引擎默认 0.85），没有新增阈值旋钮——代价是比宿主 `compaction-basic` 的 0.80 晚 5 个点才可能触发，换来的是单一阈值来源（preset 感知、运维可改）。

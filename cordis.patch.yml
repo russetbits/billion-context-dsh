@@ -38,7 +38,7 @@
 #     against what actually re-prefills (see AGENTS.md rule 3).
 #   - basic is the fallback: an LLM-written summary at its `thresholdRatio`, and
 #     the provider-confirmed overflow recovery. When ACP answers
-#     `agent/request-error` with `next()` — nothing eligible, budget spent, or a
+#     `agent/request-finish` with `next()` — nothing eligible, budget spent, or a
 #     fold that cannot fit the window — the waterfall reaches basic, which is
 #     exactly the handoff the user asked for.
 #

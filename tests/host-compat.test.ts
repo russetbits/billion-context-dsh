@@ -1,9 +1,9 @@
 /**
  * Host-compatibility contract.
  *
- * The plugin claims the LAST TWO host release lines (peer band `>=0.2.1-0 <0.3.0-0`
- * for the `@deepseek-ai/dsh-*` seam packages, devDep baseline = the previous line,
- * verified on the installed host). What that claim actually rests on is four host
+ * The plugin claims the 0.4.0 host release line (`engines.dsh` and the
+ * `@deepseek-ai/dsh-*` seam peer band are both `>=0.4.0-0 <0.5.0-0`, devDep
+ * baseline `0.4.0-alpha.1`, verified on the installed host). What that claim actually rests on is four host
  * facts the engine cannot see at compile time, plus a band that still contains the
  * baseline it was verified against. This file pins them.
  *

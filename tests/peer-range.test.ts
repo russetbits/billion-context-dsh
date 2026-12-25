@@ -10,26 +10,27 @@ import semver from 'semver'
 // them publish the SAME version line (DSH releases them together) and share
 // one range.
 //
-// THE 0.2.x LINE IS NO LONGER SUPPORTED — this band admits 0.3.0 ONLY. The
-// 0.3.0 host was a large refactor of the session API: `Session.append` changed
-// from `append(type, data, opts?)` to `append([type, data, opts?][])` (the
-// runtime still tolerates the old shape, but the TYPES admit the new signature
-// only), the `Session.create` static factory was deleted, and the `Session`
-// VALUE moved out of `@deepseek-ai/dsh-session` into
-// `@deepseek-ai/dsh-session-store`. The engine's own source is written against
-// the new signature, so it cannot run on a 0.2.x host at all. That is a
-// deliberate break with the earlier policy of keeping the last two host lines
-// runnable at once: one build, one line, and this band states which line.
+// THE 0.3.x LINE IS NO LONGER SUPPORTED — this band admits 0.4.0 ONLY. The
+// 0.4.0 host replaced the error-only `agent/request-error` waterfall with
+// `agent/request-finish` (the overflow recovery listens to it now) and moved
+// other surfaces too (EventOptions objects, `:` service keys, Agent factory
+// `start`). The engine's own source is written against the 0.4 API, so it
+// cannot run on a 0.3.x host at all. That is a deliberate break with the
+// earlier policy of keeping the last two host lines runnable at once: one
+// build, one line, and this band states which line.
 //
-// WHY `0.3.0-0` IS THE FLOOR — node-semver sorts `0.3.0-0` ahead of ANY
-// `0.3.0-x` prerelease (a numeric identifier precedes an alphanumeric one), so
-// every 0.3.0 alpha / rc / final falls INSIDE the band while every 0.2.x
+// WHY `0.4.0-0` IS THE FLOOR — node-semver sorts `0.4.0-0` ahead of ANY
+// `0.4.0-x` prerelease (a numeric identifier precedes an alphanumeric one), so
+// every 0.4.0 alpha / rc / final falls INSIDE the band while every 0.3.x
 // version falls outside it. The floor also needs the `-0` suffix so the two
 // evaluation modes agree: with the `-0` floor a plain-semver reader (pnpm's
-// static peer check) admits 0.3.0-rc.1, without it only the host gate's
-// `includePrerelease: true` would. The ceiling `<0.4.0-0` keeps the next,
+// static peer check) admits 0.4.0-alpha.1, without it only the host gate's
+// `includePrerelease: true` would. The ceiling `<0.5.0-0` keeps the next,
 // unverified line out (house rule: no unverified line is ever admitted), and
-// it rejects 0.4.0's own prereleases too, because `-0` sorts ahead of them.
+// it rejects 0.5.0's own prereleases too, because `-0` sorts ahead of them.
+// The package also declares `engines.dsh` with the same band: DSH ≥0.3.0
+// gives an own `engines.dsh` range precedence over peerDependencies, so this
+// one field is what admits a host release without editing 18 peer ranges.
 //
 // History kept because the traps are still real: ISSUE #136 floored the range
 // at the 0.1.5 line for the strict `surfaceOp` replace dialect (`{ op, start,
@@ -51,7 +52,7 @@ import semver from 'semver'
 //
 // Versions below come from `npm view @deepseek-ai/dsh-session versions` — the
 // published line matches dsh-compaction / dsh-llm / dsh-tools exactly — and the
-// current development baseline is the pinned devDep line `0.3.0-rc.1`.
+// current development baseline is the pinned devDep line `0.4.0-alpha.1`.
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
 	peerDependencies: Record<string, string>
@@ -77,8 +78,8 @@ const seamPeers = [
 	// — the host's own fixed-heuristic estimator, which replaced our copy of it
 	// (rule 12: shadow claims must be priced by the host, never by a mirror that
 	// can drift). The subpath exists on every published version of the package
-	// (registry metadata checked across 0.1.7-alpha.2 through 0.2.3-alpha.3, and
-	// the `./estimate` export map is present again on the current 0.3.0-rc.1
+	// (registry metadata checked across 0.1.7-alpha.2 through 0.2.3-alpha.3; the
+	// `./estimate` export map is present again on the current 0.4.0-alpha.1
 	// baseline), so the whole seam band resolves it, and the host ships the
 	// package as a direct dependency of `dsh` itself.
 	'@deepseek-ai/dsh-token-meter',
@@ -91,7 +92,7 @@ const seamPeers = [
 	// `lib/index.js` and `lib/types/index.d.ts` were byte-identical on
 	// 0.2.2-alpha.2 through 0.2.3-alpha.3 (compared from the registry tarballs
 	// on 2026-11-29), and the borrowed surface still exports those four names on
-	// the 0.3.0-rc.1 baseline, so the package shares the seam band like every
+	// the 0.4.0-alpha.1 baseline, so the package shares the seam band like every
 	// other peer.
 	'@deepseek-ai/dsh-compaction-tool-result-pruner',
 ]
@@ -100,16 +101,16 @@ for (const peerName of seamPeers) {
 	const peerRange = pkg.peerDependencies[peerName]
 	assert.equal(typeof peerRange, 'string', `${peerName} must be declared as a peer (runtime VALUE-import)`)
 
-	test(`${peerName}: peer range accepts the 0.3.0 band (0.3.0-0 → 0.3.x)`, () => {
+	test(`${peerName}: peer range accepts the 0.4.0 band (0.4.0-0 → 0.4.x)`, () => {
 		// Everything from the floor itself up to the next line: the live host
-		// this repo develops against (0.3.0-rc.1), every same-line prerelease,
-		// the 0.3.0 final and later 0.3.x patches. A new release on an admitted
+		// this repo develops against (0.4.0-alpha.1), every same-line prerelease,
+		// the 0.4.0 final and later 0.4.x patches. A new release on an admitted
 		// line never breaks installs.
 		for (const v of [
-			// The floor itself, and the 0.3.0 prerelease / final sequence.
-			'0.3.0-0', '0.3.0-alpha.0', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.99', '0.3.0',
+			// The floor itself, and the 0.4.0 prerelease / final sequence.
+			'0.4.0-0', '0.4.0-alpha.0', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0-rc.99', '0.4.0',
 			// Same-line patches, final and prerelease.
-			'0.3.1', '0.3.2-alpha.1', '0.3.9',
+			'0.4.1', '0.4.2-alpha.1', '0.4.9',
 		]) {
 			assert.equal(
 				semver.satisfies(v, peerRange, { includePrerelease: true }),
@@ -119,15 +120,14 @@ for (const peerName of seamPeers) {
 		}
 	})
 
-	test(`${peerName}: peer range keeps rejecting the retired 0.2.x line and the 0.4.x ceiling`, () => {
-		// Below the floor: the whole 0.2.x line, which the 0.3.0 session API
-		// break retired (append signature, deleted Session.create, Session value
-		// moved to dsh-session-store). These are not "old but workable" hosts —
-		// the engine's source no longer compiles against them.
+	test(`${peerName}: peer range keeps rejecting the retired 0.3.x line and the 0.5.x ceiling`, () => {
+		// Below the floor: the whole 0.3.x line, which the 0.4.0 request-finish
+		// break retired. These are not "old but workable" hosts — the engine's
+		// source no longer compiles against them.
 		for (const v of [
-			'0.2.0-rc.2', '0.2.1', '0.2.2-alpha.2', '0.2.3-alpha.4', '0.2.3',
-			// Anything below the `0.3.0-0` floor, at any distance.
-			'0.2.9', '0.2.99-rc.1', '0.1.5-alpha.1',
+			'0.3.0-0', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.4', '0.3.0',
+			// Anything below the `0.4.0-0` floor, at any distance.
+			'0.3.9', '0.3.99-rc.1', '0.2.2-alpha.2', '0.1.5-alpha.1',
 		]) {
 			assert.equal(
 				semver.satisfies(v, peerRange, { includePrerelease: true }),
@@ -135,11 +135,12 @@ for (const peerName of seamPeers) {
 				`${v} must NOT satisfy ${peerRange}`,
 			)
 		}
-		// Above the ceiling: the 0.4.0 line, prereleases included — the `-0`
-		// ceiling sorts ahead of every `0.4.0-x`, so admitting one would take a
-		// deliberate edit. A same-line prerelease such as 0.3.0-rc.1 is NOT the
-		// next line: the `-0` floor admits it, and the accept list above pins it.
-		for (const v of ['0.4.0-0', '0.4.0-rc.1', '0.4.0', '1.0.0']) {
+		// Above the ceiling: the 0.5.0 line, prereleases included — the `-0`
+		// ceiling sorts ahead of every `0.5.0-x`, so admitting one would take a
+		// deliberate edit. A same-line prerelease such as 0.4.0-alpha.1 is NOT
+		// the next line: the `-0` floor admits it, and the accept list above
+		// pins it.
+		for (const v of ['0.5.0-0', '0.5.0-rc.1', '0.5.0', '1.0.0']) {
 			assert.equal(
 				semver.satisfies(v, peerRange, { includePrerelease: true }),
 				false,
@@ -157,6 +158,24 @@ test('every runtime VALUE-imported seam package is declared as a peer', () => {
 	// crash). seamPeers above are the complete runtime set.
 	for (const name of seamPeers) {
 		assert.equal(typeof pkg.peerDependencies[name], 'string', `${name} must be a peer (runtime VALUE-import)`)
+	}
+})
+
+test('engines.dsh declares the same admitted line as the seam peers', () => {
+	// DSH ≥0.3.0 lets an own `engines.dsh` range decide plugin compatibility
+	// alone, IGNORING peerDependencies. That makes this the field the host
+	// actually reads at startup; a stale value here is what disables the plugin
+	// on an upgraded DSH even when every peer range is fine.
+	const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+		engines?: { dsh?: string }
+	}
+	const range = manifest.engines?.dsh
+	assert.equal(typeof range, 'string', 'package.json must declare engines.dsh')
+	for (const v of ['0.4.0-0', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0', '0.4.9']) {
+		assert.equal(semver.satisfies(v, range as string, { includePrerelease: true }), true, `${v} must satisfy ${range}`)
+	}
+	for (const v of ['0.3.0-rc.4', '0.3.0', '0.5.0-0', '0.5.0', '1.0.0']) {
+		assert.equal(semver.satisfies(v, range as string, { includePrerelease: true }), false, `${v} must NOT satisfy ${range}`)
 	}
 })
 

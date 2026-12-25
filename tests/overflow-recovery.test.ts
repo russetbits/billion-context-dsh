@@ -13,7 +13,7 @@ import { recordRequestPair } from '../src/usage.ts'
 
 /**
  * M5 — the automatic trigger half that compaction-basic has and ACP was
- * missing: `agent/request-error` context-overflow recovery
+ * missing: `agent/request-finish` context-overflow recovery
  * (docs/dsh-porting-verification.md, architecture fact 2). ACP stays
  * model-driven for pressure — the pre-step listener only nudges — but a
  * provider-confirmed CONTEXT_WINDOW_EXCEEDED is the ONE automatic action:
@@ -31,7 +31,7 @@ function fakeAgent(session: Session, ctx: Context): Agent {
   } as unknown as Agent
 }
 
-/** Dispatch one request-error through the same bus the loop uses. */
+/** Dispatch one failed attempt through the same bus the loop uses (host 0.4.0: request-finish). */
 function requestError(
   ctx: Context,
   agent: Agent,
@@ -39,8 +39,8 @@ function requestError(
   signal: AbortSignal = new AbortController().signal,
 ): Promise<{ kind: 'retry' } | undefined> {
   return ctx.waterfall(
-    'agent/request-error',
-    { agent, turn: 1, step: 1, provider: 'test-provider', failure, retryPolicy: undefined, signal },
+    'agent/request-finish',
+    { agent, turn: 1, step: 1, attemptId: 'attempt-1', config: {}, reason: { kind: 'error', failure }, startTime: 0, endTime: 0, retryPolicy: undefined, signal },
     () => Promise.resolve(undefined),
   )
 }
@@ -51,7 +51,7 @@ function compactionSummaryCount(session: Session): number {
   return sessionEventsOf(session).filter((event) => event.type === 'compaction/summary').length
 }
 
-test('M5: request-error listener delegates non-overflow failures (error preserved)', async () => {
+test('M5: request-finish listener delegates non-overflow failures (error preserved)', async () => {
   const ctx = new Context()
   const engine = new Named(ctx, { modelContextLimit: 100000 })
   const session = buildTextSession(30)

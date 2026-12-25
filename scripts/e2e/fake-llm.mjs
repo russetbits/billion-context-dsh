@@ -98,7 +98,7 @@ const handler = (req, res) => {
   if (turn.kind === 'error') {
   // A scripted provider failure: HTTP 400 with DeepSeek's context-length
   // overflow wording, which dsh-llm-deepseek normalizes to the
-  // CONTEXT_WINDOW_EXCEEDED code the engine's agent/request-error listener
+  // CONTEXT_WINDOW_EXCEEDED code the engine's agent/request-finish listener
   // recovers from.
   res.writeHead(turn.status ?? 400, { 'content-type': 'application/json' })
   res.end(JSON.stringify(turn.body ?? {
